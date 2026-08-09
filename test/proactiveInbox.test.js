@@ -137,6 +137,35 @@ test('appendProactiveMessage is idempotent (2nd append keeps history separate)',
   assert.equal(history[1].content, '第二条');
 });
 
+// 批5-E：runId 去重（WS replay 与 HTTP pending 双路径同源消息只落盘一次）
+test('appendProactiveMessage dedupes by runId', async () => {
+  invalidateCache();
+  const id = await makeAgent('I.R.I.S.', '_Agent_iso_005');
+  const { topicId } = await ensureProactiveTopic(id, 'I.R.I.S.');
+  const notifyBefore = notifyLogs.length;
+  const first = await appendProactiveMessage(id, topicId, 'I.R.I.S.', '想你了~', { scenario: 'spontaneous', runId: 'hb-dup-1' });
+  assert.equal(first.success, true);
+  const second = await appendProactiveMessage(id, topicId, 'I.R.I.S.', '想你了~', { scenario: 'spontaneous', runId: 'hb-dup-1' });
+  assert.equal(second.success, true);
+  assert.equal(second.deduped, true);
+  const history = await fs.readJson(path.join(userDataDir, id, 'topics', topicId, 'history.json'));
+  assert.equal(history.length, 1, 'duplicate runId must not append');
+  // 去重命中不应再次触发 notify
+  assert.equal(notifyLogs.length, notifyBefore + 1);
+});
+
+test('appendProactiveMessage does not dedupe across different runIds', async () => {
+  invalidateCache();
+  const id = await makeAgent('I.R.I.S.', '_Agent_iso_006');
+  const { topicId } = await ensureProactiveTopic(id, 'I.R.I.S.');
+  await appendProactiveMessage(id, topicId, 'I.R.I.S.', '消息A', { scenario: 'spontaneous', runId: 'hb-dup-A' });
+  const b = await appendProactiveMessage(id, topicId, 'I.R.I.S.', '消息B', { scenario: 'spontaneous', runId: 'hb-dup-B' });
+  assert.equal(b.success, true);
+  assert.ok(!b.deduped);
+  const history = await fs.readJson(path.join(userDataDir, id, 'topics', topicId, 'history.json'));
+  assert.equal(history.length, 2);
+});
+
 test('invalid payload rejected', async () => {
   const res = await appendProactiveMessage('_Agent_test_0001', 'x', 'I.R.I.S.', '');
   assert.ok(res.error, 'empty content should be rejected');

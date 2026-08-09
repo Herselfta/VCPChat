@@ -28,6 +28,17 @@ function fixVoiceChatAssetPath(url) {
     return url;
 }
 
+// 批6-A：主动消息场景 → 徽标文案（AgentHeartbeat 的 scenario 值）
+export const PROACTIVE_SCENARIO_LABELS = {
+    idle_nudge: '想起你',
+    time_node: '此刻',
+    mood_shift: '牵挂',
+    mood_bright: '分享',
+    spontaneous: '悄悄话',
+    reply_followup: '回来看看',
+    _default: '悄悄话',
+};
+
 function padTimestampPart(value) {
     return String(value).padStart(2, '0');
 }
@@ -78,6 +89,11 @@ export function createMessageSkeleton(message, globalSettings, currentSelectedIt
     const messageItem = document.createElement('div');
     messageItem.classList.add('message-item', message.role);
     if (message.isGroupMessage) messageItem.classList.add('group-message-item');
+    // 批6-A：Agent 主动消息差异化渲染（心跳推送的条目带 proactive:true/scenario）
+    if (message.proactive === true) {
+        messageItem.classList.add('proactive');
+        if (message.scenario) messageItem.dataset.scenario = String(message.scenario);
+    }
     messageItem.dataset.timestamp = String(message.timestamp);
     messageItem.dataset.messageId = message.id;
     if (message.agentId) messageItem.dataset.agentId = message.agentId;
@@ -132,6 +148,15 @@ export function createMessageSkeleton(message, globalSettings, currentSelectedIt
             timestampDiv.classList.add('message-timestamp');
             timestampDiv.textContent = formatMessageTimestamp(message.timestamp);
             nameTimeDiv.appendChild(timestampDiv);
+        }
+
+        // 批6-A：主动消息场景徽标（「悄悄话/牵挂/想起你…」），挂在名称时间行
+        if (message.proactive === true && message.role === 'assistant') {
+            const badge = document.createElement('div');
+            badge.classList.add('proactive-badge');
+            badge.textContent = PROACTIVE_SCENARIO_LABELS[message.scenario] || PROACTIVE_SCENARIO_LABELS._default;
+            if (message.scenario) badge.title = `主动场景: ${message.scenario}`;
+            nameTimeDiv.appendChild(badge);
         }
 
         detailsAndBubbleWrapper = document.createElement('div');

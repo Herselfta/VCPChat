@@ -1083,20 +1083,14 @@ if (!gotTheLock) {
                 userDataDir: USER_DATA_DIR,
                 agentConfigManager,
                 notify: ({ agentId, topicId, messageId, agentName, scenario }) => {
-                    require('fs').appendFileSync(path.join(APP_DATA_ROOT_IN_PROJECT, 'proactive-diag.log'),
-                        `[${new Date().toISOString()}] notify → agentId=${agentId} topicId=${topicId} scenario=${scenario}\n`);
                     if (!mainWindow || mainWindow.isDestroyed()) return;
                     mainWindow.webContents.send('proactive-notification', {
                         agentId, topicId, messageId, agentName, scenario,
                     });
                 },
             });
-            require('fs').appendFileSync(path.join(APP_DATA_ROOT_IN_PROJECT, 'proactive-diag.log'),
-                `[${new Date().toISOString()}] [ProactiveInbox] initialized OK (agentDir=${AGENT_DIR})\n`);
             console.log('[ProactiveInbox] initialized.');
         } catch (initErr) {
-            require('fs').appendFileSync(path.join(APP_DATA_ROOT_IN_PROJECT, 'proactive-diag.log'),
-                `[${new Date().toISOString()}] [ProactiveInbox] init FAILED: ${initErr.message}\n${initErr.stack||''}\n`);
             console.error('[ProactiveInbox] init failed (non-fatal):', initErr.message);
         }
         ipcMain.handle('chat-data-service-status', async () => {
@@ -1372,6 +1366,44 @@ if (!gotTheLock) {
         const result = await proactiveInbox.appendProactiveMessage(agentId, topicId, agentName, message, { scenario, runId });
         if (!result || result.error) throw new Error(result && result.error || 'appendProactiveMessage failed');
         console.log(`[ProactiveInbox] Injected proactive message into ${agentName} topic ${topicId}: ${message.substring(0, 80)}`);
+        return result;
+    }
+
+    // 批5-E 离线补发：连接稳定后从服务器拉取错过的主动消息（心跳环形账本）。
+    // - 端点 GET /v1/heartbeat/pending?since=N 与 /v1/chat/completions 同 Bearer 鉴权（vcpApiKey）。
+    // - lastSeq 游标存 AppData/proactive-state.json（settings.json 有 Schema 校验会丢未声明键，不能用）。
+    // - 逐条复用 handleProactiveMessage；runId 去重在 proactiveInbox.appendProactiveMessage 收口，
+    //   与 WS replay 补发天然幂等，无需服务端协调。
+    async function fetchPendingProactiveMessages() {
+        try {
+            const settings = await fs.readJson(SETTINGS_FILE).catch(() => null);
+            const serverUrl = settings && settings.vcpServerUrl;
+            const apiKey = settings && settings.vcpApiKey;
+            if (!serverUrl || !apiKey) return; // 未配置服务器，静默跳过
+            const origin = new URL(serverUrl).origin;
+            const stateFile = path.join(APP_DATA_ROOT_IN_PROJECT, 'proactive-state.json');
+            const { lastSeq } = await fs.readJson(stateFile).catch(() => ({ lastSeq: 0 }));
+            const resp = await fetch(`${origin}/v1/heartbeat/pending?since=${encodeURIComponent(lastSeq || 0)}`, {
+                headers: { Authorization: `Bearer ${apiKey}` }
+            });
+            if (!resp.ok) { console.warn(`[ProactiveInbox] pending fetch HTTP ${resp.status}`); return; }
+            const { entries = [], latestSeq = 0 } = await resp.json();
+            let injected = 0, deduped = 0;
+            for (const e of entries) {
+                try {
+                    const r = await handleProactiveMessage({ agentName: e.agentName, message: e.message, scenario: e.scenario, runId: e.runId });
+                    if (r && r.deduped) deduped++; else injected++;
+                } catch (err) {
+                    console.error(`[ProactiveInbox] pending replay failed (seq=${e.seq}):`, err.message);
+                }
+            }
+            if (latestSeq > (lastSeq || 0)) {
+                await fs.writeJson(stateFile, { lastSeq: latestSeq }, { spaces: 2 });
+            }
+            if (entries.length) console.log(`[ProactiveInbox] pending catch-up done: ${injected} injected, ${deduped} deduped (latestSeq=${latestSeq})`);
+        } catch (err) {
+            console.error('[ProactiveInbox] pending fetch failed:', err.message);
+        }
     }
 
     // VCPLog WebSocket Connection
@@ -1409,6 +1441,12 @@ if (!gotTheLock) {
                 clearTimeout(vcpLogReconnectInterval); // Corrected: Use clearTimeout for setTimeout
                 vcpLogReconnectInterval = null;
             }
+            // 批5-E：连接稳定后补齐离线期间的主动消息（服务端账本按 seq 差集返回）。
+            setTimeout(() => {
+                if (vcpLogWebSocket && vcpLogWebSocket.readyState === WebSocket.OPEN) {
+                    fetchPendingProactiveMessages();
+                }
+            }, 2500);
         };
 
         vcpLogWebSocket.onmessage = (event) => {
@@ -1417,14 +1455,7 @@ if (!gotTheLock) {
                 const data = JSON.parse(event.data.toString());
                 // Agent 主动联络：注入专用 topic 而不走通用通知管线
                 if (data && data.type === 'agent_proactive_message' && data.data && data.data.agentName && data.data.message) {
-                    require('fs').appendFileSync(path.join(APP_DATA_ROOT_IN_PROJECT, 'proactive-diag.log'),
-                        `[${new Date().toISOString()}] onmessage 命中 agent_proactive_message，调 handleProactiveMessage\n`);
-                    handleProactiveMessage(data.data).then(() => {
-                        require('fs').appendFileSync(path.join(APP_DATA_ROOT_IN_PROJECT, 'proactive-diag.log'),
-                            `[${new Date().toISOString()}] handleProactiveMessage 成功\n`);
-                    }).catch(err => {
-                        require('fs').appendFileSync(path.join(APP_DATA_ROOT_IN_PROJECT, 'proactive-diag.log'),
-                            `[${new Date().toISOString()}] handleProactiveMessage 失败: ${err.message}\n${err.stack||''}\n`);
+                    handleProactiveMessage(data.data).then(() => {}).catch(err => {
                         console.error('[ProactiveInbox] handleProactiveMessage failed:', err);
                         // 失败时仍转发为普通通知，避免消息丢失
                         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('vcp-log-message', data);

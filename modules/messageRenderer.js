@@ -3900,11 +3900,34 @@ function processDeferredMessageElement(el, renderSessionId, renderContext = {}) 
     delete el._vcp_renderSessionId;
 }
 
+/**
+ * 批6-A：相邻两条消息跨天时生成日期分隔条。
+ * 仅当至少一条是主动消息（proactive）时才插入——不改变普通会话的观感，
+ * 只在悄悄话（或混入主动消息的）对话里提供时间锚点。先例：topic-timestamp-bubble。
+ * @param {Message} prevMessage
+ * @param {Message} currMessage
+ * @returns {HTMLElement|null}
+ */
+function createProactiveDivider(prevMessage, currMessage) {
+    if (!prevMessage || !currMessage) return null;
+    if (prevMessage.proactive !== true && currMessage.proactive !== true) return null;
+    if (!prevMessage.timestamp || !currMessage.timestamp) return null;
+    const prevDay = new Date(prevMessage.timestamp).toDateString();
+    const currDay = new Date(currMessage.timestamp).toDateString();
+    if (prevDay === 'Invalid Date' || prevDay === currDay) return null;
+    const divider = document.createElement('div');
+    divider.classList.add('proactive-divider');
+    const date = new Date(currMessage.timestamp);
+    divider.textContent = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+    return divider;
+}
+
 async function renderMessageBatch(messages, scrollToBottom = false, renderSessionId = getActiveRenderSessionId(), renderContext = {}) {
     if (!isRenderSessionActive(renderSessionId)) return;
 
     const fragment = document.createDocumentFragment();
     const messageElements = [];
+    const renderedMessages = []; // 与 messageElements 同序配对，供分隔条判断
 
     // 使用 Promise.allSettled 避免单个失败影响整体
     const results = await Promise.allSettled(
@@ -3914,6 +3937,7 @@ async function renderMessageBatch(messages, scrollToBottom = false, renderSessio
     results.forEach((result, index) => {
         if (result.status === 'fulfilled' && result.value) {
             messageElements.push(result.value);
+            renderedMessages.push(messages[index]);
         } else {
             console.error(`Failed to render message ${messages[index].id}:`,
                 result.reason);
@@ -3922,8 +3946,14 @@ async function renderMessageBatch(messages, scrollToBottom = false, renderSessio
 
     if (!isRenderSessionActive(renderSessionId)) return;
 
-    // 一次性添加到 fragment
-    messageElements.forEach(el => fragment.appendChild(el));
+    // 一次性添加到 fragment（批6-A：相邻消息跨天时插入日期分隔条，先例 topic-timestamp-bubble）
+    messageElements.forEach((el, idx) => {
+        if (idx > 0) {
+            const divider = createProactiveDivider(renderedMessages[idx - 1], renderedMessages[idx]);
+            if (divider) fragment.appendChild(divider);
+        }
+        fragment.appendChild(el);
+    });
 
     // 使用 requestAnimationFrame 确保 DOM 更新不阻塞 UI
     return new Promise(resolve => {
@@ -3990,7 +4020,7 @@ async function renderOlderMessagesInBatches(olderMessages, batchSize, batchDelay
 
                 const chatMessagesDiv = mainRendererReferences.chatMessagesDiv;
                 let insertPoint = chatMessagesDiv.firstChild;
-                while (insertPoint?.classList?.contains('topic-timestamp-bubble')) {
+                while (insertPoint?.classList?.contains('topic-timestamp-bubble') || insertPoint?.classList?.contains('proactive-divider')) {
                     insertPoint = insertPoint.nextSibling;
                 }
 

@@ -308,7 +308,13 @@ export function setupEventListeners(deps) {
                 topicId: currentTopicId,
                 isGroupMessage: false,
                 avatarUrl: currentSelectedItem.avatarUrl,
-                avatarColor: (currentSelectedItem.config || currentSelectedItem)?.avatarCalculatedColor
+                avatarColor: (currentSelectedItem.config || currentSelectedItem)?.avatarCalculatedColor,
+                // 批7-A：当前话题是主动话题（悄悄话）时打标（与 chatManager.js 同逻辑，防漂移）
+                isProactiveTopic: (() => {
+                    const topics = (currentSelectedItem.config || currentSelectedItem)?.topics;
+                    const t = Array.isArray(topics) ? topics.find(x => x && x.id === currentTopicId) : null;
+                    return !!(t && t.isProactive === true);
+                })()
             };
 
             const vcpResponse = await chatAPI.sendToVCP(

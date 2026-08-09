@@ -86,7 +86,9 @@ function buildRequestContext(context, requestId) {
         agentName: agentName || undefined,
         topicId: topicId || undefined,
         ownerType: context.isGroupMessage === true ? 'group' : 'agent',
-        isGroupMessage: context.isGroupMessage === true
+        isGroupMessage: context.isGroupMessage === true,
+        // 批7-A：主动话题标记透传（与 ipc/chatHandlers.js 同构副本，改动需同步）。
+        isProactiveTopic: context.isProactiveTopic === true
     };
 }
 

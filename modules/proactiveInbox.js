@@ -197,6 +197,15 @@ async function appendProactiveMessage(agentId, topicId, agentName, content, extr
       history = await fs.readJson(historyFile);
     } catch (_) { history = []; }
     if (!Array.isArray(history)) history = [];
+    // 批5-E：runId 去重（单点收口）。离线补发同时走 WS replay 与 HTTP pending 两条路径，
+    // 且两者携带同一 runId；只扫尾部 50 条（账本 cap 与 replay 窗口都在此范围内）。
+    // 命中即视为已投递，不重复落盘、不触发 notify。
+    if (extra.runId) {
+      const recent = history.slice(-50);
+      if (recent.some(m => m && m.runId === extra.runId)) {
+        return { success: true, messageId: null, deduped: true };
+      }
+    }
     history.push(entry);
     await fs.writeJson(historyFile, history, { spaces: 2 });
   } catch (err) {

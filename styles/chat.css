@@ -1620,3 +1620,72 @@ body.chat-presentation-immersive .message-item.message-item-editing .message-edi
     justify-content: flex-end;
     flex-wrap: wrap;
 }
+
+/* ============================================================
+   批6-A：Agent 主动消息（心跳推送，proactive:true）差异化样式
+   设计：克制的仪式感 —— 左饰条 + accent 微光气泡 + 场景徽标
+   ============================================================ */
+.message-item.proactive {
+    position: relative;
+}
+.message-item.proactive::before {
+    content: '';
+    position: absolute;
+    left: -2px;
+    top: 10px;
+    bottom: 10px;
+    width: 3px;
+    border-radius: 3px;
+    background: color-mix(in srgb, var(--highlight-text) 75%, transparent);
+    opacity: 0.75;
+}
+.message-item.proactive.assistant .md-content {
+    border: 1px solid color-mix(in srgb, var(--highlight-text) 38%, var(--border-color));
+    box-shadow:
+        inset 0 0 0 1px color-mix(in srgb, var(--highlight-text) 8%, transparent),
+        0 1px 8px color-mix(in srgb, var(--highlight-text) 12%, transparent);
+}
+body.light-theme .message-item.proactive.assistant .md-content {
+    border: 1px solid color-mix(in srgb, var(--highlight-text) 30%, var(--border-color));
+}
+/* 场景徽标（名称时间行内的小标签） */
+.proactive-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    margin-left: 6px;
+    padding: 1px 7px;
+    font-size: 0.72em;
+    line-height: 1.5;
+    border-radius: 8px;
+    color: color-mix(in srgb, var(--highlight-text) 82%, var(--primary-text));
+    background: color-mix(in srgb, var(--highlight-text) 12%, transparent);
+    border: 1px solid color-mix(in srgb, var(--highlight-text) 30%, transparent);
+    white-space: nowrap;
+    vertical-align: middle;
+}
+.proactive-badge::before {
+    content: '♥';
+    font-size: 0.85em;
+    opacity: 0.8;
+}
+/* 跨天分隔条（悄悄话话题里的时间分界） */
+.proactive-divider {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    margin: 14px 0 6px;
+    color: var(--secondary-text);
+    font-size: 0.78em;
+    opacity: 0.75;
+    user-select: none;
+}
+.proactive-divider::before,
+.proactive-divider::after {
+    content: '';
+    flex: 1;
+    max-width: 32%;
+    height: 1px;
+    background: color-mix(in srgb, var(--border-color) 65%, transparent);
+}
