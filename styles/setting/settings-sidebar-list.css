@@ -352,6 +352,38 @@ body:not(.light-theme) .sidebar .topic-list .topic-unread-indicator {
     color: #ff9a9a;
 }
 
+/* 批6-B：悄悄话 topic 专属 💌 角标——贴在 avatar 右上角内侧，提示"她来找你" */
+.sidebar .topic-list .topic-item .proactive-badge {
+    position: absolute;
+    top: 6px;
+    left: 36px;
+    width: 16px;
+    height: 16px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 13px;
+    line-height: 1;
+    z-index: 2;
+    pointer-events: none;
+    filter: drop-shadow(0 0 2px color-mix(in srgb, var(--button-bg) 80%, transparent));
+    opacity: 0.82;
+    transition: opacity 0.2s ease, transform 0.2s ease;
+}
+
+.sidebar .topic-list .topic-item.has-unread-topic .proactive-badge {
+    opacity: 1;
+    transform: scale(1.06);
+}
+
+.sidebar .topic-list .topic-item:hover .proactive-badge {
+    opacity: 1;
+}
+
+body:not(.light-theme) .sidebar .topic-list .topic-item .proactive-badge {
+    opacity: 0.9;
+}
+
 .agents-title-pseudo-item .avatar {
     width: 42px;
     height: 42px;

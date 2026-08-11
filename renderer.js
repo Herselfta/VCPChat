@@ -552,9 +552,18 @@ import { setupEventListeners } from './modules/event-listeners.js';
             // 若该 agent 正是当前选中项，则自动切到主动联络 topic（轻轻打断看得到）
             if (window.chatManager && currentSelectedItem &&
                 currentSelectedItem.id === agentId && currentSelectedItem.type === 'agent') {
-                window.chatManager.selectTopic(topicId).catch(err => {
-                    console.error('[Renderer] selectTopic to proactive topic failed:', err);
-                });
+                // 批6-C：若用户正停在该悄悄话 topic，selectTopic 会因 currentTopicId===topicId
+                // 直接 return（chatManager.js:503-505），导致新消息不刷新。
+                // 改为直接 loadChatHistory 重载当前 topic，让新主动消息实时出现。
+                if (currentTopicId === topicId && typeof window.chatManager.loadChatHistory === 'function') {
+                    window.chatManager.loadChatHistory(agentId, 'agent', topicId).catch(err => {
+                        console.error('[Renderer] loadChatHistory for proactive topic failed:', err);
+                    });
+                } else {
+                    window.chatManager.selectTopic(topicId).catch(err => {
+                        console.error('[Renderer] selectTopic to proactive topic failed:', err);
+                    });
+                }
             }
             // toast 提醒（复用现有通知渲染的轻量提示）
             if (uiHelperFunctions && typeof uiHelperFunctions.showToastNotification === 'function') {

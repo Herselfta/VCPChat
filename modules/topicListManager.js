@@ -331,6 +331,7 @@ window.topicListManager = (() => {
         li.classList.toggle('active', isCurrentActiveTopic);
         li.classList.toggle('active-topic-glowing', isCurrentActiveTopic);
         li.classList.toggle('has-unread-topic', isPersistentlyUnread);
+        li.classList.toggle('proactive-topic', topic.isProactive === true);
 
         const avatarImg = document.createElement('img');
         avatarImg.classList.add('avatar');
@@ -351,6 +352,14 @@ window.topicListManager = (() => {
         messageCountSpan.textContent = '...';
 
         li.appendChild(avatarImg);
+
+        if (topic.isProactive === true) {
+            const proactiveBadge = document.createElement('span');
+            proactiveBadge.classList.add('proactive-badge');
+            proactiveBadge.textContent = '💌';
+            proactiveBadge.title = '这是专属悄悄话话题';
+            li.appendChild(proactiveBadge);
+        }
 
         if (topic.locked === false) {
             const unlockedIndicator = document.createElement('span');
