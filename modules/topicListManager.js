@@ -365,13 +365,6 @@ window.topicListManager = (() => {
         if (isPersistentlyUnread) {
             ensureTopicUnreadIndicator(li, topic.__calculatedUnreadCount);
         }
-        if (topic.isProactive === true) {
-            const proactiveBadge = document.createElement('span');
-            proactiveBadge.classList.add('proactive-badge');
-            proactiveBadge.textContent = '💌';
-            proactiveBadge.title = '这是专属悄悄话话题';
-            li.appendChild(proactiveBadge);
-        }
         li.appendChild(messageCountSpan);
 
         const observer = ensureTopicCountObserver();
