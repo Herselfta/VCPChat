@@ -352,28 +352,40 @@ body:not(.light-theme) .sidebar .topic-list .topic-unread-indicator {
     color: #ff9a9a;
 }
 
-/* 批6-B：悄悄话 topic 专属 💌 角标——贴在 avatar 右上角内侧，提示"她来找你" */
+/* 批6-B：悄悄话 topic 专属 💌 徽章——紧贴 message-count 左侧，两者视觉成一组 */
 .sidebar .topic-list .topic-item .proactive-badge {
-    position: absolute;
-    top: 6px;
-    left: 36px;
-    width: 16px;
-    height: 16px;
-    display: flex;
+    display: inline-flex;
     align-items: center;
     justify-content: center;
-    font-size: 13px;
-    line-height: 1;
-    z-index: 2;
+    flex: 0 0 auto;
+    padding: 2px 5px;
+    margin-left: auto;
+    margin-right: -3px;
+    border: 1px solid rgba(51, 51, 51, 0.08);
+    border-radius: 999px;
+    background: linear-gradient(
+        180deg,
+        color-mix(in srgb, var(--user-bubble-bg) 84%, rgba(255, 255, 255, 0.42)),
+        color-mix(in srgb, var(--user-bubble-bg) 68%, rgba(255, 255, 255, 0.2))
+    );
+    backdrop-filter: blur(10px) saturate(132%);
+    -webkit-backdrop-filter: blur(10px) saturate(132%);
+    box-shadow:
+        inset 2px -2px 1px -1px rgba(255, 255, 255, 0.72),
+        inset -2px 2px 1px -1px rgba(255, 255, 255, 0.62),
+        inset 0 0 1px rgba(0, 0, 0, 0.08);
+    color: var(--highlight-text);
+    font-size: 12px;
+    line-height: 1.2;
+    z-index: 1;
     pointer-events: none;
-    filter: drop-shadow(0 0 2px color-mix(in srgb, var(--button-bg) 80%, transparent));
-    opacity: 0.82;
-    transition: opacity 0.2s ease, transform 0.2s ease;
+    opacity: 0.92;
+    transition: opacity 0.2s ease;
 }
 
 .sidebar .topic-list .topic-item.has-unread-topic .proactive-badge {
+    margin-left: 5px;
     opacity: 1;
-    transform: scale(1.06);
 }
 
 .sidebar .topic-list .topic-item:hover .proactive-badge {
@@ -381,7 +393,19 @@ body:not(.light-theme) .sidebar .topic-list .topic-unread-indicator {
 }
 
 body:not(.light-theme) .sidebar .topic-list .topic-item .proactive-badge {
-    opacity: 0.9;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: linear-gradient(
+        180deg,
+        color-mix(in srgb, var(--user-bubble-bg) 58%, rgba(255, 255, 255, 0.08)),
+        color-mix(in srgb, var(--user-bubble-bg) 44%, rgba(255, 255, 255, 0.04))
+    );
+    backdrop-filter: blur(8px) saturate(120%);
+    -webkit-backdrop-filter: blur(8px) saturate(120%);
+    box-shadow:
+        inset 1px -1px 1px -1px rgba(255, 255, 255, 0.18),
+        inset -1px 1px 1px -1px rgba(255, 255, 255, 0.12),
+        inset 0 0 0 1px rgba(255, 255, 255, 0.04);
+    opacity: 0.95;
 }
 
 .agents-title-pseudo-item .avatar {
