@@ -1845,6 +1845,34 @@
         </div>
     </template>
 
+    <!-- 批6-D：悄悄话注入话题选择器 -->
+    <template id="whisperInjectModalTemplate">
+        <div class="modal" id="whisperInjectModal">
+            <div class="modal-content">
+                <span class="close-button" onclick="uiHelperFunctions.closeModal('whisperInjectModal')">×</span>
+                <h2>把悄悄话注入到话题</h2>
+                <div id="whisper-inject-body">
+                    <div class="form-group">
+                        <label for="whisperInjectSearch">搜索话题:</label>
+                        <input type="text" id="whisperInjectSearch" placeholder="输入关键词筛选话题...">
+                    </div>
+                    <ul id="whisperInjectTopicList" class="agent-list">
+                        <!-- 目标话题将在此列出 -->
+                    </ul>
+                    <div class="form-group">
+                        <label for="whisperInjectNewName">或新建话题 (留空则用默认名):</label>
+                        <input type="text" id="whisperInjectNewName" placeholder="例如：周末计划">
+                    </div>
+                    <div class="form-actions">
+                        <button type="button" class="button-secondary"
+                            onclick="uiHelperFunctions.closeModal('whisperInjectModal')">取消</button>
+                        <button type="button" id="confirmWhisperInjectBtn" class="button-primary" disabled>确认注入</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </template>
+
     <template id="regexRuleModalTemplate">
         <div class="modal" id="regexRuleModal">
             <div class="modal-content">

@@ -2272,6 +2272,7 @@ let mainRendererReferences = {
     },
     summarizeTopicFromMessages: async () => "",
     handleCreateBranch: () => { },
+    handleBranchWhisper: () => { },
     // activeStreamingMessageId: null, // ID of the message currently being streamed - REMOVED
 };
 
@@ -2358,6 +2359,8 @@ function removeMessageById(messageId, saveHistory = false) {
                     mainRendererReferences.electronAPI.saveGroupChatHistory(currentSelectedItemVal.id, currentTopicIdVal, currentChatHistoryArray);
                 }
             }
+            // 删除写盘后刷新话题列表，让消息数徽标重新统计（loadTopicMessageCount 靠 countLoaded 缓存，不重建 li 不会重算）
+            try { window.topicListManager?.loadTopicList?.(); } catch (_) {}
         }
     }
 }

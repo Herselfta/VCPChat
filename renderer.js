@@ -470,6 +470,14 @@ import { setupEventListeners } from './modules/event-listeners.js';
                 } else {
                     console.error('[MessageRenderer] chatManager not available for handleCreateBranch');
                 }
+            },
+            handleBranchWhisper: (method, selectedMessage) => {
+                if (window.chatManager && typeof window.chatManager.handleBranchWhisper === 'function') {
+                    return window.chatManager.handleBranchWhisper(method, selectedMessage);
+                } else {
+                    console.error('[MessageRenderer] chatManager.handleBranchWhisper not available');
+                    uiHelperFunctions?.showToastNotification?.('续聊/注入功能未就绪。', 'error');
+                }
             }
         });
 

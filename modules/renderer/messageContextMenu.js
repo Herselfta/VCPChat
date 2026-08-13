@@ -208,6 +208,42 @@ function showContextMenu(event, messageItem, message) {
             menu.appendChild(createBranchOption);
         }
 
+        // 批6-D：悄悄话消息专属——新开话题续聊 / 注入当前话题。
+        // 仅对主动消息（proactive）生效；后端 proactiveInbox.js 已把 proactive:true 持久化进 history。
+        if (message.proactive === true && message.role === 'assistant' && currentSelectedItemVal.type === 'agent') {
+            const scenarioLabel = message.scenario || '悄悄话';
+
+            const continueNewTopicOption = document.createElement('div');
+            continueNewTopicOption.classList.add('context-menu-item');
+            continueNewTopicOption.innerHTML = `<i class="fas fa-comment-dots"></i> 新开话题续聊`;
+            continueNewTopicOption.title = `把这条「${scenarioLabel}」带到一个新话题接着聊`;
+            continueNewTopicOption.onclick = () => {
+                if (typeof mainRefs.handleBranchWhisper === 'function') {
+                    mainRefs.handleBranchWhisper('newTopic', message);
+                } else {
+                    console.error('[ContextMenu] handleBranchWhisper not available on mainRefs');
+                    mainRefs.uiHelper?.showToastNotification?.('续聊功能未就绪。', 'error');
+                }
+                closeContextMenu();
+            };
+            menu.appendChild(continueNewTopicOption);
+
+            const injectOption = document.createElement('div');
+            injectOption.classList.add('context-menu-item');
+            injectOption.innerHTML = `<i class="fas fa-level-down-alt"></i> 注入到话题…`;
+            injectOption.title = `把这条「${scenarioLabel}」注入到该 Agent 的某个普通话题`;
+            injectOption.onclick = () => {
+                if (typeof mainRefs.handleBranchWhisper === 'function') {
+                    mainRefs.handleBranchWhisper('inject', message);
+                } else {
+                    console.error('[ContextMenu] handleBranchWhisper not available on mainRefs');
+                    mainRefs.uiHelper?.showToastNotification?.('注入功能未就绪。', 'error');
+                }
+                closeContextMenu();
+            };
+            menu.appendChild(injectOption);
+        }
+
         const forwardOption = document.createElement('div');
         forwardOption.classList.add('context-menu-item');
         forwardOption.innerHTML = `<i class="fas fa-share"></i> 转发消息`;

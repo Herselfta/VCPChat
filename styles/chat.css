@@ -1169,6 +1169,36 @@ body.light-theme .suggestion-item {
    margin-right: 12px;
 }
 
+/* 批6-D：悄悄话注入话题选择器列表项样式（复用转发列表范式） */
+#whisperInjectTopicList .agent-item {
+   display: flex;
+   align-items: center;
+   padding: 8px 10px;
+   border-radius: 4px;
+   cursor: pointer;
+   transition: background-color 0.2s ease;
+}
+
+#whisperInjectTopicList .agent-item:hover,
+#whisperInjectTopicList .agent-item.selected {
+   background-color: var(--accent-bg);
+}
+
+#whisperInjectTopicList .agent-item.selected {
+   color: var(--highlight-text);
+   font-weight: 500;
+}
+
+#whisperInjectTopicList .agent-item .agent-name {
+   flex: 1;
+}
+
+/* disabled 状态的确认按钮给个灰态，避免看着可点但其实禁用 */
+#confirmWhisperInjectBtn:disabled {
+   opacity: 0.5;
+   cursor: not-allowed;
+}
+
 #forwardTargetSearch,
 #forwardAdditionalComment {
    width: 100%;

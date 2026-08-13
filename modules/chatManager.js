@@ -1646,6 +1646,268 @@ window.chatManager = (() => {
         }
     }
 
+    // 批6-D：悄悄话两按钮的后端实现（与 handleCreateBranch 并列，复用其范式）。
+    // - method='newTopic'：把一条 proactive assistant 消息带到一个新普通话题接着聊
+    // - method='inject'  ：把消息注入当前正停的普通话题（同 agent、且非悄悄话 topic 才放行）
+    // 注：悄悄话消息由后端 proactiveInbox.js 写入 history 时标记 proactive:true；topic 标记 isProactive:true。
+    async function handleBranchWhisper(method, selectedMessage) {
+        const currentSelectedItem = currentSelectedItemRef.get();
+        const currentTopicId = currentTopicIdRef.get();
+
+        if (currentSelectedItem?.type !== 'agent' || !currentSelectedItem.id) {
+            uiHelper.showToastNotification('续聊/注入仅在 Agent 聊天中可用。', 'warning');
+            return;
+        }
+        if (!selectedMessage || selectedMessage.role !== 'assistant' || selectedMessage.proactive !== true) {
+            uiHelper.showToastNotification('只能对悄悄话（主动）消息执行此操作。', 'warning');
+            return;
+        }
+        if (window.flowlockManager?.isAgentLocked?.(currentSelectedItem.id)) {
+            uiHelper.showToastNotification('该 Agent 正在心流锁中，暂不能续聊/注入。', 'warning');
+            return;
+        }
+
+        const itemId = currentSelectedItem.id;
+        const messageText = (typeof selectedMessage.content === 'string')
+            ? selectedMessage.content
+            : (selectedMessage.content?.text || '');
+
+        if (!messageText.trim()) {
+            uiHelper.showToastNotification('这条悄悄话没有文本内容，无法续聊/注入。', 'warning');
+            return;
+        }
+
+        try {
+            const itemConfig = await electronAPI.getAgentConfig(itemId);
+            if (!itemConfig || itemConfig.error) {
+                uiHelper.showToastNotification(`续聊失败：无法获取助手配置。${itemConfig?.error || ''}`, 'error');
+                return;
+            }
+
+            // 取源消息时间，用于续聊/注入时的归属说明
+            const sourceTs = (typeof selectedMessage.timestamp === 'number') ? selectedMessage.timestamp : Date.now();
+            const sourceDate = new Date(sourceTs);
+            const pad = (n) => String(n).padStart(2, '0');
+            const sourceLabel = `${sourceDate.getFullYear()}-${pad(sourceDate.getMonth() + 1)}-${pad(sourceDate.getDate())} ${pad(sourceDate.getHours())}:${pad(sourceDate.getMinutes())}`;
+            const attribution = `(续自 ${selectedMessage.name || itemConfig.name || '悄悄话'} · ${sourceLabel})`;
+            // 复刻的消息标注来源、保留主动身份字段，但不再是 proactive（避免在新话题里再次当作心跳条目）
+            const branchMessage = {
+                role: 'assistant',
+                name: selectedMessage.name || itemConfig.name || 'AI',
+                avatarUrl: selectedMessage.avatarUrl || itemConfig.avatarUrl,
+                avatarColor: selectedMessage.avatarColor || itemConfig.config?.avatarCalculatedColor,
+                content: `${attribution}\n${messageText}`,
+                timestamp: sourceTs,
+                id: `msg_${Date.now()}_whisper_${Math.random().toString(36).substring(2, 9)}`,
+                branchedFromProactive: true
+            };
+
+            if (method === 'newTopic') {
+                const proactiveTopic = (itemConfig.topics || []).find(t => t.id === currentTopicId);
+                const sourceTopicName = normalizeTopicTitle(proactiveTopic ? proactiveTopic.name : '悄悄话');
+                const newTopicName = `${sourceTopicName} (续聊)`;
+
+                const createResult = await electronAPI.createNewTopicForAgent(itemId, newTopicName, false, false);
+                if (!createResult || !createResult.success || !createResult.topicId) {
+                    uiHelper.showToastNotification(`未能创建续聊话题: ${createResult ? createResult.error : '未知错误'}`, 'error');
+                    return;
+                }
+                const newTopicId = createResult.topicId;
+                const newHistory = [branchMessage];
+                const saveResult = await electronAPI.saveChatHistory(itemId, newTopicId, newHistory);
+                if (!saveResult || !saveResult.success) {
+                    uiHelper.showToastNotification(`续聊话题已建但写入历史失败: ${saveResult ? saveResult.error : '未知错误'}`, 'error');
+                    await electronAPI.deleteTopic(itemId, newTopicId);
+                    return;
+                }
+
+                currentTopicIdRef.set(newTopicId);
+                if (messageRenderer) messageRenderer.setCurrentTopicId(newTopicId);
+                if (document.getElementById('tabContentTopics')?.classList.contains('active') && topicListManager) {
+                    await topicListManager.loadTopicList();
+                }
+                await loadChatHistory(itemId, 'agent', newTopicId);
+                localStorage.setItem(`lastActiveTopic_${itemId}_agent`, newTopicId);
+                uiHelper.showToastNotification(`已新开话题 "${newTopicName}"，把这条悄悄话带过来接着聊 ♥`);
+
+            } else if (method === 'inject') {
+                // 批6-D：悄悄话被关在专属话题里，没法"在停于别的普通话题时"右键它。
+                // 故注入改为弹话题选择器：从该 Agent 所有非悄悄话话题里选一个目标，
+                // 或直接在 modal 里新建一个普通话题，把 branchMessage 注入过去。
+                const candidateTopics = (itemConfig.topics || [])
+                    .filter(t => t.isProactive !== true)
+                    .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+
+                await openWhisperInjectModal({
+                    agentId: itemId,
+                    agentName: itemConfig.name || 'AI',
+                    topics: candidateTopics,
+                    branchMessage,
+                    sourceLabel
+                });
+            } else {
+                uiHelper.showToastNotification(`未知的续聊操作: ${method}`, 'warning');
+            }
+        } catch (error) {
+            console.error('[ChatManager] handleBranchWhisper error:', error);
+            uiHelper.showToastNotification(`续聊/注入时发生内部错误: ${error.message}`, 'error');
+        }
+    }
+
+    // 批6-D：注入执行体——把 branchMessage append 到目标话题（读-改-写，避免覆盖）。
+    // 成功后切到目标话题并刷新。用于 modal 确认后的实际写入。
+    async function performWhisperInject(agentId, targetTopicId, targetTopicName, branchMessage) {
+        try {
+            const existing = await electronAPI.getChatHistory(agentId, targetTopicId);
+            if (!existing || existing.error) {
+                uiHelper.showToastNotification(`注入失败：无法读取目标话题历史。${existing?.error || ''}`, 'error');
+                return false;
+            }
+            const finalHistory = [...existing, branchMessage];
+            const saveResult = await electronAPI.saveChatHistory(agentId, targetTopicId, finalHistory);
+            if (!saveResult || !saveResult.success) {
+                uiHelper.showToastNotification(`注入写入失败: ${saveResult ? saveResult.error : '未知错误'}`, 'error');
+                return false;
+            }
+
+            currentTopicIdRef.set(targetTopicId);
+            if (messageRenderer) messageRenderer.setCurrentTopicId(targetTopicId);
+            currentChatHistoryRef.set(finalHistory);
+            await loadChatHistory(agentId, 'agent', targetTopicId);
+            localStorage.setItem(`lastActiveTopic_${agentId}_agent`, targetTopicId);
+            // 刷新话题列表：目标话题的消息数徽标需重新统计（loadTopicMessageCount 靠 countLoaded 缓存，注入改变了 history 必须重建 li 才会重算）
+            if (topicListManager) {
+                try { await topicListManager.loadTopicList(); } catch (_) {}
+            }
+            uiHelper.showToastNotification(`已把这条悄悄话注入话题 "${targetTopicName}" ♪`);
+            return true;
+        } catch (err) {
+            console.error('[ChatManager] performWhisperInject error:', err);
+            uiHelper.showToastNotification(`注入时发生内部错误: ${err.message}`, 'error');
+            return false;
+        }
+    }
+
+    // 批6-D：悄悄话注入话题选择器 modal。
+    // 列出该 Agent 所有非悄悄话话题供选择，或允许用户新建一个普通话题。
+    async function openWhisperInjectModal({ agentId, agentName, topics, branchMessage, sourceLabel }) {
+        uiHelper.openModal('whisperInjectModal');
+
+        const modal = document.getElementById('whisperInjectModal');
+        const list = document.getElementById('whisperInjectTopicList');
+        const searchInput = document.getElementById('whisperInjectSearch');
+        const newNameInput = document.getElementById('whisperInjectNewName');
+        const confirmBtn = document.getElementById('confirmWhisperInjectBtn');
+
+        if (!modal || !list || !searchInput || !newNameInput || !confirmBtn) {
+            console.error('[ChatManager] whisperInjectModal elements missing');
+            uiHelper.showToastNotification('注入窗口未能正常打开。', 'error');
+            return;
+        }
+
+        let selectedTopic = null; // { id, name } 选中已有话题；为 null 表示走新建路径
+
+        list.innerHTML = '';
+        confirmBtn.disabled = true;
+
+        const renderTopicItem = (topic) => {
+            const li = document.createElement('li');
+            li.className = 'agent-item';
+            li.dataset.id = topic.id;
+            li.dataset.name = topic.name || '未命名话题';
+
+            const nameSpan = document.createElement('span');
+            nameSpan.className = 'agent-name';
+            const createdLabel = topic.createdAt
+                ? new Date(topic.createdAt).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+                : '';
+            nameSpan.textContent = `${topic.name || '未命名话题'}${createdLabel ? `  ·  ${createdLabel}` : ''}`;
+
+            li.appendChild(nameSpan);
+            li.onclick = () => {
+                const prev = list.querySelector('.selected');
+                if (prev) prev.classList.remove('selected');
+                li.classList.add('selected');
+                selectedTopic = { id: topic.id, name: topic.name || '未命名话题' };
+                // 选了已有话题就清空新建输入，避免歧义
+                newNameInput.value = '';
+                confirmBtn.disabled = false;
+            };
+            return li;
+        };
+
+        if (topics.length === 0) {
+            const empty = document.createElement('li');
+            empty.textContent = '该 Agent 暂无普通话题，请在下方新建一个。';
+            empty.style.opacity = '0.6';
+            empty.style.cursor = 'default';
+            list.appendChild(empty);
+        } else {
+            topics.forEach(t => list.appendChild(renderTopicItem(t)));
+        }
+
+        // 搜索过滤
+        searchInput.value = '';
+        searchInput.oninput = () => {
+            const term = searchInput.value.trim().toLowerCase();
+            list.querySelectorAll('.agent-item').forEach(item => {
+                const name = (item.dataset.name || '').toLowerCase();
+                item.style.display = (!term || name.includes(term)) ? '' : 'none';
+            });
+        };
+
+        // 在新建输入框打字 → 切到新建路径，取消已有话题选中
+        newNameInput.value = '';
+        newNameInput.oninput = () => {
+            const typing = newNameInput.value.trim();
+            if (typing) {
+                const prev = list.querySelector('.selected');
+                if (prev) prev.classList.remove('selected');
+                selectedTopic = null;
+                confirmBtn.disabled = false;
+            } else if (!selectedTopic) {
+                confirmBtn.disabled = true;
+            }
+        };
+
+        // 确认按钮
+        const onConfirm = async () => {
+            confirmBtn.disabled = true; // 防重复点击
+            const newName = newNameInput.value.trim();
+
+            try {
+                if (newName) {
+                    // 新建话题路径
+                    const createResult = await electronAPI.createNewTopicForAgent(agentId, newName, false, false);
+                    if (!createResult || !createResult.success || !createResult.topicId) {
+                        uiHelper.showToastNotification(`新建话题失败: ${createResult ? createResult.error : '未知错误'}`, 'error');
+                        confirmBtn.disabled = false;
+                        return;
+                    }
+                    if (document.getElementById('tabContentTopics')?.classList.contains('active') && topicListManager) {
+                        await topicListManager.loadTopicList();
+                    }
+                    const ok = await performWhisperInject(agentId, createResult.topicId, newName, branchMessage);
+                    if (ok) uiHelper.closeModal('whisperInjectModal');
+                    else confirmBtn.disabled = false;
+                } else if (selectedTopic) {
+                    // 注入已有话题
+                    const ok = await performWhisperInject(agentId, selectedTopic.id, selectedTopic.name, branchMessage);
+                    if (ok) uiHelper.closeModal('whisperInjectModal');
+                    else confirmBtn.disabled = false;
+                } else {
+                    uiHelper.showToastNotification('请选一个话题，或在下方新建一个。', 'warning');
+                    confirmBtn.disabled = false;
+                }
+            } catch (err) {
+                console.error('[ChatManager] whisper inject confirm error:', err);
+                uiHelper.showToastNotification(`注入时发生错误: ${err.message}`, 'error');
+                confirmBtn.disabled = false;
+            }
+        };
+        confirmBtn.onclick = onConfirm;
+    }
+
     async function handleForwardMessage(target, content, attachments) {
         const { messageInput } = elements;
         
@@ -1824,6 +2086,7 @@ window.chatManager = (() => {
         displayNoItemSelected,
         attemptTopicSummarizationIfNeeded,
         handleCreateBranch,
+        handleBranchWhisper,
         handleForwardMessage,
         removeAttachmentFromMessage,
         addAttachmentsToMessage,
