@@ -229,7 +229,7 @@ async function appendProactiveMessage(agentId, topicId, agentName, content, extr
 
   // 通知渲染进程：刷新历史 + 侧边未读 + toast
   if (deps.notify && typeof deps.notify === 'function') {
-    try { deps.notify({ agentId, topicId, messageId, agentName, scenario: extra.scenario || 'proactive' }); } catch (_) {}
+    try { deps.notify({ agentId, topicId, messageId, agentName, scenario: extra.scenario || 'proactive', notifyLevel: extra.notifyLevel, message: content }); } catch (_) {}
   }
 
   return { success: true, messageId };

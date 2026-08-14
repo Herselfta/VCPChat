@@ -12,7 +12,7 @@ require = function (id) {
     return result;
 };
 
-const { app, BrowserWindow, ipcMain, nativeTheme, globalShortcut, screen, clipboard, shell, dialog, protocol, Tray, Menu } = require('electron'); // Added screen, clipboard, and shell
+const { app, BrowserWindow, ipcMain, nativeTheme, globalShortcut, screen, clipboard, shell, dialog, protocol, Tray, Menu, Notification } = require('electron'); // Added screen, clipboard, and shell; 批7-E: Notification 用于 OS 原生通知
 const path = require('path');
 const crypto = require('crypto');
 const fs = require('fs-extra'); // Using fs-extra for convenience
@@ -1082,11 +1082,13 @@ if (!gotTheLock) {
                 agentDir: AGENT_DIR,
                 userDataDir: USER_DATA_DIR,
                 agentConfigManager,
-                notify: ({ agentId, topicId, messageId, agentName, scenario }) => {
+                notify: ({ agentId, topicId, messageId, agentName, scenario, notifyLevel, message }) => {
                     if (!mainWindow || mainWindow.isDestroyed()) return;
                     mainWindow.webContents.send('proactive-notification', {
-                        agentId, topicId, messageId, agentName, scenario,
+                        agentId, topicId, messageId, agentName, scenario, notifyLevel,
                     });
+                    // 批7-E：按通知级别弹 OS 原生通知（silent 只留应用内痕迹）
+                    osNotifyProactive({ agentName, message, notifyLevel, agentId, topicId });
                 },
             });
             console.log('[ProactiveInbox] initialized.');
@@ -1351,6 +1353,53 @@ if (!gotTheLock) {
 
     // VCP Server Communication is now handled in modules/ipc/chatHandlers.js
 
+    // 批7-E：OS 原生通知（全局提醒穿透应用边界）
+    // notifyLevel 契约（VCPToolBox AgentHeartbeat notifyLevelFor）：
+    //   silent —— 只落悄悄话话题+应用内未读，不弹 OS toast（心流中/关怀式低打扰）
+    //   toast —— 弹 Windows 原生 toast（默认）
+    //   toast_sound —— toast + 渲染层一声轻响
+    //   flash —— 任务栏 flashFrame 闪烁
+    // 未知/缺省 → 回退 toast（向后兼容旧后端载荷）。
+    // 通知引用必须保活（GC 会吞未引用的 Electron Notification，导致不弹/点击无效）。
+    const liveNotifications = new Set();
+    function osNotifyProactive({ agentName, message, notifyLevel, agentId, topicId }) {
+        if (!mainWindow || mainWindow.isDestroyed()) return;
+        const level = ['silent', 'toast', 'toast_sound', 'flash'].includes(notifyLevel) ? notifyLevel : 'toast';
+        if (level === 'silent') return; // 静默：应用内已有 topic+未读红点，不穿透
+        // flash：任务栏闪烁（窗口不可见时才闪，可见时用 toast 足够）
+        if (level === 'flash' && !mainWindow.isVisible()) {
+            try { mainWindow.flashFrame(true); } catch (_) {}
+        }
+        // toast / toast_sound：弹原生通知。主进程 Notification 在窗口隐藏时照样弹。
+        try {
+            const iconPath = path.join(__dirname, 'assets', 'icon.png');
+            const notification = new Notification({
+                title: `${agentName} 悄悄戳了戳你`,
+                body: String(message || '').slice(0, 200),
+                icon: fs.existsSync(iconPath) ? iconPath : undefined,
+                silent: true, // 声音交给渲染层按 toast_sound 精细控制，不用系统默认音
+            });
+            liveNotifications.add(notification);
+            const cleanup = () => liveNotifications.delete(notification);
+            notification.on('close', cleanup);
+            notification.on('click', () => {
+                cleanup();
+                // 聚焦窗口 + 让渲染层强跳进该悄悄话话题（携带 focus 标志复用现有通道）
+                if (!mainWindow || mainWindow.isDestroyed()) return;
+                try { mainWindow.flashFrame(false); } catch (_) {}
+                if (mainWindow.isMinimized()) mainWindow.restore();
+                mainWindow.show();
+                mainWindow.focus();
+                mainWindow.webContents.send('proactive-notification', {
+                    agentId, topicId, agentName, scenario: 'os_notification_click', focus: true,
+                });
+            });
+            notification.show();
+        } catch (err) {
+            console.error('[OsNotify] failed to show native notification:', err.message);
+        }
+    }
+
     // Agent 主动联络消息处理：解析 agent → 找/建专用 topic → 注入历史 → 通知渲染。
     async function handleProactiveMessage(payload) {
         const { agentName, message, scenario, runId } = payload || {};
@@ -1363,7 +1412,8 @@ if (!gotTheLock) {
         }
         const { topicId } = await proactiveInbox.ensureProactiveTopic(agentId, agentName);
         if (!topicId) throw new Error('Failed to ensure proactive topic.');
-        const result = await proactiveInbox.appendProactiveMessage(agentId, topicId, agentName, message, { scenario, runId });
+        // 批7-E：把后端算好的通知级别透传给 inbox（notify 回调里弹 OS 通知）
+        const result = await proactiveInbox.appendProactiveMessage(agentId, topicId, agentName, message, { scenario, runId, notifyLevel: payload.notifyLevel });
         if (!result || result.error) throw new Error(result && result.error || 'appendProactiveMessage failed');
         console.log(`[ProactiveInbox] Injected proactive message into ${agentName} topic ${topicId}: ${message.substring(0, 80)}`);
         return result;

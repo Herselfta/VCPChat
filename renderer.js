@@ -544,10 +544,39 @@ import { setupEventListeners } from './modules/event-listeners.js';
         }
     });
 
+    // 批7-E：主动消息轻响（toast_sound 级别）。Web Audio 合成短促双音，无需外部音频资产，
+    // 不走 rust_audio_engine（那是重量级 HIFI 播放器）。上下文可能被 autoplay 策略挂起，
+    // resume 失败则静默跳过——轻响是锦上添花，不是关键路径。
+    let proactiveChimeCtx = null;
+    function playProactiveChime() {
+        try {
+            const Ctx = window.AudioContext || window.webkitAudioContext;
+            if (!Ctx) return;
+            if (!proactiveChimeCtx) proactiveChimeCtx = new Ctx();
+            const ctx = proactiveChimeCtx;
+            if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+            const now = ctx.currentTime;
+            [880, 1174.66].forEach((freq, i) => {
+                const osc = ctx.createOscillator();
+                const gain = ctx.createGain();
+                osc.type = 'sine';
+                osc.frequency.value = freq;
+                const t0 = now + i * 0.12;
+                gain.gain.setValueAtTime(0.0001, t0);
+                gain.gain.exponentialRampToValueAtTime(0.12, t0 + 0.02);
+                gain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.35);
+                osc.connect(gain).connect(ctx.destination);
+                osc.start(t0);
+                osc.stop(t0 + 0.4);
+            });
+        } catch (_) { /* 静默：轻响不可用不阻断通知流程 */ }
+    }
+
     // Agent 主动联络：告知用户有新的主动消息 → 刷新会话列表 + 若该 agent 已选中则切到主动 topic
+    // 批7-E：focus=true（OS 通知点击）→ 强跳进该 agent 的悄悄话话题；toast_sound → 一声轻响
     if (chatAPI.onProactiveNotification) {
-        chatAPI.onProactiveNotification(({ agentId, topicId, agentName, scenario }) => {
-            console.log(`[Renderer] Proactive notification from ${agentName} (scenario=${scenario})`);
+        chatAPI.onProactiveNotification(async ({ agentId, topicId, agentName, scenario, notifyLevel, focus }) => {
+            console.log(`[Renderer] Proactive notification from ${agentName} (scenario=${scenario}, level=${notifyLevel}, focus=${!!focus})`);
             // 刷新侧边列表，让新 topic/未读态可见
             if (window.topicListManager && typeof window.topicListManager.loadTopicList === 'function') {
                 window.topicListManager.loadTopicList();
@@ -557,9 +586,14 @@ import { setupEventListeners } from './modules/event-listeners.js';
                 if (typeof window.itemListManager.loadItems === 'function') window.itemListManager.loadItems();
                 if (typeof window.itemListManager.updateUnreadBadges === 'function') window.itemListManager.updateUnreadBadges();
             }
-            // 若该 agent 正是当前选中项，则自动切到主动联络 topic（轻轻打断看得到）
-            if (window.chatManager && currentSelectedItem &&
-                currentSelectedItem.id === agentId && currentSelectedItem.type === 'agent') {
+            // toast_sound 级别：一声轻响（Web Audio 短促音，无外部资产）
+            if (notifyLevel === 'toast_sound') {
+                playProactiveChime();
+            }
+            // 该 agent 已是当前选中项 → 直接切到主动 topic（轻轻打断看得到）
+            const agentAlreadySelected = window.chatManager && currentSelectedItem &&
+                currentSelectedItem.id === agentId && currentSelectedItem.type === 'agent';
+            if (agentAlreadySelected) {
                 // 批6-C：若用户正停在该悄悄话 topic，selectTopic 会因 currentTopicId===topicId
                 // 直接 return（chatManager.js:503-505），导致新消息不刷新。
                 // 改为直接 loadChatHistory 重载当前 topic，让新主动消息实时出现。
@@ -571,6 +605,16 @@ import { setupEventListeners } from './modules/event-listeners.js';
                     window.chatManager.selectTopic(topicId).catch(err => {
                         console.error('[Renderer] selectTopic to proactive topic failed:', err);
                     });
+                }
+            } else if (focus) {
+                // 批7-E：OS 通知点击 → 强跳进该 agent 的悄悄话话题（即使该 agent 未选中）
+                try {
+                    const config = (chatAPI.getAgentConfig) ? await chatAPI.getAgentConfig(agentId) : null;
+                    const fullConfig = (config && !config.error) ? config : null;
+                    await window.chatManager.selectItem(agentId, 'agent', agentName, fullConfig?.avatarUrl || null, fullConfig);
+                    await window.chatManager.selectTopic(topicId);
+                } catch (err) {
+                    console.error('[Renderer] focus-jump to proactive topic failed:', err);
                 }
             }
             // toast 提醒（复用现有通知渲染的轻量提示）
