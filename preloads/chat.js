@@ -104,6 +104,7 @@ function createCatalog(ops) {
         loadSettings: query(() => ops.invoke('load-settings')),
         loadWebindexModels: query(() => ops.invoke('load-webindex-models')),
         saveSettings: query((settings) => ops.invoke('save-settings', settings)),
+        onSettingsExternalUpdated: subscription(ops.subscribe('settings-external-updated', (_event, payload) => payload)),
         saveUserAvatar: query((avatarData) => ops.invoke('save-user-avatar', avatarData)),
         saveAvatarColor: query((data) => ops.invoke('save-avatar-color', data)),
         readImageFromClipboard: query(async () => {
@@ -308,7 +309,6 @@ function createCatalog(ops) {
         saveCanvasFile: command((file) => ops.send('save-canvas-file', file)),
         onCanvasLoadData: subscription(ops.subscribe('canvas-load-data', (_event, data) => data)),
         onCanvasFileChanged: subscription(ops.subscribe('canvas-file-changed', (_event, file) => file)),
-        onExternalFileChanged: subscription(ops.subscribe('external-file-changed', (_event, file) => file)),
         onCanvasContentUpdate: subscription(ops.subscribe('canvas-content-update', (_event, data) => data)),
         onLoadCanvasFileByPath: subscription(ops.subscribe('load-canvas-file-by-path', (_event, filePath) => filePath)),
         onCanvasWindowClosed: subscription(ops.subscribe('canvas-window-closed', () => undefined)),
@@ -469,6 +469,7 @@ const ALLOWED_KEYS = [
     "loadSettings",
     "loadWebindexModels",
     "saveSettings",
+    "onSettingsExternalUpdated",
     "saveUserAvatar",
     "saveAvatarColor",
     "readImageFromClipboard",

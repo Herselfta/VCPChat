@@ -1099,7 +1099,7 @@ if (!gotTheLock) {
         appSettingsManager.startAutoBackup(USER_DATA_DIR); // Start auto backup
         agentConfigManager.startCleanupTimer(); // Start agent config cleanup
 
-        settingsHandlers.initialize({ SETTINGS_FILE, USER_AVATAR_FILE, AGENT_DIR, settingsManager: appSettingsManager, agentConfigManager }); // Initialize settings handlers
+        settingsHandlers.initialize({ SETTINGS_FILE, USER_AVATAR_FILE, AGENT_DIR, settingsManager: appSettingsManager, agentConfigManager, mainWindow }); // Initialize settings handlers
         ragHandlers.initialize({ mainWindow, openChildWindows, settingsManager: appSettingsManager, SETTINGS_FILE });
 
         // RAG 独立模式：不创建主窗口，仅初始化 RAG 所需 IPC 并直接打开 RAG 窗口
@@ -1128,8 +1128,6 @@ if (!gotTheLock) {
                 const vcpServerUrl = settings.vcpServerUrl;
                 const vcpApiKey = settings.vcpApiKey; // Get the API key
 
-                console.log(`[Main - fetchAndCacheModels] Read activeUpstreamProvider:`, settings.activeUpstreamProvider);
-
                 if (!vcpServerUrl) {
                     console.warn('[Main] VCP Server URL is not configured. Cannot fetch models.');
                     cachedModels = []; // Clear cache if URL is not set
@@ -1139,6 +1137,8 @@ if (!gotTheLock) {
                 const urlObject = new URL(vcpServerUrl);
                 const baseUrl = `${urlObject.protocol}//${urlObject.host}`;
                 const modelsUrl = new URL('/v1/models', baseUrl).toString();
+
+                console.log(`[Main - fetchAndCacheModels] Read activeUpstreamProvider:`, settings.activeUpstreamProvider);
 
                 console.log(`[Main] Fetching models from: ${modelsUrl}`);
                 
@@ -1442,7 +1442,8 @@ if (!gotTheLock) {
             startSelectionListener: assistantHandlers.startSelectionListener,
             getMusicState: musicHandlers.getMusicState,
             fileWatcher, // 注入文件监控器
-            agentConfigManager
+            agentConfigManager,
+            settingsManager: appSettingsManager
         });
 
         // A renderer claims a lease before beginning asynchronous selection.
@@ -1485,28 +1486,6 @@ if (!gotTheLock) {
             }
             return historyWatcherLeases.stop(ownerId, leaseToken);
         });
-
-        // Agent 主动联络收件箱：初始化（agentConfigManager + mainWindow 就绪后调用）。
-        // 收到 agent_proactive_message 后在主进程注入专用 topic；渲染进程收到
-        // proactive-notification 事件跳转/标记未读 + 刷新历史。
-        try {
-            proactiveInbox.init({
-                agentDir: AGENT_DIR,
-                userDataDir: USER_DATA_DIR,
-                agentConfigManager,
-                notify: ({ agentId, topicId, messageId, agentName, scenario, notifyLevel, message }) => {
-                    if (!mainWindow || mainWindow.isDestroyed()) return;
-                    mainWindow.webContents.send('proactive-notification', {
-                        agentId, topicId, messageId, agentName, scenario, notifyLevel,
-                    });
-                    // 批7-E：按通知级别弹 OS 原生通知（silent 只留应用内痕迹）
-                    osNotifyProactive({ agentName, message, notifyLevel, agentId, topicId });
-                },
-            });
-            console.log('[ProactiveInbox] initialized.');
-        } catch (initErr) {
-            console.error('[ProactiveInbox] init failed (non-fatal):', initErr.message);
-        }
         ipcMain.handle('chat-data-service-status', async () => {
             if (!chatDataService) {
                 return { status: 'disabled', searchAvailable: false, degraded: true };
@@ -1673,9 +1652,12 @@ if (!gotTheLock) {
             }
         });
 
-        // 移除全局 Control+Shift+I 快捷键，改用菜单栏（Menu）绑定的快捷键，确保仅在窗口处于焦点时生效
+        globalShortcut.register('Control+Shift+I', () => {
+            toggleDevToolsForWindow(BrowserWindow.getFocusedWindow());
+        });
 
         const noteMiniShortcutRegistered = globalShortcut.register('Super+Alt+Z', () => {
+            notesHandlers.createOrFocusNoteMiniWindow();
         });
         if (!noteMiniShortcutRegistered) {
             console.warn('[Main] Failed to register global shortcut: Super+Alt+Z');
