@@ -1,7 +1,11 @@
 @echo off
 cd /d "%~dp0"
-echo Starting NativeSplash...
-start "" "NativeSplash.exe"
+echo Starting splash launcher (StartVCPchat.exe)...
+if exist "%~dp0StartVCPchat.exe" (
+    start "" "%~dp0StartVCPchat.exe"
+) else (
+    echo [提示] StartVCPchat.exe 不存在，跳过启动画面（可运行 NativeSpalash\build_and_deploy.bat 编译部署）
+)
 echo Starting VChat Main...
 start "" cmd /c npx electron .
 
