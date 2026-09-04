@@ -268,6 +268,7 @@ function mountTypedModelPicker(form, {
         }
         trigger.dataset[marker] = 'true';
         input.style.setProperty('padding-right', '32px', 'important');
+        window.VCPIcons?.refresh?.(trigger);
 
         pickerScope.listen(input, 'input', () => picker?.setSelected(input.value || undefined));
         pickerScope.listen(input, 'change', () => picker?.setSelected(input.value || undefined));

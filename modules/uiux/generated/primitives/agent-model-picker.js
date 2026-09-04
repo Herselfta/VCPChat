@@ -54,6 +54,8 @@ export function mountAgentModelPicker(host, props, scope) {
     if (!props.trigger)
         root.append(trigger);
     host.append(root);
+    const icons = globalThis.VCPIcons;
+    icons?.refresh(triggerIcon);
     let selectedId = props.selectedId;
     let lastOptions = [];
     let selectionFailure = false;
