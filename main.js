@@ -1486,6 +1486,30 @@ if (!gotTheLock) {
             }
             return historyWatcherLeases.stop(ownerId, leaseToken);
         });
+
+        // Agent 主动联络收件箱：初始化（agentConfigManager + mainWindow 就绪后调用）。
+        // 收到 agent_proactive_message 后在主进程注入专用 topic；渲染进程收到
+        // proactive-notification 事件跳转/标记未读 + 刷新历史。
+        // ⚠️ fork 特性：upstream 无此块，merge 冲突解决时极易被上游侧覆盖丢失
+        // （2026-09-04 就丢过一次）；回归守卫见 test/proactiveInboxIntegration.test.js。
+        try {
+            proactiveInbox.init({
+                agentDir: AGENT_DIR,
+                userDataDir: USER_DATA_DIR,
+                agentConfigManager,
+                notify: ({ agentId, topicId, messageId, agentName, scenario, notifyLevel, message }) => {
+                    if (!mainWindow || mainWindow.isDestroyed()) return;
+                    mainWindow.webContents.send('proactive-notification', {
+                        agentId, topicId, messageId, agentName, scenario, notifyLevel,
+                    });
+                    // 批7-E：按通知级别弹 OS 原生通知（silent 只留应用内痕迹）
+                    osNotifyProactive({ agentName, message, notifyLevel, agentId, topicId });
+                },
+            });
+            console.log('[ProactiveInbox] initialized.');
+        } catch (initErr) {
+            console.error('[ProactiveInbox] init failed (non-fatal):', initErr.message);
+        }
         ipcMain.handle('chat-data-service-status', async () => {
             if (!chatDataService) {
                 return { status: 'disabled', searchAvailable: false, degraded: true };
