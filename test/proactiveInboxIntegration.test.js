@@ -36,3 +36,25 @@ test('main.js proactiveInbox notify callback must keep OS toast wiring (批7-E g
         'proactiveInbox init 的 notify 回调丢了 OS toast 接线'
     );
 });
+
+test('main.js must advance proactive cursor on delivery (诈尸守卫 2026-09-10)', () => {
+    const src = fs.readFileSync(MAIN_JS, 'utf8');
+    assert.match(
+        src,
+        /function advanceProactiveCursor\(/,
+        'main.js 缺少 advanceProactiveCursor 游标推进收口——实时收到的主动消息滞留 lastSeq 之外，' +
+        '重启后 pending 补发会把手动删除的悄悄话消息复活（2026-09-10 诈尸事故：runId 去重凭据随删除消失）'
+    );
+    const fn = src.match(/async function handleProactiveMessage\(payload\) \{[\s\S]*?\n    \}/);
+    assert.ok(fn, 'handleProactiveMessage 结构变化，诈尸守卫需同步更新');
+    assert.match(
+        fn[0],
+        /advanceProactiveCursor\(/,
+        'handleProactiveMessage 成功路径未回推 seq 游标（seq 回声断链）——已删消息会在重启补发时复活'
+    );
+    assert.match(
+        src,
+        /seq: e\.seq, notifyLevel: e\.notifyLevel/,
+        'fetchPendingProactiveMessages 未透传账本条目的 seq/notifyLevel——游标即时推进与批7-E「补发不降级」断链'
+    );
+});

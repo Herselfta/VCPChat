@@ -1909,7 +1909,7 @@ if (!gotTheLock) {
 
     // Agent 主动联络消息处理：解析 agent → 找/建专用 topic → 注入历史 → 通知渲染。
     async function handleProactiveMessage(payload) {
-        const { agentName, message, scenario, runId } = payload || {};
+        const { agentName, message, scenario, runId, seq } = payload || {};
         if (!agentName || typeof message !== 'string' || !message.trim()) {
             throw new Error(`Invalid proactive message payload (agentName=${agentName})`);
         }
@@ -1922,8 +1922,31 @@ if (!gotTheLock) {
         // 批7-E：把后端算好的通知级别透传给 inbox（notify 回调里弹 OS 通知）
         const result = await proactiveInbox.appendProactiveMessage(agentId, topicId, agentName, message, { scenario, runId, notifyLevel: payload.notifyLevel });
         if (!result || result.error) throw new Error(result && result.error || 'appendProactiveMessage failed');
+        // 诈尸修复（2026-09-10）：投递成功（含 deduped）即视为已见，回推 seq 游标——
+        // 重启补发不再把已删除的消息当未投递复活。
+        if (Number(seq) > 0) void advanceProactiveCursor(seq);
         console.log(`[ProactiveInbox] Injected proactive message into ${agentName} topic ${topicId}: ${message.substring(0, 80)}`);
         return result;
+    }
+
+    // 诈尸修复（2026-09-10）：lastSeq 游标推进收口——投递成功即回写 proactive-state.json，
+    // 「重启补发」只拉真正错过的条目；手动删除的消息不再因 runId 凭据随 history 消失而复活。
+    // 串行链写 + max 语义，防止 WS 实时路径与 pending 补发并发读改写互相覆盖。
+    let proactiveCursorChain = Promise.resolve();
+    function advanceProactiveCursor(seq) {
+        const stateFile = path.join(APP_DATA_ROOT_IN_PROJECT, 'proactive-state.json');
+        const nextSeq = Number(seq) || 0;
+        if (nextSeq <= 0) return proactiveCursorChain;
+        proactiveCursorChain = proactiveCursorChain.then(async () => {
+            try {
+                const cur = await fs.readJson(stateFile).catch(() => ({ lastSeq: 0 }));
+                const curSeq = Number(cur && cur.lastSeq) || 0;
+                if (nextSeq > curSeq) await fs.writeJson(stateFile, { lastSeq: nextSeq }, { spaces: 2 });
+            } catch (err) {
+                console.warn('[ProactiveInbox] advance cursor failed:', err.message);
+            }
+        });
+        return proactiveCursorChain;
     }
 
     // 批5-E 离线补发：连接稳定后从服务器拉取错过的主动消息（心跳环形账本）。
@@ -1948,15 +1971,14 @@ if (!gotTheLock) {
             let injected = 0, deduped = 0;
             for (const e of entries) {
                 try {
-                    const r = await handleProactiveMessage({ agentName: e.agentName, message: e.message, scenario: e.scenario, runId: e.runId });
+                    // seq/notifyLevel 随条目透传：seq 供游标即时推进；级别兑现批7-E「补发不降级为 toast」
+                    const r = await handleProactiveMessage({ agentName: e.agentName, message: e.message, scenario: e.scenario, runId: e.runId, seq: e.seq, notifyLevel: e.notifyLevel });
                     if (r && r.deduped) deduped++; else injected++;
                 } catch (err) {
                     console.error(`[ProactiveInbox] pending replay failed (seq=${e.seq}):`, err.message);
                 }
             }
-            if (latestSeq > (lastSeq || 0)) {
-                await fs.writeJson(stateFile, { lastSeq: latestSeq }, { spaces: 2 });
-            }
+            await advanceProactiveCursor(latestSeq); // 诈尸修复：统一走串行 max 游标写
             if (entries.length) console.log(`[ProactiveInbox] pending catch-up done: ${injected} injected, ${deduped} deduped (latestSeq=${latestSeq})`);
         } catch (err) {
             console.error('[ProactiveInbox] pending fetch failed:', err.message);
