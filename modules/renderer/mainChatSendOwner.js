@@ -1,9 +1,4 @@
-const INTERRUPT_BUTTON_HTML = `
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
-        stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <rect x="6" y="6" width="12" height="12" rx="1"></rect>
-    </svg>
-`;
+const INTERRUPT_BUTTON_HTML = '<svg class="chat-stop-glyph" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><rect x="3" y="3" width="10" height="10" rx="3" fill="currentColor"></rect></svg>';
 
 /** Owns main-chat send/interrupt policy and its button projection. */
 export function createMainChatSendOwner({
@@ -19,6 +14,9 @@ export function createMainChatSendOwner({
     getChatManager,
     messageRenderer,
     notify,
+    hasDraft = () => false,
+    isGroupQueueActive = () => false,
+    clearGroupQueueActive = null,
 }) {
     const defaultButtonHtml = button?.innerHTML || '';
     let disposed = false;
@@ -32,19 +30,17 @@ export function createMainChatSendOwner({
 
     const getInterruptibleMessage = () => {
         const history = historyRef.get();
-        for (let index = history.length - 1; index >= 0; index--) {
-            const message = history[index];
-            if (!message || message.role !== 'assistant') continue;
-            const item = messagesRoot?.querySelector(`.message-item[data-message-id="${message.id}"]`);
-            const isStreaming = Boolean(item?.classList.contains('streaming'));
-            if ((item?.isConnected && message.isThinking === true) || isStreaming) {
-                return { ...message, isStreaming };
-            }
-        }
-
         const messageId = streamProjection?.getActiveStreamingMessageId?.();
         const context = streamProjection?.getActiveStreamingContext?.();
-        if (!messageId || !isContextCurrent(context)) return null;
+        if (!messageId || !isContextCurrent(context)) {
+            const item = messagesRoot?.querySelector('.message-item.assistant.streaming, .message-item.assistant.thinking, .message-item.streaming');
+            if (!item?.isConnected) return null;
+            const isStreaming = item.classList.contains('streaming');
+            const message = history.find(entry => entry?.role === 'assistant'
+                && (item.dataset?.messageId ? entry.id === item.dataset.messageId : entry.isThinking === true));
+            return message && (isStreaming || message.isThinking === true)
+                ? { ...message, isStreaming } : null;
+        }
         const existing = history.find(message => message?.id === messageId && message.role === 'assistant');
         if (existing) return { ...existing, isStreaming: true };
         const selected = selectedItemRef.get();
@@ -61,9 +57,33 @@ export function createMainChatSendOwner({
         };
     };
 
+    const getActiveGroupQueueScope = () => {
+        const selected = selectedItemRef.get();
+        const topicId = topicIdRef.get();
+        if (selected?.type !== 'group' || !selected.id || !topicId) return null;
+        return isGroupQueueActive(selected.id, topicId) === true
+            ? { groupId: selected.id, topicId }
+            : null;
+    };
+
     const update = () => {
         if (disposed || !button) return false;
-        const mode = getInterruptibleMessage() ? 'interrupt' : 'send';
+        const compacting = getChatManager()?.isContextCompacting?.() === true;
+        button.classList.toggle('context-compacting', compacting);
+        if (compacting) {
+            button.disabled = false;
+            button.classList.toggle('interrupt-mode', true);
+            button.dataset.mode = 'compacting';
+            button.setAttribute('aria-busy', 'true');
+            button.setAttribute('aria-label', '中止上下文压缩');
+            button.title = '上下文压缩中，点击中止压缩';
+            button.innerHTML = '<span class="vcp-compaction-spinner" aria-hidden="true"></span>';
+            return true;
+        }
+        if (button.dataset.mode === 'compacting') button.disabled = false;
+        const active = getInterruptibleMessage();
+        const activeQueue = active ? null : getActiveGroupQueueScope();
+        const mode = (active || activeQueue) && !hasDraft() ? 'interrupt' : 'send';
         button.dataset.mode = mode;
         button.classList.toggle('interrupt-mode', mode === 'interrupt');
         // The send control is the main-chat composer status surface. Keep its
@@ -72,18 +92,55 @@ export function createMainChatSendOwner({
         // the operation without relying on CSS classes or button labels.
         button.setAttribute('aria-busy', String(mode === 'interrupt'));
         button.innerHTML = mode === 'interrupt' ? INTERRUPT_BUTTON_HTML : defaultButtonHtml;
-        button.title = mode === 'interrupt' ? '中止回复' : '发送消息/右键高级回复';
+        button.title = mode === 'interrupt' ? '中止回复' : '发送消息/右键回复设置';
         button.setAttribute('aria-label', mode === 'interrupt' ? '中止回复' : '发送消息');
         return true;
     };
 
     const interrupt = async () => {
+        if (disposed) return false;
         const activeMessage = getInterruptibleMessage();
-        if (!activeMessage || disposed) return false;
+        if (!activeMessage) {
+            const activeQueue = getActiveGroupQueueScope();
+            if (!activeQueue) return false;
+            const queueResult = typeof chatAPI?.interruptGroupChatQueue === 'function'
+                ? await chatAPI.interruptGroupChatQueue(activeQueue.groupId, activeQueue.topicId)
+                : { success: false, error: '群聊队列中止接口不可用。' };
+            if (disposed) return false;
+            clearGroupQueueActive?.(activeQueue.groupId, activeQueue.topicId);
+            update();
+            if (queueResult?.success) {
+                notify?.(queueResult.message || '已停止后续群聊队列。', 'success');
+                return true;
+            }
+            notify?.(`中止失败：${queueResult?.error || '未知错误'}`, 'error');
+            return false;
+        }
         const selected = selectedItemRef.get();
         const isGroup = activeMessage.isGroupMessage === true || selected?.type === 'group';
+        if (!isGroup) {
+            getChatManager()?.cancelStreamAdmissionRelay?.(activeMessage.id);
+            if (typeof chatAPI?.topicAdmissionCancelPending === 'function') {
+                // Send before awaiting network Stop; never infer target after an await.
+                const scope = {
+                    itemType: 'agent', itemId: activeMessage.context?.agentId || activeMessage.agentId || selected?.id,
+                    topicId: activeMessage.context?.topicId || activeMessage.topicId || topicIdRef.get(),
+                };
+                Promise.resolve(chatAPI.topicAdmissionCancelPending(scope)).then(cancellation => {
+                    if (!cancellation?.success) {
+                        throw new Error(cancellation?.error || cancellation?.code || '未知错误');
+                    }
+                }).catch(error => {
+                    if (!disposed) notify?.(`后续队列取消未确认：${error.message}`, 'error');
+                });
+            }
+        }
         let result = { success: false, error: '无法发送中止请求。' };
         if (isGroup) {
+            clearGroupQueueActive?.(
+                activeMessage.groupId || activeMessage.context?.groupId || selected?.id,
+                activeMessage.topicId || activeMessage.context?.topicId || topicIdRef.get()
+            );
             result = typeof chatAPI?.interruptGroupRequest === 'function'
                 ? await chatAPI.interruptGroupRequest(activeMessage.id)
                 : { success: false, error: '群聊中止接口不可用。' };
@@ -101,7 +158,8 @@ export function createMainChatSendOwner({
             result.error || 'interrupt-request-failed'
         );
         if (disposed) return false;
-        if (!localOutcome) {
+        // 中止请求可能要等好几秒，期间回答已经自己收尾；那时它不再是占位，不能删
+        if (!localOutcome && getInterruptibleMessage()?.id === activeMessage.id) {
             streamProjection?.discardStreamingMessage?.(activeMessage.id);
             historyRef.set(historyRef.get().filter(message => message?.id !== activeMessage.id));
             messageRenderer?.removeMessageById?.(activeMessage.id, false);
@@ -117,7 +175,16 @@ export function createMainChatSendOwner({
         interrupt,
         async handleAction() {
             if (disposed) return false;
-            if (getInterruptibleMessage()) return interrupt();
+            const manager = getChatManager();
+            if (manager?.isContextCompacting?.()) {
+                const cancelled = await manager.cancelContextCompaction?.();
+                if (disposed) return false;
+                update();
+                if (cancelled) notify?.('已中止上下文压缩，原历史和草稿已保留；心流保持挂起。', 'info');
+                else notify?.('压缩结果正在保存，无法撤销已开始的写入。', 'info');
+                return cancelled === true;
+            }
+            if ((getInterruptibleMessage() || getActiveGroupQueueScope()) && !hasDraft()) return interrupt();
             await getChatManager()?.handleSendMessage?.();
             return true;
         },

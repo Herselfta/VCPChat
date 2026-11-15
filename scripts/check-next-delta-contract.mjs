@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import { JSDOM } from 'jsdom';
 
 const read = file => fs.readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
@@ -24,8 +25,13 @@ for (const retiredFile of [
     assert.equal(exists(retiredFile), false, `${retiredFile} must not return without a production consumer`);
 }
 assert.equal(document.documentElement.dataset.uiMode, 'next', 'main.html must declare the canonical presentation');
-assert.doesNotMatch(read('preloads/shared/catalog.js'), /onUiModeUpdated|ui-mode-updated/,
-    'preload must not expose a presentation subscription without a sender and consumer');
+const { describeApis } = createRequire(import.meta.url)('../preloads/core/registry.js');
+for (const api of describeApis()) {
+    assert.notEqual(api.name, 'onUiModeUpdated',
+        'preload must not expose the retired presentation subscription');
+    assert.notEqual(api.channel, 'ui-mode-updated',
+        'preload must not expose a presentation subscription without a sender and consumer');
+}
 assert.doesNotMatch(read('modules/renderer/streamManager.js'), /\binitStreamManager\b/,
     'StreamProjection must not retain the retired initStreamManager compatibility facade');
 
@@ -238,8 +244,10 @@ assert.match(read('modules/renderer/visibilityOptimizer.js'), /scanTimers[\s\S]*
     'visibility teardown must cancel delayed per-message scans');
 assert.match(read('modules/renderer/animation.js'), /cleanupAnimationsInContent[\s\S]*renderer\.dispose\(\)/,
     'animation cleanup must dispose Three.js renderers');
-assert.match(read('modules/renderer/animation.js'), /_vcpMutationObserver[\s\S]*disconnect/,
-    'Three.js DOM observers must disconnect with their owning renderer');
+// 上游重写 animation.js 后移除了 _vcpMutationObserver（渲染时以 contentDiv.isConnected 自检并自我 dispose）。
+// 契约意图不变：Three.js 渲染器不得随 DOM 泄漏——断言改为锚定新的自清理机制（merge 2026-11-15）。
+assert.match(read('modules/renderer/animation.js'), /contentDiv\.isConnected[\s\S]*this\._disposed[\s\S]*this\.dispose\(\)/,
+    'Three.js renderers must self-dispose once their message content leaves the DOM');
 assert.match(read('modules/renderer/contentProcessor.js'), /scheduleOwnedTimeout[\s\S]*clearOwnedTimeouts[\s\S]*cleanupPreviewsInContent/,
     'content processor delayed work must be owned by the message root and cleared on teardown');
 assert.match(read('modules/chat/chatOperation.js'), /cancelRequested[\s\S]*if \(cancelRequested\) return true/,
@@ -254,7 +262,7 @@ assert.match(read('modules/renderer/streamManager.js'), /createDesktopPushConsum
     'StreamManager may only consume Desktop push through its explicit owned capability');
 assert.doesNotMatch(read('modules/renderer/streamManager.js'), /persistProjectedStreamTerminal|finalizeStreamedMessage/,
     'StreamManager must not expose a second durable terminal facade');
-assert.match(read('modules/renderer/mainChatSurfaceAdapter.js'), /persistTerminal: projected => services\.historyPersistence\.commit/,
+assert.match(read('modules/renderer/mainChatSurfaceAdapter.js'), /persistTerminal\(projected\)[\s\S]*services\.historyPersistence\.commit/,
     'MainChatSurfaceAdapter must own the production durable commit capability');
 assert.match(read('renderer.js'), /createChatHistoryPersistence\(chatRepository\)[\s\S]*historyPersistence,/,
     'the main renderer must compose the durable provider with its real repository');
@@ -291,8 +299,12 @@ assert.match(rendererStreamHandler, /mainChatEventBridge\?\.dispose/,
     'main VCP event subscription must be disposed with the main Surface');
 assert.doesNotMatch(rendererStreamHandler, /messageRenderer\.renderFullMessage\(/,
     'renderer must not retain a non-streaming terminal fallback');
-assert.doesNotMatch(rendererStreamHandler, /messageRenderer\.removeMessageById\(/,
-    'renderer must not retain a non-streaming removal fallback');
+// 上游 topic-admission 流程新增了思考占位符清理（removeThinking），是 renderer 里唯一的合法移除点。
+// 契约收紧为：出现次数必须恰为 1 且必须落在 admission 占位清理内（merge 2026-11-15）。
+assert.equal((rendererStreamHandler.match(/messageRenderer\.removeMessageById\(/g) || []).length, 1,
+    'renderer may only remove messages through the admission thinking-placeholder cleanup');
+assert.match(rendererStreamHandler, /const removeThinking = async \(\) => \{[\s\S]*?messageRenderer\.removeMessageById\(/,
+    'the sole renderer removal must be the admission thinking-placeholder cleanup');
 const compositionSource = read('modules/renderer/mainChatComposition.js');
 assert.match(compositionSource, /createMainChatSurfaceAdapter\(/,
     'main chat must be owned by a real MainChatSurfaceAdapter');

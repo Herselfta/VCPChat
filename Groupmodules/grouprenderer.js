@@ -5,6 +5,7 @@ window.GroupRenderer = (() => {
     let globalSettings;
     let currentSelectedItemRef; // Reference to renderer's currentSelectedItem { get, set }
     let currentTopicIdRef;      // Reference to renderer's currentTopicId { get, set }
+    let currentChatHistoryRef;  // Reference to renderer's current chat history { get, set }
     let messageRenderer;        // Reference to messageRenderer module
     let uiHelper;               // Reference to UI helper functions from renderer.js (openModal, closeModal, etc.)
     let mainRendererElements;   // Restore module-level mainRendererElements
@@ -23,13 +24,56 @@ window.GroupRenderer = (() => {
     let sequentialOrderContainer, sequentialSpeakerOrderList;
     let memberTagsContainer, memberTagsInputsDiv;
     let tagMatchModeSelect;
+    let jevModeSettingsContainer, jevMemberStylesInputs;
+    let jevNavigatorPrompt, jevSpeakerThreshold, jevContinueThreshold, jevStopThreshold;
+    let jevMaxSpeakersPerRound, jevMaxAutonomousRounds, jevHistoryWindow, jevContinueDebounceMs;
     let groupPromptTextarea, invitePromptTextarea;
     let groupUseUnifiedModel, groupUnifiedModelContainer, groupUnifiedModelInput, openGroupModelSelectBtn;
+    let groupEnableContextMessageWindow, groupContextMessageWindowContainer, groupContextMessageWindowSize;
     let deleteGroupBtn;
 
     // State for group settings
     let availableAgentsForGroup = []; // To populate member selection
     const groupSectionControllers = new Map();
+    // 用户气泡从前端乐观提交到主进程确认期间，文件监听可能读到尚未包含
+    // 该消息的旧快照。显式持有这些 ID，避免同步器把它们误判为外部删除。
+    const pendingGroupUserMessageIds = new Set();
+    let groupSettingsGeneration = 0;
+    let groupSettingsReady = false;
+    // Group settings save only on the Save button, like Agent settings. Track
+    // unsaved edits the same way so the form shows 未保存更改 before a switch
+    // throws them away.
+    let groupSettingsDirty = false;
+    let groupSettingsRevision = 0;
+    let groupSlotsLoadPromise = null;
+
+    function ensureGroupSlotsBridge() {
+        if (window.VCPGroupSettingsSlots) return Promise.resolve(true);
+        if (groupSlotsLoadPromise) return groupSlotsLoadPromise;
+
+        // main.html 同步加载插槽脚本。这里仅容忍正在完成的脚本执行，
+        // 不由业务 Renderer 动态创建 DOM 或注入第二份脚本。
+        groupSlotsLoadPromise = new Promise(resolve => {
+            let settled = false;
+            const finish = () => {
+                if (settled) return;
+                settled = true;
+                window.removeEventListener('vcp-group-settings-slots-ready', onReady);
+                clearTimeout(timeoutId);
+                resolve(Boolean(window.VCPGroupSettingsSlots));
+            };
+            const onReady = () => finish();
+            const timeoutId = setTimeout(finish, 1000);
+            window.addEventListener('vcp-group-settings-slots-ready', onReady, { once: true });
+            queueMicrotask(() => {
+                if (window.VCPGroupSettingsSlots) finish();
+            });
+        }).finally(() => {
+            if (!window.VCPGroupSettingsSlots) groupSlotsLoadPromise = null;
+        });
+
+        return groupSlotsLoadPromise;
+    }
 
     function setCurrentItemActionButtonText(button, text) {
         if (!button) return;
@@ -47,12 +91,13 @@ window.GroupRenderer = (() => {
         globalSettings = dependencies.globalSettingsRef;
         currentSelectedItemRef = dependencies.currentSelectedItemRef;
         currentTopicIdRef = dependencies.currentTopicIdRef;
+        currentChatHistoryRef = dependencies.currentChatHistoryRef;
         messageRenderer = dependencies.messageRenderer;
         uiHelper = dependencies.uiHelper;
         mainRendererElements = dependencies.mainRendererElements; // Restore assignment
         console.log('[GroupRenderer INIT] mainRendererElements assigned in init. Value:', mainRendererElements);
         if (mainRendererElements) {
-            console.log('[GroupRenderer INIT] mainRendererElements.currentChatAgentNameH3 is:', mainRendererElements.currentChatAgentNameH3);
+            console.log('[GroupRenderer INIT] mainRendererElements.currentChatNameH3 is:', mainRendererElements.currentChatNameH3 || mainRendererElements.currentChatAgentNameH3);
             console.log('[GroupRenderer INIT] mainRendererElements.currentAgentSettingsBtn is:', mainRendererElements.currentItemActionBtn); // Note: renderer.js uses currentItemActionBtn for this
         }
         mainRendererFunctions = dependencies.mainRendererFunctions;
@@ -78,73 +123,122 @@ window.GroupRenderer = (() => {
             console.error('[GroupRenderer INIT] dependencies.mainRendererElements (and thus mainRendererElements) is undefined or null!');
         }
 
-        // Get references to group settings form elements (assuming they are added to DOM by renderer.js or main.html)
-        // These elements are defined in the innerHTML for groupSettingsContainer in renderer.js
-        // We need to ensure they are accessible after renderer.js appends groupSettingsContainer
-        // This might be better done after the DOM is fully ready and elements are appended.
-        // For now, we'll assume renderer.js makes them available or we query them here.
+        // Resolve the schema-owned controls after the host is mounted.
         ensureGroupSettingsDOM(); // Ensure DOM for group settings is ready
         console.log('[GroupRenderer] Initialized with dependencies.');
         console.log('[GroupRenderer INIT] inviteAgentButtonsContainerRef received:', inviteAgentButtonsContainerRef ? 'Exists' : 'MISSING');
     }
 
     function ensureGroupSettingsDOM() {
-        let settingsTab = document.getElementById('tabContentSettings');
+        const settingsTab = document.getElementById('tabContentSettings');
         if (!settingsTab) {
-            console.error("[GroupRenderer] Could not find tabContentSettings to append group settings DOM.");
+            console.error("[GroupRenderer] tabContentSettings is not currently attached.");
             return false;
         }
-
-        groupSettingsContainer = document.getElementById('groupSettingsContainer');
-        if (!groupSettingsContainer) {
-            groupSettingsContainer = document.createElement('div');
-            groupSettingsContainer.id = 'groupSettingsContainer';
-            groupSettingsContainer.style.display = 'none'; // Initially hidden
-            settingsTab.appendChild(groupSettingsContainer);
-            console.log("[GroupRenderer] groupSettingsContainer created.");
+        if (!window.VCPGroupSettingsSlots) {
+            console.warn("[GroupRenderer] Group settings slots are not ready.");
+            return false;
         }
-
-        // 使用模块化的 HTML 模板
-        groupSettingsContainer.innerHTML = window.GroupSettingsMarkup.renderGroupSettingsMarkup();
-        console.log("[GroupRenderer] groupSettingsContainer innerHTML set.");
+        groupSettingsContainer = window.VCPGroupSettingsSlots.ensureSettingsSurface({ document, settingsTab });
+        if (!groupSettingsContainer) return false;
+        console.log("[GroupRenderer] schema-driven group settings surface ready.");
         // Now that DOM is ensured and populated, get element references
         return getGroupSettingsElements(); // Return true if elements are successfully retrieved
     }
 
+    function resolveGroupContainer() {
+        if (groupSettingsContainer && (groupSettingsContainer.isConnected || !document.contains(groupSettingsContainer))) {
+            const surfaceHost = window.VCPSettingsSidebar?.getView?.('group');
+            if (surfaceHost && (surfaceHost === groupSettingsContainer || surfaceHost.contains(groupSettingsContainer))) {
+                return groupSettingsContainer;
+            }
+        }
+        const surfaceHost = window.VCPSettingsSidebar?.getView?.('group') || document.getElementById('groupSettingsContainer');
+        if (surfaceHost) groupSettingsContainer = surfaceHost;
+        return groupSettingsContainer;
+    }
+
+    function resolveGroupForm() {
+        if (groupSettingsForm && (groupSettingsForm.isConnected || !document.contains(groupSettingsForm))) {
+            return groupSettingsForm;
+        }
+        const container = resolveGroupContainer();
+        const form = container?.querySelector?.('#groupSettingsForm') || document.getElementById('groupSettingsForm');
+        if (form) groupSettingsForm = form;
+        return groupSettingsForm;
+    }
+
+    function getGroupControl(id) {
+        if (!id) return null;
+        const form = resolveGroupForm();
+        return form?.querySelector?.(`#${id}`) || document.getElementById(id) || null;
+    }
 
     function getGroupSettingsElements() {
-        groupSettingsContainer = document.getElementById('groupSettingsContainer');
+        groupSettingsContainer = resolveGroupContainer();
         if (!groupSettingsContainer) {
             console.error('[GroupRenderer] groupSettingsContainer not found in DOM!');
             return false;
         }
-        groupSettingsForm = document.getElementById('groupSettingsForm');
-        groupNameInput = document.getElementById('groupNameInput');
-        groupAvatarInput = document.getElementById('groupAvatarInput');
-        groupAvatarPreview = document.getElementById('groupAvatarPreview');
-        groupMembersListDiv = document.getElementById('groupMembersList');
-        groupChatModeSelect = document.getElementById('groupChatMode');
-        sequentialOrderContainer = document.getElementById('sequentialOrderContainer');
-        sequentialSpeakerOrderList = document.getElementById('sequentialSpeakerOrderList');
+        groupSettingsForm = resolveGroupForm();
+        groupNameInput = getGroupControl('groupNameInput');
+        groupAvatarInput = getGroupControl('groupAvatarInput');
+        groupAvatarPreview = getGroupControl('groupAvatarPreview');
+        groupMembersListDiv = getGroupControl('groupMembersList');
+        groupChatModeSelect = getGroupControl('groupChatMode');
+        sequentialOrderContainer = getGroupControl('sequentialOrderContainer');
+        sequentialSpeakerOrderList = getGroupControl('sequentialSpeakerOrderList');
         // 新增：获取统一模型UI元素的引用
-        groupUseUnifiedModel = document.getElementById('groupUseUnifiedModel');
-        groupUnifiedModelContainer = document.getElementById('groupUnifiedModelContainer');
-        groupUnifiedModelInput = document.getElementById('groupUnifiedModelInput');
-        openGroupModelSelectBtn = document.getElementById('openGroupModelSelectBtn');
+        groupUseUnifiedModel = getGroupControl('groupUseUnifiedModel');
+        groupUnifiedModelContainer = getGroupControl('groupUnifiedModelContainer');
+        groupUnifiedModelInput = getGroupControl('groupUnifiedModelInput');
+        openGroupModelSelectBtn = getGroupControl('openGroupModelSelectBtn');
+        groupEnableContextMessageWindow = getGroupControl('groupEnableContextMessageWindow');
+        groupContextMessageWindowContainer = getGroupControl('groupContextMessageWindowContainer');
+        groupContextMessageWindowSize = getGroupControl('groupContextMessageWindowSize');
 
-        memberTagsContainer = document.getElementById('memberTagsContainer');
-        memberTagsInputsDiv = document.getElementById('memberTagsInputs');
-        tagMatchModeSelect = document.getElementById('tagMatchMode');
-        groupPromptTextarea = document.getElementById('groupPrompt');
-        invitePromptTextarea = document.getElementById('invitePrompt');
-        deleteGroupBtn = document.getElementById('deleteGroupBtn'); // This is the button inside the group settings form
+        memberTagsContainer = getGroupControl('memberTagsContainer');
+        memberTagsInputsDiv = getGroupControl('memberTagsInputs');
+        tagMatchModeSelect = getGroupControl('tagMatchMode');
+        jevModeSettingsContainer = getGroupControl('jevModeSettingsContainer');
+        jevMemberStylesInputs = getGroupControl('jevMemberStylesInputs');
+        jevNavigatorPrompt = getGroupControl('jevNavigatorPrompt');
+        jevSpeakerThreshold = getGroupControl('jevSpeakerThreshold');
+        jevContinueThreshold = getGroupControl('jevContinueThreshold');
+        jevStopThreshold = getGroupControl('jevStopThreshold');
+        jevMaxSpeakersPerRound = getGroupControl('jevMaxSpeakersPerRound');
+        jevMaxAutonomousRounds = getGroupControl('jevMaxAutonomousRounds');
+        jevHistoryWindow = getGroupControl('jevHistoryWindow');
+        jevContinueDebounceMs = getGroupControl('jevContinueDebounceMs');
+        groupPromptTextarea = getGroupControl('groupPrompt');
+        invitePromptTextarea = getGroupControl('invitePrompt');
+        deleteGroupBtn = getGroupControl('deleteGroupBtn'); // This is the button inside the group settings form
+
+        const requiredControls = [
+            groupSettingsForm,
+            groupNameInput,
+            groupAvatarInput,
+            groupAvatarPreview,
+            groupMembersListDiv,
+            groupChatModeSelect,
+            groupUseUnifiedModel,
+            groupUnifiedModelContainer,
+            groupUnifiedModelInput,
+            groupEnableContextMessageWindow,
+            groupContextMessageWindowContainer,
+            groupContextMessageWindowSize,
+            groupPromptTextarea,
+            invitePromptTextarea
+        ];
+        if (requiredControls.some(control => !control)) {
+            console.error('[GroupRenderer] Group settings surface is incomplete.');
+            return false;
+        }
         return true;
     }
 
-    // renderGroupSettingsMarkup 已模块化至 Groupmodules/groupSettingsMarkup.js
-
     function getGroupSectionContainer(key) {
-        return groupSettingsForm?.querySelector(`.group-settings-section[data-section-key="${key}"]`) || null;
+        return resolveGroupForm()?.querySelector(`.group-settings-section[data-section-key="${key}"]`) || null;
     }
 
     function createGroupSectionController(key, buildSummary) {
@@ -167,14 +261,6 @@ window.GroupRenderer = (() => {
                 this.container.classList.toggle('collapsed', !!collapsed);
             }
         };
-
-        if (!header.dataset.collapsibleBound) {
-            header.addEventListener('click', (event) => {
-                event.preventDefault();
-                controller.setCollapsed(!controller.container.classList.contains('collapsed'));
-            });
-            header.dataset.collapsibleBound = 'true';
-        }
 
         groupSectionControllers.set(key, controller);
         return controller;
@@ -219,7 +305,8 @@ window.GroupRenderer = (() => {
         const modeLabels = {
             sequential: '顺序发言',
             naturerandom: '自然随机',
-            invite_only: '邀请发言'
+            invite_only: '邀请发言',
+            jev: 'JEV 智能群聊'
         };
         const tagModeLabels = {
             strict: '严格模式',
@@ -236,15 +323,20 @@ window.GroupRenderer = (() => {
             }
         } else if (groupChatModeSelect?.value === 'naturerandom') {
             lines.push(`Tag: ${tagModeLabels[tagMatchModeSelect?.value] || '严格模式'}`);
+        } else if (groupChatModeSelect?.value === 'jev') {
+            lines.push(`K: ${jevMaxSpeakersPerRound?.value || 3} · 截断: ${jevSpeakerThreshold?.value || 0.16}`);
         }
         return lines.join('\n');
     }
 
     function buildGroupModelSummary() {
-        if (!groupUseUnifiedModel?.checked) {
-            return '跟随成员模型';
-        }
-        return groupUnifiedModelInput?.value?.trim() || '已启用统一模型，尚未选择';
+        const modelSummary = groupUseUnifiedModel?.checked
+            ? (groupUnifiedModelInput?.value?.trim() || '已启用统一模型，尚未选择')
+            : '跟随成员模型';
+        const contextSummary = groupEnableContextMessageWindow?.checked
+            ? `上下文: 最近 ${groupContextMessageWindowSize?.value || 100} 楼`
+            : '上下文: 不限制楼层';
+        return `${modelSummary}\n${contextSummary}`;
     }
 
     function buildGroupPromptSummary() {
@@ -257,36 +349,11 @@ window.GroupRenderer = (() => {
 
         const summaryValue = controller.buildSummary();
         if (summaryValue && typeof summaryValue === 'object' && summaryValue.kind === 'identity') {
-            controller.summary.classList.add('summary-with-avatar');
-            controller.summary.innerHTML = '';
-
-            const avatar = document.createElement('img');
-            avatar.className = 'group-settings-summary-avatar';
-            avatar.src = summaryValue.avatarSrc || 'assets/default_group_avatar.png';
-            avatar.alt = '';
-            avatar.width = 30;
-            avatar.height = 30;
-
-            const copy = document.createElement('div');
-            copy.className = 'group-settings-summary-copy';
-
-            const title = document.createElement('span');
-            title.className = 'group-settings-summary-label';
-            title.textContent = summaryValue.text || '未命名群组';
-
-            const meta = document.createElement('span');
-            meta.className = 'group-settings-summary-meta';
-            meta.textContent = summaryValue.meta || '';
-
-            copy.appendChild(title);
-            copy.appendChild(meta);
-            controller.summary.appendChild(avatar);
-            controller.summary.appendChild(copy);
+            window.VCPGroupSettingsSlots.renderSummary(controller.summary, summaryValue);
             return;
         }
 
-        controller.summary.classList.remove('summary-with-avatar');
-        controller.summary.textContent = typeof summaryValue === 'string' ? summaryValue : '';
+        window.VCPGroupSettingsSlots.renderSummary(controller.summary, summaryValue);
     }
 
     function updateAllGroupSectionSummaries() {
@@ -315,6 +382,8 @@ window.GroupRenderer = (() => {
                 tagMatchModeSelect,
                 groupUseUnifiedModel,
                 groupUnifiedModelInput,
+                groupEnableContextMessageWindow,
+                groupContextMessageWindowSize,
                 groupPromptTextarea,
                 invitePromptTextarea
             ].forEach((element) => bindSummaryRefresh(element, ['input', 'change']));
@@ -341,91 +410,121 @@ window.GroupRenderer = (() => {
 
 
     // Called by renderer.js when a group item is selected
-    async function handleSelectGroup(groupId, groupName, groupAvatarUrl, groupConfig) {
-        const currentSelectedItem = currentSelectedItemRef.get();
-        if (currentSelectedItem.id === groupId && currentSelectedItem.type === 'group' && currentTopicIdRef.get()) {
-            return; // Already selected this group and a topic is loaded
-        }
-
-        currentSelectedItemRef.set({ id: groupId, type: 'group', name: groupName, avatarUrl: groupAvatarUrl, config: groupConfig });
-        currentTopicIdRef.set(null); // Reset topic
-        messageRenderer.setCurrentSelectedItem(currentSelectedItemRef.get());
-        messageRenderer.setCurrentTopicId(null);
-        messageRenderer.setCurrentItemAvatar(groupAvatarUrl); // Use group avatar - CORRECTED FUNCTION NAME
-        messageRenderer.setCurrentItemAvatarColor(groupConfig?.avatarCalculatedColor || null); // CORRECTED FUNCTION NAME
-
-
-        if (mainRendererElements.currentChatNameH3) {
-            mainRendererElements.currentChatNameH3.textContent = `与群组 ${groupName} 聊天中`;
-        }
-        if (mainRendererElements.currentItemActionBtn) {
-            setCurrentItemActionButtonText(mainRendererElements.currentItemActionBtn, '新建群聊话题');
-            mainRendererElements.currentItemActionBtn.title = `为群组 ${groupName} 新建群聊话题`;
-            mainRendererElements.currentItemActionBtn.style.display = 'inline-flex';
-        }
-        // mainRendererElements.clearCurrentChatBtn.style.display = 'inline-block'; // This button is removed
-
-        mainRendererFunctions.highlightActiveItem(groupId, 'group');
-
-        try {
-            const topics = await electronAPI.getGroupTopics(groupId);
-            if (topics && !topics.error && topics.length > 0) {
-                let topicToLoadId = topics[0].id;
-                const rememberedTopicId = localStorage.getItem(`lastActiveTopic_${groupId}_group`);
-                if (rememberedTopicId && topics.some(t => t.id === rememberedTopicId)) {
-                    topicToLoadId = rememberedTopicId;
-                }
-                currentTopicIdRef.set(topicToLoadId);
-                messageRenderer.setCurrentTopicId(topicToLoadId);
-                await loadGroupChatHistory(groupId, topicToLoadId);
-            } else if (topics.error) {
-                console.error(`加载群组 ${groupId} 的话题列表失败:`, topics.error);
-                messageRenderer.renderMessage({ role: 'system', content: `加载话题列表失败: ${topics.error}`, timestamp: Date.now() });
-            } else {
-                // No topics, create a default one or prompt
-                const defaultTopicResult = await electronAPI.createNewTopicForGroup(groupId, "主要群聊");
-                if (defaultTopicResult.success) {
-                    currentTopicIdRef.set(defaultTopicResult.topicId);
-                    messageRenderer.setCurrentTopicId(defaultTopicResult.topicId);
-                    await loadGroupChatHistory(groupId, defaultTopicResult.topicId);
-                } else {
-                    messageRenderer.renderMessage({ role: 'system', content: `创建默认话题失败: ${defaultTopicResult.error}`, timestamp: Date.now() });
-                    await loadGroupChatHistory(groupId, null); // Show "no topic"
-                }
-            }
-        } catch (e) {
-            console.error(`选择群组 ${groupId} 时发生错误: `, e);
-            messageRenderer.renderMessage({ role: 'system', content: `选择群组时出错: ${e.message}`, timestamp: Date.now() });
-        }
-
-        mainRendererElements.messageInput.disabled = false;
-        mainRendererElements.sendMessageBtn.disabled = false;
-        mainRendererElements.attachFileBtn.disabled = false;
-        // mainRendererElements.messageInput.focus();
-
-        // After selecting group and loading history, update invite buttons
-        console.log(`[GroupRenderer handleSelectGroup] Checking mode for group ${groupId}. Mode: ${groupConfig?.mode}`);
-        if (groupConfig && groupConfig.mode === 'invite_only') {
-            console.log(`[GroupRenderer handleSelectGroup] Group ${groupId} is in invite_only mode. Members:`, groupConfig.members);
+    async function refreshGroupInviteButtonsForSelection(groupId, topicId, groupConfig) {
+        if (groupConfig && ['invite_only', 'jev'].includes(groupConfig.mode)) {
             const membersDetails = await Promise.all(
                 (groupConfig.members || []).map(async (id) => {
                     const config = await electronAPI.getAgentConfig(id);
-                    console.log(`[GroupRenderer handleSelectGroup] Fetched config for member ${id}:`, config ? 'Exists' : 'Error/Null', config?.error);
                     return config;
                 })
             );
+            const selectedNow = currentSelectedItemRef?.get?.();
+            if (selectedNow?.type !== 'group' || selectedNow.id !== groupId) return;
+            const effectiveTopicId = topicId || currentTopicIdRef?.get?.();
             const validMembers = membersDetails.filter(m => m && !m.error);
-            console.log(`[GroupRenderer handleSelectGroup] membersDetails count: ${membersDetails.length}, validMembers count: ${validMembers.length}`);
-            displayInviteAgentButtons(groupId, currentTopicIdRef.get(), validMembers, groupConfig);
+            await displayInviteAgentButtons(groupId, effectiveTopicId, validMembers, groupConfig);
         } else {
-            console.log(`[GroupRenderer handleSelectGroup] Group ${groupId} is NOT in invite_only mode or groupConfig is missing. Clearing buttons.`);
             clearInviteAgentButtons();
         }
+    }
+
+    async function handleSelectGroup(groupId, groupName, groupAvatarUrl, groupConfig, options = {}) {
+        const currentSelectedItem = currentSelectedItemRef.get();
+        const managedByChatManager = options?.managedByChatManager === true;
+        if (!managedByChatManager
+            && currentSelectedItem.id === groupId
+            && currentSelectedItem.type === 'group'
+            && currentTopicIdRef.get()) {
+            return; // Already selected this group and a topic is loaded
+        }
+
+        if (!managedByChatManager) {
+            currentSelectedItemRef.set({ id: groupId, type: 'group', name: groupName, avatarUrl: groupAvatarUrl, config: groupConfig });
+            currentTopicIdRef.set(null); // Reset topic
+            messageRenderer.setCurrentSelectedItem(currentSelectedItemRef.get());
+            messageRenderer.setCurrentTopicId(null);
+            messageRenderer.setCurrentItemAvatar(groupAvatarUrl);
+            messageRenderer.setCurrentItemAvatarColor(groupConfig?.avatarCalculatedColor || null);
+
+            if (mainRendererElements.currentChatNameH3) {
+                if (window.vcpChatHeader) window.vcpChatHeader.setTitle({ classic: `与群组 ${groupName} 聊天中`, capsule: `${groupName} (群组)` });
+                else mainRendererElements.currentChatNameH3.textContent = `与群组 ${groupName} 聊天中`;
+            }
+            const chatAgentAvatar = document.getElementById('chatAgentAvatar');
+            if (chatAgentAvatar) {
+                chatAgentAvatar.src = groupAvatarUrl || 'assets/icon.png';
+                chatAgentAvatar.alt = groupName || '';
+            }
+            if (mainRendererElements.currentItemActionBtn) {
+                setCurrentItemActionButtonText(mainRendererElements.currentItemActionBtn, '新建群聊话题');
+                mainRendererElements.currentItemActionBtn.title = `为群组 ${groupName} 新建群聊话题`;
+                mainRendererElements.currentItemActionBtn.style.display = 'inline-flex';
+            }
+
+            mainRendererFunctions.highlightActiveItem(groupId, 'group');
+
+            try {
+                const topics = await electronAPI.getGroupTopics(groupId);
+                if (topics && !topics.error && topics.length > 0) {
+                    let topicToLoadId = topics[0].id;
+                    const rememberedTopicId = localStorage.getItem(`lastActiveTopic_${groupId}_group`);
+                    if (rememberedTopicId && topics.some(t => t.id === rememberedTopicId)) {
+                        topicToLoadId = rememberedTopicId;
+                    }
+                    currentTopicIdRef.set(topicToLoadId);
+                    messageRenderer.setCurrentTopicId(topicToLoadId);
+                    await loadGroupChatHistory(groupId, topicToLoadId);
+                } else if (topics.error) {
+                    console.error(`加载群组 ${groupId} 的话题列表失败:`, topics.error);
+                    messageRenderer.renderMessage({ role: 'system', content: `加载话题列表失败: ${topics.error}`, timestamp: Date.now() });
+                } else {
+                    const defaultTopicResult = await electronAPI.createNewTopicForGroup(groupId, "主要群聊");
+                    if (defaultTopicResult.success) {
+                        currentTopicIdRef.set(defaultTopicResult.topicId);
+                        messageRenderer.setCurrentTopicId(defaultTopicResult.topicId);
+                        await loadGroupChatHistory(groupId, defaultTopicResult.topicId);
+                    } else {
+                        messageRenderer.renderMessage({ role: 'system', content: `创建默认话题失败: ${defaultTopicResult.error}`, timestamp: Date.now() });
+                        await loadGroupChatHistory(groupId, null);
+                    }
+                }
+            } catch (e) {
+                console.error(`选择群组 ${groupId} 时发生错误: `, e);
+                messageRenderer.renderMessage({ role: 'system', content: `选择群组时出错: ${e.message}`, timestamp: Date.now() });
+            }
+
+            mainRendererElements.messageInput.disabled = false;
+            mainRendererElements.sendMessageBtn.disabled = false;
+            mainRendererElements.attachFileBtn.disabled = false;
+        }
+
+        // 统一刷新群聊邀请/JEV控制栏（managedByChatManager 模式下话题与历史由 chatManager 原子接管，不重复加载）
+        await refreshGroupInviteButtonsForSelection(groupId, currentTopicIdRef.get(), groupConfig);
     }
 
 
     async function displayGroupSettingsPage(groupId) {
         console.log('[GroupRenderer] displayGroupSettingsPage called for groupId:', groupId);
+        const generation = ++groupSettingsGeneration;
+        groupSettingsReady = false;
+
+        const settingsSurface = window.VCPSettingsSidebar;
+        let viewToken = settingsSurface?.show?.('group', { id: groupId });
+
+        if (!window.VCPGroupSettingsSlots && !await ensureGroupSlotsBridge()) {
+            console.error('[GroupRenderer] Failed to load the group settings slots bridge.');
+            uiHelper?.showToastNotification?.('群组设置组件加载失败，请重新打开设置页面。', 'error');
+            return;
+        }
+        if (generation !== groupSettingsGeneration) return;
+
+        // Surface 可能在初始化阶段处于物理卸载状态；打开页面时必须重新挂载并解析。
+        viewToken = settingsSurface?.show?.('group', { id: groupId }) || viewToken;
+        if (!ensureGroupSettingsDOM()) {
+            console.error('[GroupRenderer] Group settings DOM is unavailable after surface activation.');
+            uiHelper?.showToastNotification?.('群组设置页面尚未准备完成，请重试。', 'error');
+            return;
+        }
 
         // Use the module-level specific references that were set during init
         // const localSelectPrompt = selectAgentPromptForSettingsElementFromRenderer; // No longer needed if mainRendererElements is used directly
@@ -435,102 +534,110 @@ window.GroupRenderer = (() => {
         console.log('[GroupRenderer] agentSettingsContainerFromRenderer at start of displayGroupSettingsPage:', agentSettingsContainerFromRenderer);
 
 
-        if (!getGroupSettingsElements()) { // This function primarily gets elements specific to group settings form
+        if (!getGroupSettingsElements()) {
             console.error('[GroupRenderer] getGroupSettingsElements() failed in displayGroupSettingsPage.');
+            uiHelper?.showToastNotification?.('群组设置表单不完整，请重新打开设置页面。', 'error');
             return;
         }
 
         const groupConfig = await electronAPI.getAgentGroupConfig(groupId);
+        if (generation !== groupSettingsGeneration || (settingsSurface && !settingsSurface.isCurrent(viewToken))) return;
         if (!groupConfig || groupConfig.error) {
-            alert(`加载群组配置失败: ${groupConfig?.error || '未知错误'}`);
-            if (groupSettingsContainer) groupSettingsContainer.style.display = 'none';
+            uiHelper?.showToastNotification ? uiHelper.showToastNotification(`加载群组配置失败: ${groupConfig?.error || '未知错误'}`, 'error') : console.error(`加载群组配置失败: ${groupConfig?.error || '未知错误'}`);
+            settingsSurface?.show?.('prompt', { message: `加载群组 ${groupId} 配置失败。` });
             if (selectAgentPromptForSettingsElementFromRenderer) { // Use direct module-level ref
                 selectAgentPromptForSettingsElementFromRenderer.textContent = `加载群组 ${groupId} 配置失败。`;
-                selectAgentPromptForSettingsElementFromRenderer.style.display = 'block';
             } else {
                 console.error('[GroupRenderer] selectAgentPromptForSettingsElementFromRenderer is undefined when trying to show error for groupConfig load failure.');
             }
             return;
         }
 
-        // Hide agent-specific settings container (using the specific ref from renderer)
-        if (agentSettingsContainerFromRenderer && typeof agentSettingsContainerFromRenderer.style !== 'undefined') {
-            agentSettingsContainerFromRenderer.style.display = 'none';
-        } else {
-            // Fallback if the reference from renderer.js wasn't correctly passed or is not a DOM element
-            const fallbackAgentSettings = document.getElementById('agentSettingsContainer');
-            if (fallbackAgentSettings) fallbackAgentSettings.style.display = 'none';
-            else console.warn('[GroupRenderer] agentSettingsContainerFromRenderer (and fallback) is undefined, cannot hide agent settings.');
-        }
+        // The surface owns view attachment/detachment. Keep the historical
+        // references only for text compatibility with upstream callers.
+        // 保留本次加载的 viewToken，不重复 show 使令牌失效。
 
-        // Show group-specific settings container (this is managed within GroupRenderer)
-        if (groupSettingsContainer && typeof groupSettingsContainer.style !== 'undefined') {
-            groupSettingsContainer.style.display = '';
+        const titleSpan = selectedItemNameForSettingsElementFromRenderer || document.getElementById('selectedItemNameForSettings') || document.getElementById('selectedAgentNameForSettings');
+        if (titleSpan) {
+            titleSpan.textContent = groupConfig.name || groupId;
         }
-
-        // Hide the "select item" prompt (using the specific ref from renderer)
-        if (selectAgentPromptForSettingsElementFromRenderer) { // Use direct module-level ref
-            selectAgentPromptForSettingsElementFromRenderer.style.display = 'none';
-        } else {
-            console.error('[GroupRenderer] selectAgentPromptForSettingsElementFromRenderer is undefined when trying to hide it.');
-            const fallbackPrompt = document.getElementById('selectAgentPromptForSettings'); // Fallback
-            if (fallbackPrompt) {
-                console.warn('[GroupRenderer] Fallback: Hiding selectAgentPromptForSettings using direct getElementById.');
-                fallbackPrompt.style.display = 'none';
-            } else {
-                console.error('[GroupRenderer] CRITICAL: selectAgentPromptForSettings element not found even with direct getElementById.');
-            }
-        }
-
-        // Use the specific module-level reference for selectedItemNameForSettingsElementFromRenderer
-        if (selectedItemNameForSettingsElementFromRenderer) {
-            selectedItemNameForSettingsElementFromRenderer.textContent = groupConfig.name || groupId;
-        } else {
-            console.error('[GroupRenderer] selectedItemNameForSettingsElementFromRenderer is undefined, cannot set textContent.');
-            const fallbackElement = document.getElementById('selectedAgentNameForSettings'); // Fallback
-            if (fallbackElement) {
-                console.warn('[GroupRenderer] Fallback: Setting selectedAgentNameForSettings using direct getElementById.');
-                fallbackElement.textContent = groupConfig.name || groupId;
-            } else {
-                console.error('[GroupRenderer] CRITICAL: selectedAgentNameForSettings element not found even with direct getElementById.');
-            }
-        }
-        document.getElementById('editingGroupId').value = groupId;
+        const editingGroupIdInput = getGroupControl('editingGroupId');
+        if (editingGroupIdInput) editingGroupIdInput.value = groupId;
 
         groupNameInput.value = groupConfig.name || '';
-        groupAvatarPreview.style.display = 'block';
+        for (const key of ['toolPresentation', 'toolExpansion']) {
+            const control = getGroupControl(`group${key[0].toUpperCase()}${key.slice(1)}`);
+            if (control) {
+                control.value = groupConfig[key] || 'inherit';
+                if (!control.value) control.value = 'inherit';
+                control.dispatchEvent(new (control.ownerDocument.defaultView.CustomEvent)('vcp-uiux-sync', { bubbles: true }));
+            }
+        }
+        groupAvatarPreview.hidden = false;
         groupAvatarPreview.src = groupConfig.avatarUrl
             ? `${groupConfig.avatarUrl}?t=${Date.now()}`
             : 'assets/default_group_avatar.png';
         groupAvatarInput.value = ''; // Clear file input
+        mainRendererFunctions.setCroppedFile?.('group', null);
+        sequentialSpeakerOrderList?.replaceChildren();
+        memberTagsInputsDiv?.replaceChildren();
+        jevMemberStylesInputs?.replaceChildren();
 
         groupChatModeSelect.value = groupConfig.mode || 'sequential';
         const persistedNaturalSettings = groupConfig.modeSettings?.naturerandom || {};
         if (tagMatchModeSelect) {
             tagMatchModeSelect.value = persistedNaturalSettings.tagMatchMode || groupConfig.tagMatchMode || 'strict';
         }
+        const jevSettings = groupConfig.modeSettings?.jev || {};
+        jevNavigatorPrompt.value = jevSettings.navigatorPrompt || '';
+        jevSpeakerThreshold.value = jevSettings.speakerThreshold ?? 0.16;
+        jevContinueThreshold.value = jevSettings.continueThreshold ?? 0.45;
+        jevStopThreshold.value = jevSettings.stopThreshold ?? 0.55;
+        jevMaxSpeakersPerRound.value = jevSettings.maxSpeakersPerRound ?? 3;
+        jevMaxAutonomousRounds.value = jevSettings.maxAutonomousRounds ?? 12;
+        jevHistoryWindow.value = jevSettings.historyWindow ?? 12;
+        jevContinueDebounceMs.value = jevSettings.continueDebounceMs ?? 800;
         groupPromptTextarea.value = groupConfig.groupPrompt || '';
-        invitePromptTextarea.value = groupConfig.invitePrompt || '现在轮到你{{VCPChatAgentName}}发言了。';
+        invitePromptTextarea.value = groupConfig.invitePrompt ?? '[系统邀请指令:] 现在轮到你{{VCPChatAgentName}}发言了。';
 
-        await populateGroupMembersSettings(groupConfig);
+        const isCurrentLoad = () => generation === groupSettingsGeneration &&
+            (!settingsSurface || settingsSurface.isCurrent(viewToken));
+        const settingsScopeKey = `${groupId}:${generation}`;
+        const membersLoaded = await populateGroupMembersSettings(groupConfig, isCurrentLoad, settingsScopeKey);
+        if (!isCurrentLoad() || !membersLoaded) return;
         toggleModeSettingsVisibility(groupConfig.mode);
 
-        // 新增：处理统一模型UI
+        // 新增：处理统一模型与模型上下文窗口 UI
         groupUseUnifiedModel.checked = groupConfig.useUnifiedModel === true;
         groupUnifiedModelInput.value = groupConfig.unifiedModel || '';
-        groupUnifiedModelContainer.style.display = groupUseUnifiedModel.checked ? 'block' : 'none';
+        groupUnifiedModelContainer.hidden = !groupUseUnifiedModel.checked;
+        groupEnableContextMessageWindow.checked = groupConfig.enableContextMessageWindow === true;
+        groupContextMessageWindowSize.value = groupConfig.contextMessageWindowSize ?? 100;
+        groupContextMessageWindowContainer.hidden = !groupEnableContextMessageWindow.checked;
 
         setupGroupSettingsSections();
 
         groupUseUnifiedModel.onchange = () => {
-            groupUnifiedModelContainer.style.display = groupUseUnifiedModel.checked ? 'block' : 'none';
+            groupUnifiedModelContainer.hidden = !groupUseUnifiedModel.checked;
+            updateGroupSectionSummary('model');
+        };
+        groupEnableContextMessageWindow.onchange = () => {
+            groupContextMessageWindowContainer.hidden = !groupEnableContextMessageWindow.checked;
             updateGroupSectionSummary('model');
         };
 
-        // The settings bridge owns the Group model trigger and mounts the same
-        // AgentModelPicker primitive used by Agent and topic-summary fields.
-        // groupUnifiedModelInput remains the canonical persisted value; its
-        // existing input/change summary bindings observe primitive selections.
+        if (openGroupModelSelectBtn) {
+            if (openGroupModelSelectBtn._modelSelectListenerAttached) {
+                openGroupModelSelectBtn.removeEventListener('click', openGroupModelSelectBtn._modelSelectListenerAttached);
+            }
+            const openGroupModelSelect = event => {
+                event.preventDefault();
+                event.stopPropagation();
+                window.settingsManager?.openModelSelectForInput?.(groupUnifiedModelInput);
+            };
+            openGroupModelSelectBtn.addEventListener('click', openGroupModelSelect);
+            openGroupModelSelectBtn._modelSelectListenerAttached = openGroupModelSelect;
+        }
 
         groupChatModeSelect.onchange = () => {
             toggleModeSettingsVisibility(groupChatModeSelect.value);
@@ -542,6 +649,11 @@ window.GroupRenderer = (() => {
         }
         groupSettingsForm.addEventListener('submit', handleSaveGroupSettings);
         groupSettingsForm._eventListenerAttached = true;
+        if (!groupSettingsForm._dirtyListenerAttached) {
+            groupSettingsForm.addEventListener('input', markGroupSettingsDirty);
+            groupSettingsForm.addEventListener('change', markGroupSettingsDirty);
+            groupSettingsForm._dirtyListenerAttached = true;
+        }
 
 
         if (deleteGroupBtn?._eventListenerAttached) {
@@ -558,18 +670,22 @@ window.GroupRenderer = (() => {
         groupAvatarInput.addEventListener('change', handleGroupAvatarChange);
         groupAvatarInput._eventListenerAttached = true;
 
+        groupSettingsReady = true;
+        resetGroupSettingsDirty();
         updateAllGroupSectionSummaries();
     }
 
 
     function handleGroupAvatarChange(event) {
+        const generation = groupSettingsGeneration;
         const file = event.target.files[0];
         if (file) {
             uiHelper.openAvatarCropper(file, (croppedFile) => {
+                if (generation !== groupSettingsGeneration || !groupSettingsReady) return;
                 mainRendererFunctions.setCroppedFile('group', croppedFile); // Use renderer's central cropped file store
                 if (groupAvatarPreview) {
                     groupAvatarPreview.src = URL.createObjectURL(croppedFile);
-                    groupAvatarPreview.style.display = 'block';
+                    groupAvatarPreview.hidden = false;
                 }
                 updateGroupSectionSummary('identity');
             });
@@ -577,240 +693,147 @@ window.GroupRenderer = (() => {
     }
 
 
-    async function populateGroupMembersSettings(groupConfig) {
+    async function populateGroupMembersSettings(groupConfig, isCurrentLoad = () => true, scopeKey = '') {
         if (!groupMembersListDiv) {
             console.error("groupMembersListDiv not found for populating members.");
             return;
         }
-        groupMembersListDiv.innerHTML = '加载Agent列表中...';
-        memberTagsInputsDiv.innerHTML = ''; // Clear old tag inputs
+        window.VCPGroupSettingsSlots.message(groupMembersListDiv, '加载Agent列表中...');
+        window.VCPGroupSettingsSlots.message(memberTagsInputsDiv, '');
+        window.VCPGroupSettingsSlots.message(jevMemberStylesInputs, '');
 
         try {
             const agents = await electronAPI.getAgents();
+            if (!isCurrentLoad()) return false;
             if (agents.error) {
-                groupMembersListDiv.innerHTML = `加载Agent列表失败: ${agents.error}`;
+                window.VCPGroupSettingsSlots.message(groupMembersListDiv, `加载Agent列表失败: ${agents.error}`);
                 return;
             }
             availableAgentsForGroup = agents; // Store for later use
-            groupMembersListDiv.innerHTML = ''; // Clear loading
-
-            agents.forEach(agent => {
-                const memberDiv = document.createElement('div');
-                memberDiv.className = 'group-member-item';
-                const checkbox = document.createElement('input');
-                checkbox.type = 'checkbox';
-                checkbox.id = `member_agent_${agent.id}`;
-                checkbox.value = agent.id;
-                checkbox.checked = groupConfig.members && groupConfig.members.includes(agent.id);
-                checkbox.onchange = () => {
-                    updateMemberTagsInputs(groupConfig);
-                    updateSequentialSpeakerOrder(groupConfig);
+            window.VCPGroupSettingsSlots.renderMemberList({
+                container: groupMembersListDiv,
+                tagsContainer: memberTagsInputsDiv,
+                jevStylesContainer: jevMemberStylesInputs,
+                sequentialList: sequentialSpeakerOrderList,
+                agents,
+                groupConfig,
+                onChange: () => {
+                    updateMemberTagsInputs(groupConfig, scopeKey);
+                    updateSequentialSpeakerOrder(groupConfig, scopeKey);
+                    updateJevMemberStyles(groupConfig, scopeKey);
                     updateGroupSectionSummary('identity');
                     updateGroupSectionSummary('mode');
-                };
-
-
-                const label = document.createElement('label');
-                label.htmlFor = `member_agent_${agent.id}`;
-                label.textContent = agent.name;
-
-                const avatar = document.createElement('img');
-                avatar.src = agent.avatarUrl || 'assets/default_avatar.png';
-                avatar.alt = agent.name;
-                avatar.className = 'avatar-small';
-
-                label.prepend(avatar);
-                memberDiv.appendChild(checkbox);
-                memberDiv.appendChild(label);
-                groupMembersListDiv.appendChild(memberDiv);
+                }
             });
-            updateMemberTagsInputs(groupConfig); // Initial population of tag inputs
-            updateSequentialSpeakerOrder(groupConfig);
+            updateMemberTagsInputs(groupConfig, scopeKey); // Initial population of tag inputs
+            updateSequentialSpeakerOrder(groupConfig, scopeKey);
+            updateJevMemberStyles(groupConfig, scopeKey);
             updateGroupSectionSummary('identity');
             updateGroupSectionSummary('mode');
+            return true;
         } catch (error) {
-            groupMembersListDiv.innerHTML = `加载Agent列表时出错: ${error.message}`;
+            if (!isCurrentLoad()) return false;
+            window.VCPGroupSettingsSlots.message(groupMembersListDiv, `加载Agent列表时出错: ${error.message}`);
             console.error("Error populating group members settings:", error);
         }
     }
 
     function getSelectedMemberIds() {
-        if (!groupMembersListDiv) return [];
-        return Array.from(groupMembersListDiv.querySelectorAll('input[type="checkbox"]:checked'))
-            .map(checkbox => checkbox.value);
+        return window.VCPGroupSettingsSlots.readSelectedMemberIds(groupMembersListDiv);
     }
 
     function getSequentialSpeakerOrder() {
-        if (!sequentialSpeakerOrderList) return [];
-        return Array.from(sequentialSpeakerOrderList.querySelectorAll('.sequential-speaker-order-item'))
-            .map(item => item.dataset.agentId)
-            .filter(Boolean);
+        return window.VCPGroupSettingsSlots.readSequentialSpeakerOrder(sequentialSpeakerOrderList);
     }
 
-    function moveSequentialSpeakerItem(item, direction) {
-        if (!item || !sequentialSpeakerOrderList) return;
-        const sibling = direction < 0 ? item.previousElementSibling : item.nextElementSibling;
-        if (!sibling) return;
-        if (direction < 0) {
-            sequentialSpeakerOrderList.insertBefore(item, sibling);
-        } else {
-            sequentialSpeakerOrderList.insertBefore(sibling, item);
-        }
-        item.focus();
-        updateGroupSectionSummary('mode');
-    }
-
-    function createSequentialSpeakerOrderItem(agent) {
-        const item = document.createElement('div');
-        item.className = 'sequential-speaker-order-item';
-        item.dataset.agentId = agent.id;
-        item.draggable = true;
-        item.tabIndex = 0;
-        item.setAttribute('role', 'listitem');
-        item.setAttribute('aria-label', `${agent.name}，可拖拽调整发言顺序`);
-
-        const handle = document.createElement('span');
-        handle.className = 'sequential-speaker-drag-handle';
-        handle.textContent = '⋮⋮';
-        handle.title = '拖拽调整顺序';
-        handle.setAttribute('aria-hidden', 'true');
-
-        const avatar = document.createElement('img');
-        avatar.className = 'avatar-small';
-        avatar.src = agent.avatarUrl || 'assets/default_avatar.png';
-        avatar.alt = '';
-
-        const name = document.createElement('span');
-        name.className = 'sequential-speaker-name';
-        name.textContent = agent.name || agent.id;
-
-        const controls = document.createElement('span');
-        controls.className = 'sequential-speaker-order-controls';
-        const upButton = document.createElement('button');
-        upButton.type = 'button';
-        upButton.className = 'sequential-order-move-btn';
-        upButton.textContent = '↑';
-        upButton.title = '上移';
-        upButton.setAttribute('aria-label', `上移 ${agent.name || agent.id}`);
-        upButton.addEventListener('click', () => moveSequentialSpeakerItem(item, -1));
-        const downButton = document.createElement('button');
-        downButton.type = 'button';
-        downButton.className = 'sequential-order-move-btn';
-        downButton.textContent = '↓';
-        downButton.title = '下移';
-        downButton.setAttribute('aria-label', `下移 ${agent.name || agent.id}`);
-        downButton.addEventListener('click', () => moveSequentialSpeakerItem(item, 1));
-        controls.append(upButton, downButton);
-
-        item.append(handle, avatar, name, controls);
-        item.addEventListener('dragstart', event => {
-            item.classList.add('dragging');
-            event.dataTransfer.effectAllowed = 'move';
-            event.dataTransfer.setData('text/plain', agent.id);
-        });
-        item.addEventListener('dragend', () => {
-            item.classList.remove('dragging');
-            sequentialSpeakerOrderList.querySelectorAll('.drag-over').forEach(element => element.classList.remove('drag-over'));
-            updateGroupSectionSummary('mode');
-        });
-        item.addEventListener('dragover', event => {
-            event.preventDefault();
-            if (!item.classList.contains('dragging')) item.classList.add('drag-over');
-            event.dataTransfer.dropEffect = 'move';
-        });
-        item.addEventListener('dragleave', () => item.classList.remove('drag-over'));
-        item.addEventListener('drop', event => {
-            event.preventDefault();
-            item.classList.remove('drag-over');
-            const draggedId = event.dataTransfer.getData('text/plain');
-            const draggedItem = sequentialSpeakerOrderList.querySelector(`.sequential-speaker-order-item[data-agent-id="${CSS.escape(draggedId)}"]`);
-            if (!draggedItem || draggedItem === item) return;
-            const bounds = item.getBoundingClientRect();
-            const insertAfter = event.clientY > bounds.top + bounds.height / 2;
-            sequentialSpeakerOrderList.insertBefore(draggedItem, insertAfter ? item.nextElementSibling : item);
-            updateGroupSectionSummary('mode');
-        });
-        item.addEventListener('keydown', event => {
-            if (!event.altKey || (event.key !== 'ArrowUp' && event.key !== 'ArrowDown')) return;
-            event.preventDefault();
-            moveSequentialSpeakerItem(item, event.key === 'ArrowUp' ? -1 : 1);
-        });
-        return item;
-    }
-
-    function updateSequentialSpeakerOrder(groupConfig = {}) {
-        if (!sequentialSpeakerOrderList) return;
-        const selectedIds = getSelectedMemberIds();
-        const selectedSet = new Set(selectedIds);
-        const draftOrder = getSequentialSpeakerOrder();
-        const savedOrder = groupConfig.modeSettings?.sequential?.speakerOrder
-            || groupConfig.sequentialSpeakerOrder
-            || [];
-        const preferredOrder = draftOrder.length > 0 ? draftOrder : savedOrder;
-        const normalizedOrder = [
-            ...preferredOrder.filter((id, index) => selectedSet.has(id) && preferredOrder.indexOf(id) === index),
-            ...selectedIds.filter(id => !preferredOrder.includes(id))
-        ];
-
-        sequentialSpeakerOrderList.innerHTML = '';
-        if (normalizedOrder.length === 0) {
-            const empty = document.createElement('div');
-            empty.className = 'sequential-speaker-order-empty';
-            empty.textContent = '请先勾选群组成员';
-            sequentialSpeakerOrderList.appendChild(empty);
-            return;
-        }
-        normalizedOrder.forEach(agentId => {
-            const agent = availableAgentsForGroup.find(candidate => candidate.id === agentId);
-            if (agent) sequentialSpeakerOrderList.appendChild(createSequentialSpeakerOrderItem(agent));
+    function updateSequentialSpeakerOrder(groupConfig = {}, scopeKey = '') {
+        window.VCPGroupSettingsSlots.renderSequentialSpeakerOrder({
+            list: sequentialSpeakerOrderList,
+            membersContainer: groupMembersListDiv,
+            agents: availableAgentsForGroup,
+            groupConfig,
+            scopeKey,
+            onChanged: () => {
+                updateGroupSectionSummary('mode');
+                markGroupSettingsDirty();
+            }
         });
     }
 
-    function updateMemberTagsInputs(groupConfig) {
-        if (!memberTagsInputsDiv || !groupMembersListDiv) return;
-        const draftTags = {};
-        memberTagsInputsDiv.querySelectorAll('input[type="text"]').forEach((input) => {
-            draftTags[input.dataset.agentId] = input.value;
-        });
-        memberTagsInputsDiv.innerHTML = ''; // Clear existing
-        const selectedMemberIds = Array.from(groupMembersListDiv.querySelectorAll('input[type="checkbox"]:checked'))
-            .map(cb => cb.value);
-
-        selectedMemberIds.forEach(agentId => {
-            const agent = availableAgentsForGroup.find(a => a.id === agentId);
-            if (agent) {
-                const tagInputDiv = document.createElement('div');
-                tagInputDiv.className = 'member-tag-input-item';
-                const label = document.createElement('label');
-                label.htmlFor = `tags_for_${agentId}`;
-                label.textContent = `${agent.name} Tags:`;
-                const input = document.createElement('input');
-                input.type = 'text';
-                input.id = `tags_for_${agentId}`;
-                input.dataset.agentId = agentId;
-                input.placeholder = "例如: 猫娘,小克,科学";
-                const persistedTags = groupConfig.modeSettings?.naturerandom?.memberTags || groupConfig.memberTags || {};
-                input.value = draftTags[agentId] ?? (persistedTags[agentId] || '');
-                input.addEventListener('input', () => updateGroupSectionSummary('mode'));
-                tagInputDiv.appendChild(label);
-                tagInputDiv.appendChild(input);
-                memberTagsInputsDiv.appendChild(tagInputDiv);
+    function updateMemberTagsInputs(groupConfig, scopeKey = '') {
+        window.VCPGroupSettingsSlots.renderMemberTags({
+            container: memberTagsInputsDiv,
+            membersContainer: groupMembersListDiv,
+            agents: availableAgentsForGroup,
+            groupConfig,
+            scopeKey,
+            onChanged: () => {
+                updateGroupSectionSummary('mode');
+                markGroupSettingsDirty();
             }
         });
     }
 
 
+    function updateJevMemberStyles(groupConfig = {}, scopeKey = '') {
+        window.VCPGroupSettingsSlots.renderJevMemberStyles({
+            container: jevMemberStylesInputs,
+            membersContainer: groupMembersListDiv,
+            agents: availableAgentsForGroup,
+            groupConfig,
+            scopeKey,
+            onChanged: () => {
+                updateGroupSectionSummary('mode');
+                markGroupSettingsDirty();
+            }
+        });
+    }
+
     function toggleModeSettingsVisibility(mode) {
-        if (sequentialOrderContainer) {
-            sequentialOrderContainer.style.display = mode === 'sequential' ? 'flex' : 'none';
-        }
-        if (memberTagsContainer) {
-            memberTagsContainer.style.display = mode === 'naturerandom' ? 'flex' : 'none';
-        }
+        window.VCPGroupSettingsSlots.setModeVisibility({
+            sequentialContainer: sequentialOrderContainer,
+            tagsContainer: memberTagsContainer,
+            jevContainer: jevModeSettingsContainer,
+            mode
+        });
         updateGroupSectionSummary('mode');
     }
 
-    function reportSettingsSaveResult(success, error = '') {
+    function setGroupSaveState(state) {
+        const indicator = groupSettingsForm?.querySelector('.form-save-state-indicator');
+        if (!indicator) return;
+        indicator.dataset.state = state;
+        const label = indicator.querySelector('.form-state-dot-label');
+        if (label) label.textContent = state === 'warning' ? '未保存更改' : (state === 'ongoing' ? '保存中...' : '已保存');
+        const dotHost = indicator.querySelector('.form-state-dot-host');
+        if (!dotHost) return;
+        dotHost.replaceChildren();
+        try {
+            window.VCPUIUX?.mountStateDot?.(dotHost, { state, size: 7 }, {
+                own: () => {},
+                child: () => ({ own: () => {}, listen: () => {}, dispose: () => {} }),
+                listen: () => {},
+                dispose: () => {}
+            });
+        } catch (_) {}
+    }
+
+    function markGroupSettingsDirty() {
+        if (!groupSettingsReady) return;
+        groupSettingsDirty = true;
+        ++groupSettingsRevision;
+        setGroupSaveState('warning');
+    }
+
+    function resetGroupSettingsDirty() {
+        groupSettingsDirty = false;
+        groupSettingsRevision = 0;
+        setGroupSaveState('done');
+    }
+
+    function reportSettingsSaveResult(success, error = '', saveRevision = null) {
+        if (success && saveRevision === groupSettingsRevision) groupSettingsDirty = false;
+        setGroupSaveState(success && !groupSettingsDirty ? 'done' : 'warning');
         groupSettingsForm?.dispatchEvent(new CustomEvent('vcp-settings-save-result', {
             detail: { success: Boolean(success), error }
         }));
@@ -825,13 +848,65 @@ window.GroupRenderer = (() => {
     async function handleSaveGroupSettings(event) {
         event.preventDefault();
         if (!getGroupSettingsElements()) {
-            alert("无法保存群组设置，表单元素未找到。");
+            uiHelper?.showToastNotification ? uiHelper.showToastNotification("无法保存群组设置，表单元素未找到。", 'error') : console.error("无法保存群组设置，表单元素未找到。");
             reportSettingsSaveResult(false, 'missing-form-elements');
             return;
         }
 
-        const groupId = document.getElementById('editingGroupId').value;
-        const selectedMemberIds = getSelectedMemberIds();
+        const groupId = getGroupControl('editingGroupId')?.value || currentSelectedItemRef?.get?.()?.id;
+        if (!groupId) {
+            uiHelper?.showToastNotification ? uiHelper.showToastNotification("无法保存群组设置，群组 ID 未找到。", 'error') : console.error("无法保存群组设置，群组 ID 未找到。");
+            reportSettingsSaveResult(false, 'missing-group-id');
+            return;
+        }
+        if (!groupSettingsReady) {
+            reportSettingsSaveResult(false, 'group-loading');
+            return;
+        }
+        const selectedMemberIds = [...getSelectedMemberIds()];
+        const targetGroupId = groupId;
+        const saveGeneration = groupSettingsGeneration;
+        const saveRevision = groupSettingsRevision;
+        setGroupSaveState('ongoing');
+        const saveSurface = window.VCPSettingsSidebar;
+        const saveSnapshot = saveSurface?.getSnapshot?.();
+        const isCurrentSave = () => {
+            const snapshot = saveSurface?.getSnapshot?.();
+            return saveGeneration === groupSettingsGeneration &&
+                getGroupControl('editingGroupId')?.value === targetGroupId &&
+                (!saveSnapshot || (snapshot?.generation === saveSnapshot.generation &&
+                    snapshot?.activeKind === 'group' && snapshot?.activeId === targetGroupId));
+        };
+        const croppedGroupAvatar = mainRendererFunctions.getCroppedFile('group');
+        const readFormDraft = () => ({
+            name: groupNameInput?.value?.trim?.() || '',
+            toolPresentation: getGroupControl('groupToolPresentation')?.value || 'inherit',
+            toolExpansion: getGroupControl('groupToolExpansion')?.value || 'inherit',
+            members: [...selectedMemberIds],
+            mode: groupChatModeSelect?.value || 'sequential',
+            useUnifiedModel: groupUseUnifiedModel?.checked === true,
+            unifiedModel: groupUnifiedModelInput?.value?.trim?.() || '',
+            enableContextMessageWindow: groupEnableContextMessageWindow?.checked === true,
+            contextMessageWindowSize: Number(groupContextMessageWindowSize?.value || 100),
+            groupPrompt: groupPromptTextarea?.value?.trim?.() || '',
+            invitePrompt: invitePromptTextarea?.value?.trim?.() || '',
+            tagMatchMode: tagMatchModeSelect?.value || 'strict',
+            memberTags: window.VCPGroupSettingsSlots.readMemberTags(memberTagsInputsDiv),
+            sequentialSpeakerOrder: getSequentialSpeakerOrder(),
+            jev: {
+                navigatorPrompt: jevNavigatorPrompt?.value?.trim?.() || '',
+                speakerThreshold: Number(jevSpeakerThreshold?.value),
+                continueThreshold: Number(jevContinueThreshold?.value),
+                stopThreshold: Number(jevStopThreshold?.value),
+                maxSpeakersPerRound: Number(jevMaxSpeakersPerRound?.value),
+                maxAutonomousRounds: Number(jevMaxAutonomousRounds?.value),
+                historyWindow: Number(jevHistoryWindow?.value),
+                continueDebounceMs: Number(jevContinueDebounceMs?.value),
+                fallbackPolicy: 'stop',
+                memberStyles: window.VCPGroupSettingsSlots.readJevMemberStyles(jevMemberStylesInputs)
+            }
+        });
+        const formDraft = readFormDraft();
 
         // 保留每种模式已有的独立设置，切换模式并保存时不会覆盖其他模式。
         // 先获取服务端已有的完整 memberTags 作为基础
@@ -839,24 +914,23 @@ window.GroupRenderer = (() => {
         let existingModeSettings = {};
         try {
             const existingConfig = await electronAPI.getAgentGroupConfig(groupId);
+            if (!existingConfig || existingConfig.error) throw new Error(existingConfig?.error || '群组配置读取失败');
             existingModeSettings = { ...(existingConfig?.modeSettings || {}) };
             existingMemberTags = {
                 ...(existingConfig?.memberTags || {}),
                 ...(existingModeSettings.naturerandom?.memberTags || {})
             };
         } catch (e) {
-            console.warn('[GroupRenderer] 获取现有模式设置失败，将仅使用当前表单数据:', e);
+            console.error('[GroupRenderer] 获取现有模式设置失败，取消保存:', e);
+            if (isCurrentSave()) reportSettingsSaveResult(false, e.message);
+            return;
         }
 
-        // 用当前 DOM 中的值覆盖（当前勾选成员的最新编辑）
+        // 用保存开始时冻结的 DOM 草稿覆盖（等待期间不再重新读取共享表单）。
         const memberTags = { ...existingMemberTags };
-        if (memberTagsInputsDiv) {
-            memberTagsInputsDiv.querySelectorAll('input[type="text"]').forEach(input => {
-                memberTags[input.dataset.agentId] = input.value.trim();
-            });
-        }
+        Object.assign(memberTags, formDraft.memberTags);
 
-        const sequentialSpeakerOrder = getSequentialSpeakerOrder()
+        const sequentialSpeakerOrder = formDraft.sequentialSpeakerOrder
             .filter(agentId => selectedMemberIds.includes(agentId));
         const normalizedSequentialOrder = [
             ...sequentialSpeakerOrder,
@@ -864,7 +938,7 @@ window.GroupRenderer = (() => {
         ];
         const naturalSettings = {
             ...(existingModeSettings.naturerandom || {}),
-            tagMatchMode: tagMatchModeSelect ? tagMatchModeSelect.value : 'strict',
+            tagMatchMode: formDraft.tagMatchMode,
             memberTags
         };
         const sequentialSettings = {
@@ -873,28 +947,44 @@ window.GroupRenderer = (() => {
         };
 
         const newConfig = {
-            name: groupNameInput.value.trim(),
+            name: formDraft.name,
+            toolPresentation: formDraft.toolPresentation,
+            toolExpansion: formDraft.toolExpansion,
             members: selectedMemberIds,
-            mode: groupChatModeSelect.value,
+            mode: formDraft.mode,
             modeSettings: {
                 ...existingModeSettings,
                 sequential: sequentialSettings,
                 naturerandom: naturalSettings,
-                invite_only: { ...(existingModeSettings.invite_only || {}) }
+                invite_only: { ...(existingModeSettings.invite_only || {}) },
+                jev: {
+                    ...(existingModeSettings.jev || {}),
+                    ...formDraft.jev,
+                    memberStyles: Object.fromEntries(
+                        selectedMemberIds.map(agentId => [
+                            agentId,
+                            Object.prototype.hasOwnProperty.call(formDraft.jev.memberStyles, agentId)
+                                ? formDraft.jev.memberStyles[agentId]
+                                : (existingModeSettings.jev?.memberStyles?.[agentId] || '')
+                        ])
+                    )
+                }
             },
             // 保留旧字段供旧版本读取；权威数据位于 modeSettings。
             sequentialSpeakerOrder: normalizedSequentialOrder,
             tagMatchMode: naturalSettings.tagMatchMode,
-            // 新增：读取统一模型设置
-            useUnifiedModel: groupUseUnifiedModel.checked,
-            unifiedModel: groupUnifiedModelInput.value.trim(),
+            // 新增：读取保存开始时冻结的统一模型、上下文窗口与提示词设置
+            useUnifiedModel: formDraft.useUnifiedModel,
+            unifiedModel: formDraft.unifiedModel,
+            enableContextMessageWindow: formDraft.enableContextMessageWindow,
+            contextMessageWindowSize: formDraft.contextMessageWindowSize,
             memberTags: memberTags,
-            groupPrompt: groupPromptTextarea.value.trim(),
-            invitePrompt: invitePromptTextarea.value.trim()
+            groupPrompt: formDraft.groupPrompt,
+            invitePrompt: formDraft.invitePrompt
         };
 
         if (!newConfig.name) {
-            alert("群组名称不能为空！");
+            uiHelper?.showToastNotification ? uiHelper.showToastNotification("群组名称不能为空！", 'warning') : console.warn("群组名称不能为空！");
             reportSettingsSaveResult(false, 'missing-name');
             return;
         }
@@ -904,7 +994,7 @@ window.GroupRenderer = (() => {
             if (uiHelper && typeof uiHelper.showToastNotification === 'function') {
                 uiHelper.showToastNotification(errorMessage, 'error');
             } else {
-                alert(errorMessage);
+                uiHelper?.showToastNotification ? uiHelper.showToastNotification(errorMessage, 'warning') : console.warn(errorMessage);
             }
             if (groupUnifiedModelInput) {
                 groupUnifiedModelInput.focus();
@@ -913,7 +1003,18 @@ window.GroupRenderer = (() => {
             return;
         }
 
-        const croppedGroupAvatar = mainRendererFunctions.getCroppedFile('group');
+        if (newConfig.enableContextMessageWindow && (
+            !Number.isInteger(newConfig.contextMessageWindowSize)
+            || newConfig.contextMessageWindowSize < 1
+            || newConfig.contextMessageWindowSize > 10000
+        )) {
+            const errorMessage = '上下文楼层数必须是 1 到 10000 之间的整数。';
+            uiHelper?.showToastNotification?.(errorMessage, 'error');
+            groupContextMessageWindowSize?.focus?.();
+            reportSettingsSaveResult(false, 'invalid-context-message-window-size');
+            return;
+        }
+
         if (croppedGroupAvatar) {
             try {
                 const arrayBuffer = await croppedGroupAvatar.arrayBuffer();
@@ -924,64 +1025,74 @@ window.GroupRenderer = (() => {
                 });
                 if (avatarResult.success) {
                     newConfig.avatar = avatarResult.avatarFileName; // Save filename to config
-                    groupAvatarPreview.src = avatarResult.avatarUrl; // Update preview
-                    mainRendererFunctions.setCroppedFile('group', null); // Clear after save
-                    groupAvatarInput.value = '';
+                    if (isCurrentSave() && mainRendererFunctions.getCroppedFile('group') === croppedGroupAvatar) {
+                        groupAvatarPreview.src = avatarResult.avatarUrl;
+                        mainRendererFunctions.setCroppedFile('group', null);
+                        groupAvatarInput.value = '';
+                    }
                     // Potentially update avatar color if groups also have calculated colors
                 } else {
-                    alert(`保存群组头像失败: ${avatarResult.error}`);
+                    uiHelper?.showToastNotification ? uiHelper.showToastNotification(`保存群组头像失败: ${avatarResult.error}`, 'error') : console.error(`保存群组头像失败: ${avatarResult.error}`);
                 }
             } catch (readError) {
-                alert(`读取群组头像文件失败: ${readError.message}`);
+                uiHelper?.showToastNotification ? uiHelper.showToastNotification(`读取群组头像文件失败: ${readError.message}`, 'error') : console.error(`读取群组头像文件失败: ${readError.message}`);
             }
         }
 
         try {
-            const result = await electronAPI.saveAgentGroupConfig(groupId, newConfig);
+            const result = await electronAPI.saveAgentGroupConfig(targetGroupId, newConfig);
+            if (!isCurrentSave()) return;
             const saveButton = groupSettingsForm.querySelector('button[type="submit"]');
 
             if (result.success && result.agentGroup) {
-                reportSettingsSaveResult(true);
+                reportSettingsSaveResult(true, '', saveRevision);
                 if (saveButton) uiHelper.showSaveFeedback(saveButton, true, "已保存!", "保存群组设置");
                 await mainRendererFunctions.loadItems(); // Reload list to reflect name/avatar changes
+                if (!isCurrentSave()) return;
                 // If current selected group is this one, update its details
                 const currentSelected = currentSelectedItemRef.get();
-                if (currentSelected.id === groupId && currentSelected.type === 'group') {
-                    currentSelectedItemRef.set({ ...currentSelected, ...result.agentGroup });
-                    if (mainRendererElements && mainRendererElements.currentChatAgentNameH3) {
-                        mainRendererElements.currentChatAgentNameH3.textContent = `与群组 ${result.agentGroup.name} 聊天中`;
-                    } else {
-                        console.warn('[GroupRenderer] mainRendererElements or mainRendererElements.currentChatAgentNameH3 is not available in handleSaveGroupSettings when trying to update chat name.');
+                if (currentSelected.id === targetGroupId && currentSelected.type === 'group') {
+                    currentSelectedItemRef.set({
+                        ...currentSelected,
+                        ...result.agentGroup,
+                        config: result.agentGroup
+                    });
+                    window.dispatchEvent(new CustomEvent('vcp-tool-presentation-changed'));
+                    const chatHeaderEl = mainRendererElements?.currentChatNameH3 || mainRendererElements?.currentChatAgentNameH3;
+                    if (chatHeaderEl) {
+                        const groupTitle = { classic: `与群组 ${result.agentGroup.name} 聊天中`, capsule: `${result.agentGroup.name} (群组)` };
+                        if (window.vcpChatHeader) window.vcpChatHeader.setTitle(groupTitle);
+                        else chatHeaderEl.textContent = groupTitle.classic;
+                    }
+                    const chatAgentAvatar = document.getElementById('chatAgentAvatar');
+                    if (chatAgentAvatar && result.agentGroup.avatarUrl) {
+                        chatAgentAvatar.src = result.agentGroup.avatarUrl;
                     }
                     messageRenderer.setCurrentItemAvatar(result.agentGroup.avatarUrl);
                     messageRenderer.setCurrentItemAvatarColor(result.agentGroup.avatarCalculatedColor); // Update avatar color
                 }
-                // Use the specific module-level reference for selectedItemNameForSettingsElementFromRenderer
-                if (selectedItemNameForSettingsElementFromRenderer) {
-                    selectedItemNameForSettingsElementFromRenderer.textContent = result.agentGroup.name;
-                } else {
-                    console.error('[GroupRenderer] selectedItemNameForSettingsElementFromRenderer is undefined in handleSaveGroupSettings, cannot set textContent.');
-                    const fallbackElement = document.getElementById('selectedAgentNameForSettings'); // Fallback
-                    if (fallbackElement) {
-                        console.warn('[GroupRenderer] Fallback: Setting selectedAgentNameForSettings using direct getElementById in handleSaveGroupSettings.');
-                        fallbackElement.textContent = result.agentGroup.name;
-                    } else {
-                        console.error('[GroupRenderer] CRITICAL: selectedAgentNameForSettings element not found even with direct getElementById in handleSaveGroupSettings.');
-                    }
+                const titleSpan = selectedItemNameForSettingsElementFromRenderer || document.getElementById('selectedItemNameForSettings') || document.getElementById('selectedAgentNameForSettings');
+                if (titleSpan) {
+                    titleSpan.textContent = result.agentGroup.name;
                 }
                 // uiHelper.showToastNotification(`群组 "${result.agentGroup.name}" 设置已保存。`); // Removed successful save notification
             } else {
                 reportSettingsSaveResult(false, result.error || 'save-failed');
                 if (saveButton) uiHelper.showSaveFeedback(saveButton, false, "保存失败", "保存群组设置");
-                alert(`保存群组设置失败: ${result.error}`);
+                uiHelper?.showToastNotification ? uiHelper.showToastNotification(`保存群组设置失败: ${result.error}`, 'error') : console.error(`保存群组设置失败: ${result.error}`);
             }
 
+            if (!result.success || !isCurrentSave() ||
+                currentSelectedItemRef.get()?.id !== targetGroupId ||
+                currentSelectedItemRef.get()?.type !== 'group') return;
             // Update invite buttons based on new mode after saving
             const updatedGroupConfig = result.agentGroup || newConfig; // Use result if available, else optimistic newConfig
-            if (updatedGroupConfig.mode === 'invite_only') {
+            if (['invite_only', 'jev'].includes(updatedGroupConfig.mode)) {
                 const membersDetails = await Promise.all(
                     (updatedGroupConfig.members || []).map(id => electronAPI.getAgentConfig(id))
                 );
+                if (!isCurrentSave() || currentSelectedItemRef.get()?.id !== targetGroupId ||
+                    currentSelectedItemRef.get()?.type !== 'group') return;
                 const validMembers = membersDetails.filter(m => m && !m.error);
                 displayInviteAgentButtons(groupId, currentTopicIdRef.get(), validMembers, updatedGroupConfig);
             } else {
@@ -990,6 +1101,7 @@ window.GroupRenderer = (() => {
 
         } catch (error) {
             console.error("Error saving group settings:", error);
+            if (!isCurrentSave()) return;
             reportSettingsSaveResult(false, error.message);
             // 使用 uiHelper.showToastNotification 替换 alert
             if (uiHelper && typeof uiHelper.showToastNotification === 'function') {
@@ -1006,8 +1118,12 @@ window.GroupRenderer = (() => {
             reportSettingsDeleteResult(false, { error: 'missing-form-elements' });
             return;
         }
-        const groupId = document.getElementById('editingGroupId').value;
-        const groupName = groupNameInput.value || '当前选中的群组';
+        const groupId = getGroupControl('editingGroupId')?.value || currentSelectedItemRef?.get?.()?.id;
+        if (!groupId) {
+            reportSettingsDeleteResult(false, { error: 'missing-group-id' });
+            return;
+        }
+        const groupName = groupNameInput?.value || '当前选中的群组';
 
         const confirmed = await uiHelper.showConfirmDialog(`您确定要删除群组 "${groupName}" 吗？其所有聊天记录和设置都将被删除，此操作不可撤销！`, '删除确认', '删除', '取消', true);
         if (!confirmed) {
@@ -1024,10 +1140,10 @@ window.GroupRenderer = (() => {
                     if (currentSelected.id === groupId && currentSelected.type === 'group') {
                         currentSelectedItemRef.set({ id: null, type: null, name: null, avatarUrl: null, config: null });
                         currentTopicIdRef.set(null);
-                        if (mainRendererElements && mainRendererElements.currentChatAgentNameH3) {
-                            mainRendererElements.currentChatAgentNameH3.textContent = '选择一个Agent或群组开始聊天';
-                        } else {
-                            console.warn('[GroupRenderer handleDeleteCurrentGroup] mainRendererElements.currentChatAgentNameH3 is not available.');
+                        const chatHeaderEl = mainRendererElements?.currentChatNameH3 || mainRendererElements?.currentChatAgentNameH3;
+                        if (chatHeaderEl) {
+                            if (window.vcpChatHeader) window.vcpChatHeader.clear('选择一个Agent或群组开始聊天');
+                            else chatHeaderEl.textContent = '选择一个Agent或群组开始聊天';
                         }
                         if (messageRenderer) messageRenderer.clearChat();
                         if (mainRendererElements && mainRendererElements.currentAgentSettingsBtn) mainRendererElements.currentAgentSettingsBtn.style.display = 'none';
@@ -1041,19 +1157,12 @@ window.GroupRenderer = (() => {
                         }
                         clearInviteAgentButtons(); // Clear invite buttons on delete
 
-                        // 显式重置设置区域的UI状态
-                        if (groupSettingsContainer) { // 这是本模块管理的群组设置容器
-                            groupSettingsContainer.style.display = 'none';
-                        }
-                        // 确保Agent设置容器也隐藏 (如果之前是显示的)
-                        // agentSettingsContainerFromRenderer 是从 renderer.js 传入的 Agent 设置容器
-                        if (agentSettingsContainerFromRenderer && agentSettingsContainerFromRenderer.style) {
-                            agentSettingsContainerFromRenderer.style.display = 'none';
-                        }
+                        // Reset the owned settings surface. It physically
+                        // detaches the active form and releases its hit area.
+                        window.VCPSettingsSidebar?.show?.('prompt', { message: '请选择一个Agent或群组进行设置。' });
                         // selectAgentPromptForSettingsElementFromRenderer 是从 renderer.js 传入的提示元素
-                        if (selectAgentPromptForSettingsElementFromRenderer && selectAgentPromptForSettingsElementFromRenderer.style) {
+                        if (selectAgentPromptForSettingsElementFromRenderer) {
                             selectAgentPromptForSettingsElementFromRenderer.textContent = '请选择一个Agent或群组进行设置。';
-                            selectAgentPromptForSettingsElementFromRenderer.style.display = 'block';
                         }
                         // selectedItemNameForSettingsElementFromRenderer 是从 renderer.js 传入的显示名称的元素
                         if (selectedItemNameForSettingsElementFromRenderer) {
@@ -1071,12 +1180,12 @@ window.GroupRenderer = (() => {
                     }
                 } else {
                     reportSettingsDeleteResult(false, { error: result.error || 'unknown-error' });
-                    alert(`删除群组失败: ${result.error}`);
+                    uiHelper?.showToastNotification ? uiHelper.showToastNotification(`删除群组失败: ${result.error}`, 'error') : console.error(`删除群组失败: ${result.error}`);
                 }
         } catch (error) {
             console.error("Error deleting group:", error);
             reportSettingsDeleteResult(false, { error: error.message });
-            alert(`删除群组时出错: ${error.message}`);
+            uiHelper?.showToastNotification ? uiHelper.showToastNotification(`删除群组时出错: ${error.message}`, 'error') : console.error(`删除群组时出错: ${error.message}`);
         }
     }
 
@@ -1087,7 +1196,7 @@ window.GroupRenderer = (() => {
             console.error("Topic list UL not found for group topics.");
             return;
         }
-        topicListUl.innerHTML = `<li><p>正在加载群组 ${groupId} 的话题...</p></li>`;
+        window.VCPGroupSettingsSlots.message(topicListUl, `正在加载群组 ${groupId} 的话题...`, 'li');
         try {
             let topics = await electronAPI.getGroupTopics(groupId);
             if (topics && !topics.error && searchTerm) {
@@ -1098,81 +1207,48 @@ window.GroupRenderer = (() => {
             renderGroupTopicList(topics, topicListUl, groupId);
         } catch (error) {
             console.error(`加载群组 ${groupId} 话题失败:`, error);
-            topicListUl.innerHTML = `<li><p>加载话题失败: ${error.message}</p></li>`;
+            window.VCPGroupSettingsSlots.message(topicListUl, `加载话题失败: ${error.message}`, 'li');
         }
     }
 
     function renderGroupTopicList(topics, container, groupId) {
-        container.innerHTML = '';
-        if (topics.error) {
-            container.innerHTML = `<li>加载话题失败: ${topics.error}</li>`;
-            return;
-        }
-        if (!topics || topics.length === 0) {
-            container.innerHTML = '<li>此群组还没有话题。</li>';
-            return;
-        }
-
-        topics.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-
-        topics.forEach(topic => {
-            const li = document.createElement('li');
-            li.className = 'topic-item';
-            li.dataset.itemId = groupId; // Store group ID
-            li.dataset.itemType = 'group';
-            li.dataset.topicId = topic.id;
-            if (topic.id === currentTopicIdRef.get()) {
-                li.classList.add('active', 'active-topic-glowing');
-            }
-
-            const avatarImg = document.createElement('img');
-            avatarImg.className = 'avatar';
-            const groupConfig = currentSelectedItemRef.get().config;
-            avatarImg.src = groupConfig?.avatarUrl || 'assets/default_avatar.png'; // Use group avatar
-            avatarImg.alt = '群组头像';
-
-            const topicNameSpan = document.createElement('span');
-            topicNameSpan.className = 'topic-name';
-            topicNameSpan.textContent = topic.name;
-
-            li.appendChild(avatarImg);
-            li.appendChild(topicNameSpan);
-            li.addEventListener('click', () => handleGroupTopicSelection(groupId, topic.id));
-            // Add context menu for rename/delete group topic
-            li.addEventListener('contextmenu', (e) => {
-                e.preventDefault();
-                uiHelper.showTopicContextMenu(e, groupId, 'group', topic.id, topic.name, handleRenameGroupTopic, handleDeleteGroupTopic, handleExportGroupTopic);
-            });
-            container.appendChild(li);
+        const groupConfig = currentSelectedItemRef.get()?.config;
+        window.VCPGroupSettingsSlots.renderTopicList({
+            topics,
+            container,
+            groupId,
+            currentTopicId: currentTopicIdRef.get(),
+            avatarSrc: groupConfig?.avatarUrl,
+            onSelect: topicId => handleGroupTopicSelection(groupId, topicId),
+            onContextMenu: (event, topic) => uiHelper.showTopicContextMenu(
+                event,
+                groupId,
+                'group',
+                topic.id,
+                topic.name,
+                handleRenameGroupTopic,
+                handleDeleteGroupTopic,
+                handleExportGroupTopic
+            )
         });
         mainRendererFunctions.initializeTopicSortable(groupId, 'group');
     }
 
     async function handleGroupTopicSelection(groupId, topicId) {
-        currentTopicIdRef.set(topicId);
-        messageRenderer.setCurrentTopicId(topicId);
-        await loadGroupChatHistory(groupId, topicId);
-        localStorage.setItem(`lastActiveTopic_${groupId}_group`, topicId);
+        if (typeof mainRendererFunctions?.selectTopic === 'function'
+            && currentSelectedItemRef?.get?.()?.type === 'group'
+            && currentSelectedItemRef?.get?.()?.id === groupId) {
+            await mainRendererFunctions.selectTopic(topicId);
+        } else {
+            currentTopicIdRef.set(topicId);
+            messageRenderer.setCurrentTopicId(topicId);
+            await loadGroupChatHistory(groupId, topicId);
+            localStorage.setItem(`lastActiveTopic_${groupId}_group`, topicId);
+        }
 
-        // Bug 1 Fix: Refresh invite buttons if in invite_only mode
         const currentSelected = currentSelectedItemRef.get();
-        if (currentSelected && currentSelected.type === 'group' && currentSelected.config) {
-            const groupConfig = currentSelected.config;
-            if (groupConfig.mode === 'invite_only') {
-                console.log(`[GroupRenderer handleGroupTopicSelection] InviteOnly mode detected for group ${groupId}, topic ${topicId}. Refreshing invite buttons.`);
-                const membersDetails = await Promise.all(
-                    (groupConfig.members || []).map(async (id) => {
-                        const config = await electronAPI.getAgentConfig(id);
-                        if (!config || config.error) {
-                            console.warn(`[GroupRenderer handleGroupTopicSelection] Failed to fetch config for member ${id}: ${config?.error}`);
-                            return null;
-                        }
-                        return config;
-                    })
-                );
-                const validMembers = membersDetails.filter(m => m);
-                displayInviteAgentButtons(groupId, topicId, validMembers, groupConfig);
-            }
+        if (currentSelected && currentSelected.type === 'group' && currentSelected.id === groupId && currentSelected.config) {
+            await refreshGroupInviteButtonsForSelection(groupId, topicId, currentSelected.config);
         }
     }
 
@@ -1183,7 +1259,7 @@ window.GroupRenderer = (() => {
             if (result.success) {
                 await mainRendererFunctions.loadTopicList(); // Reload topics for current item
             } else {
-                alert(`重命名群组话题失败: ${result.error}`);
+                uiHelper?.showToastNotification ? uiHelper.showToastNotification(`重命名群组话题失败: ${result.error}`, 'error') : console.error(`重命名群组话题失败: ${result.error}`);
             }
         }
     }
@@ -1205,7 +1281,7 @@ window.GroupRenderer = (() => {
                 }
                 await mainRendererFunctions.loadTopicList();
             } else {
-                alert(`删除群组话题失败: ${result.error}`);
+                uiHelper?.showToastNotification ? uiHelper.showToastNotification(`删除群组话题失败: ${result.error}`, 'error') : console.error(`删除群组话题失败: ${result.error}`);
             }
         }
     }
@@ -1292,8 +1368,46 @@ window.GroupRenderer = (() => {
     }
 
     // --- Group Chat Message Handling ---
+    async function interruptGroupChatQueue(groupId, topicId) {
+        const currentSelected = currentSelectedItemRef?.get?.();
+        const effectiveGroupId = groupId || (
+            currentSelected?.type === 'group' ? currentSelected.id : null
+        );
+        const effectiveTopicId = topicId || currentTopicIdRef?.get?.();
+
+        if (!effectiveGroupId || !effectiveTopicId) {
+            uiHelper?.showToastNotification?.('无法中止群聊队列：群组或话题上下文不完整。', 'error');
+            return { success: false, error: 'missing-group-context' };
+        }
+
+        if (typeof electronAPI?.interruptGroupChatQueue !== 'function') {
+            uiHelper?.showToastNotification?.('无法中止群聊队列：接口不可用。', 'error');
+            return { success: false, error: 'interrupt-group-chat-queue-unavailable' };
+        }
+
+        try {
+            const result = await electronAPI.interruptGroupChatQueue(effectiveGroupId, effectiveTopicId);
+            if (result?.success) {
+                uiHelper?.showToastNotification?.(
+                    result.currentReplyContinues
+                        ? '已停止后续群聊队列，当前回复将继续完成。'
+                        : '已停止后续群聊队列。',
+                    'success'
+                );
+            } else {
+                uiHelper?.showToastNotification?.(`中止群聊队列失败：${result?.error || '未知错误'}`, 'error');
+            }
+            return result;
+        } catch (error) {
+            console.error('[GroupRenderer] Failed to interrupt group chat queue:', error);
+            uiHelper?.showToastNotification?.(`中止群聊队列失败：${error.message}`, 'error');
+            return { success: false, error: error.message };
+        }
+    }
+
     async function handleSendGroupMessage() {
-        const content = mainRendererElements.messageInput.value.trim();
+        const rawDraft = mainRendererElements.messageInput.value;
+        const content = rawDraft.trim();
         const attachedFiles = mainRendererFunctions.getAttachedFiles(); // Get from renderer.js
 
         if (!content && attachedFiles.length === 0) return;
@@ -1303,7 +1417,7 @@ window.GroupRenderer = (() => {
 
         if (!currentSelected.id || currentSelected.type !== 'group' || !currentTopic) {
             // alert('请先选择一个群组和话题！'); // 使用 uiHelper
-            if (uiHelper && uiHelper.showToastNotification) uiHelper.showToastNotification('请先选择一个群组和话题！', 'error'); else alert('请先选择一个群组和话题！');
+            if (uiHelper && uiHelper.showToastNotification) uiHelper.showToastNotification('请先选择一个群组和话题！', 'error'); else console.warn('请先选择一个群组和话题！');
             return;
         }
 
@@ -1315,7 +1429,7 @@ window.GroupRenderer = (() => {
         const currentGlobalSettings = globalSettings.get(); // 获取实际的设置对象
         if (!currentGlobalSettings.vcpServerUrl) {
             // alert('请先在全局设置中配置VCP服务器URL！'); // 使用 uiHelper
-            if (uiHelper && uiHelper.showToastNotification) uiHelper.showToastNotification('请先在全局设置中配置VCP服务器URL！', 'error'); else alert('请先在全局设置中配置VCP服务器URL！');
+            if (uiHelper && uiHelper.showToastNotification) uiHelper.showToastNotification('请先在全局设置中配置VCP服务器URL！', 'error'); else console.warn('请先在全局设置中配置VCP服务器URL！');
             if (uiHelper && uiHelper.openModal) uiHelper.openModal('globalSettingsModal');
             return;
         }
@@ -1339,9 +1453,9 @@ window.GroupRenderer = (() => {
                 // 🔴 关键修复：在群聊发送前就准备好完整路径
                 const fileManagerData = af._fileManagerData || {};
                 // 🟢 极其关键：优先使用 internalPath (物理路径)
-                const filePathForContext = (fileManagerData && fileManagerData.internalPath) || 
-                                           af.localPath || 
-                                           af.src || 
+                const filePathForContext = (fileManagerData && fileManagerData.internalPath) ||
+                                           af.localPath ||
+                                           af.src ||
                                            af.originalName;
 
                 if (af._fileManagerData && af._fileManagerData.extractedText) {
@@ -1371,54 +1485,38 @@ window.GroupRenderer = (() => {
             attachments: uiAttachments
         };
 
-        messageRenderer.renderMessage(userMessageForUI); // Render user's own message in UI
-
-        mainRendererElements.messageInput.value = '';
-        mainRendererFunctions.clearAttachedFiles();
-        mainRendererFunctions.updateAttachmentPreview();
-        uiHelper.autoResizeTextarea(mainRendererElements.messageInput);
-        // mainRendererElements.messageInput.focus();
-
-        // Message object for IPC to backend (uses combined text content)
-        const userMessageForIPC = {
-            role: 'user',
-            name: userMessageForUI.name,
-            content: { // This 'content' object is what groupchat.js's handleGroupChatMessage expects for the current turn
-                text: combinedTextContent // Combined text for AI for this turn
-            },
-            originalUserText: content, // Pass the original user input separately for history saving
-            timestamp: userMessageForUI.timestamp,
-            id: userMessageForUI.id,
-            attachments: uiAttachments // Pass full attachment info for backend processing (includes _fileManagerData)
-        };
-
         try {
-            // `sendGroupChatMessage` in main.js will call `groupchat.js` which handles streaming via `vcp-group-stream-chunk`
-            const result = await electronAPI.sendGroupChatMessage(
-                currentSelected.id,
-                currentTopic,
-                userMessageForIPC // Pass the message object with combined text to IPC
-            );
-
-            if (result.error) {
-                // console.error("Sending group chat message failed (main process response):", result.error); // 根据用户要求移除此报错
-                // messageRenderer.renderMessage({ // 根据用户要求移除此报错
-                //     role: 'system',
-                //     content: `群聊消息发送失败: ${result.error}`,
-                //     timestamp: Date.now()
-                // });
-            } else {
-                // Success means the message was handed off to groupchat.js for processing.
-                // Responses will come via 'vcp-group-stream-chunk'.
-                console.log("Group message sent to main process for handling.");
+            if (typeof electronAPI.topicAdmissionSubmit !== 'function') {
+                throw new Error('中央消息入场服务不可用，草稿已保留');
             }
+            const result = await electronAPI.topicAdmissionSubmit({
+                scope: { itemType: 'group', itemId: currentSelected.id, topicId: currentTopic },
+                message: {
+                    ...userMessageForUI,
+                    content,
+                    isGroupMessage: true,
+                    groupId: currentSelected.id,
+                    topicId: currentTopic,
+                    _metadata: { groupRequestText: combinedTextContent },
+                },
+                requestId: userMessageForUI.id,
+                triggerPolicy: 'reply',
+            });
+            if (!result?.success) throw new Error(result?.error || result?.code || '群聊消息入队失败');
+            const selectedNow = currentSelectedItemRef.get();
+            if (selectedNow?.type === 'group' && selectedNow.id === currentSelected.id
+                && currentTopicIdRef.get() === currentTopic
+                && mainRendererElements.messageInput.value === rawDraft
+                && mainRendererFunctions.getAttachedFiles() === attachedFiles) {
+                mainRendererElements.messageInput.value = '';
+                mainRendererFunctions.clearAttachedFiles();
+                mainRendererFunctions.updateAttachmentPreview();
+                uiHelper?.autoResizeTextarea?.(mainRendererElements.messageInput);
+            }
+            return result;
         } catch (error) {
-            // console.error('发送群聊消息时出错:', error); // 根据用户要求移除此报错
-            // messageRenderer.renderMessage({ // 根据用户要求移除此报错
-            //     role: 'system',
-            //     content: `发送群聊消息时出错: ${error.message}`,
-            //     timestamp: Date.now()
-            // });
+            uiHelper?.showToastNotification?.(`群聊消息未入队：${error.message}`, 'error');
+            return { success: false, error: error.message };
         }
     }
 
@@ -1459,56 +1557,65 @@ window.GroupRenderer = (() => {
     }
 
     function clearInviteAgentButtons() {
-        const container = inviteAgentButtonsContainerRef ? inviteAgentButtonsContainerRef.get() : null;
-        if (container) {
-            container.innerHTML = '';
-            container.style.display = 'none';
+        const container = inviteAgentButtonsContainerRef?.get?.() || null;
+        const clearInviteButtons = window.VCPGroupSettingsSlots?.clearInviteButtons;
+        if (typeof clearInviteButtons === 'function') {
+            clearInviteButtons(container);
+            return;
         }
+        // 邀请按钮属于聊天通知栏，不应因设置表面插槽尚未安装而阻断开局。
+        container?.replaceChildren?.();
+        if (container) container.hidden = true;
     }
 
     async function displayInviteAgentButtons(groupId, topicId, membersConfigs, groupConfig) {
-        const container = inviteAgentButtonsContainerRef ? inviteAgentButtonsContainerRef.get() : null;
+        const container = inviteAgentButtonsContainerRef?.get?.() || null;
         if (!container) {
-            console.error("[GroupRenderer] Invite agent buttons container not found.");
+            console.warn("[GroupRenderer] Invite agent buttons container is not attached yet.");
             return;
         }
-        container.innerHTML = ''; // Clear previous buttons
-
-        if (!membersConfigs || membersConfigs.length === 0 || !groupConfig || groupConfig.mode !== 'invite_only') {
-            container.style.display = 'none';
+        if (!window.VCPGroupSettingsSlots && !await ensureGroupSlotsBridge()) {
+            clearInviteAgentButtons();
             return;
         }
+        const renderInviteButtons = window.VCPGroupSettingsSlots?.renderInviteButtons;
+        if (typeof renderInviteButtons !== 'function') {
+            clearInviteAgentButtons();
+            return;
+        }
+        renderInviteButtons({
+            container,
+            membersConfigs,
+            groupConfig,
+            groupId,
+            topicId,
+            onInvite: handleInviteAgentButtonClick,
+            onStartJev: handleStartJevGroupChat,
+            onContinueJev: handleContinueJevGroupChat
+        });
+    }
 
-        container.style.display = 'grid'; // Using grid for layout as suggested
-        // Example: container.style.gridTemplateColumns = 'repeat(3, 1fr)'; // Set by CSS later
+    async function handleStartJevGroupChat(groupId) {
+        const topicId = currentTopicIdRef.get();
+        if (!topicId) {
+            uiHelper.showToastNotification('请先选择一个群聊话题。', 'error');
+            return;
+        }
+        const result = await electronAPI.startJevGroupChat(groupId, topicId);
+        if (!result?.success) {
+            uiHelper.showToastNotification(`发起 JEV 群聊失败：${result?.error || '未知错误'}`, 'error');
+        }
+    }
 
-        for (const memberConfig of membersConfigs) {
-            if (!memberConfig || memberConfig.error) continue; // Skip invalid members
-
-            const button = document.createElement('button');
-            button.className = 'invite-agent-button';
-            button.title = `邀请 ${memberConfig.name} 发言`;
-
-            const avatarImg = document.createElement('img');
-            avatarImg.src = memberConfig.avatarUrl || 'assets/default_avatar.png';
-            avatarImg.alt = memberConfig.name;
-            // Styles for avatar in button (can be moved to CSS)
-            avatarImg.style.width = '24px';
-            avatarImg.style.height = '24px';
-            avatarImg.style.borderRadius = '50%';
-            avatarImg.style.marginRight = '8px';
-            avatarImg.style.objectFit = 'cover';
-
-            const nameSpan = document.createElement('span');
-            nameSpan.textContent = memberConfig.name;
-
-            button.appendChild(avatarImg);
-            button.appendChild(nameSpan);
-
-            button.addEventListener('click', () => {
-                handleInviteAgentButtonClick(groupId, topicId, memberConfig.id, memberConfig.name);
-            });
-            container.appendChild(button);
+    async function handleContinueJevGroupChat(groupId) {
+        const topicId = currentTopicIdRef.get();
+        if (!topicId) {
+            uiHelper.showToastNotification('请先选择一个群聊话题。', 'error');
+            return;
+        }
+        const result = await electronAPI.continueJevGroupChat(groupId, topicId);
+        if (!result?.success) {
+            uiHelper.showToastNotification(`继续 JEV 群聊失败：${result?.error || '未知错误'}`, 'error');
         }
     }
 
@@ -1522,7 +1629,7 @@ window.GroupRenderer = (() => {
         try {
             const currentGlobalSettings = globalSettings.get();
             if (!currentGlobalSettings.vcpServerUrl) {
-                if (uiHelper && uiHelper.showToastNotification) uiHelper.showToastNotification('请先在全局设置中配置VCP服务器URL！', 'error'); else alert('请先在全局设置中配置VCP服务器URL！');
+                if (uiHelper && uiHelper.showToastNotification) uiHelper.showToastNotification('请先在全局设置中配置VCP服务器URL！', 'error'); else console.warn('请先在全局设置中配置VCP服务器URL！');
                 if (uiHelper && uiHelper.openModal) uiHelper.openModal('globalSettingsModal');
                 return;
             }
@@ -1538,7 +1645,7 @@ window.GroupRenderer = (() => {
             if (uiHelper && uiHelper.showToastNotification) {
                 uiHelper.showToastNotification(`邀请 ${agentName} 发言失败: ${error.message}`, 'error');
             } else {
-                alert(`邀请 ${agentName} 发言失败: ${error.message}`);
+                uiHelper?.showToastNotification ? uiHelper.showToastNotification(`邀请 ${agentName} 发言失败: ${error.message}`, 'error') : console.error(`邀请 ${agentName} 发言失败: ${error.message}`);
             }
         }
     }
@@ -1547,10 +1654,14 @@ window.GroupRenderer = (() => {
     console.log('[GroupRenderer] Preparing to return public API.');
     return {
         init,
+        isPendingUserMessage: messageId => pendingGroupUserMessageIds.has(messageId),
+        acknowledgePendingUserMessage: messageId => pendingGroupUserMessageIds.delete(messageId),
         handleSelectGroup,
+        refreshGroupInviteButtonsForSelection,
         displayGroupSettingsPage,
         loadTopicsForGroup, // Called when topics tab is selected for a group
         handleSendGroupMessage, // Called by renderer's send button if current chat is group
+        interruptGroupChatQueue,
         loadGroupChatHistory,
         handleGroupTopicSelection,
         handleRenameGroupTopic,

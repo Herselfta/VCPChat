@@ -660,6 +660,16 @@ body[data-vcp-theme="light"] .notification-item {
     display: flex;
     flex-direction: column;
     gap: 10px;
+    /* 多条审批同时到达时每条都有四百多像素高，超出窗口的部分要能滚到 */
+    max-height: calc(100vh - 60px);
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+}
+
+#floating-toast-notifications-container > .floating-toast-notification {
+    flex-shrink: 0;
 }
 
 .floating-toast-notification {
@@ -734,6 +744,44 @@ body[data-vcp-theme="light"] .floating-toast-notification {
     overflow-y: auto;
     white-space: pre-wrap;
     word-break: break-all;
+}
+
+/* 审批浮窗：文件 / 理由 / 改动预览，和通知中心卡片同一套结构 */
+.floating-toast-notification .notification-approval-details {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    min-width: 0;
+    gap: 3px;
+    margin-top: 6px;
+    font-size: 0.85em;
+}
+.floating-toast-notification .notification-approval-label,
+.floating-toast-notification .notification-approval-preview-label {
+    color: var(--secondary-text);
+}
+.floating-toast-notification .notification-approval-path .notification-approval-value {
+    font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+    word-break: break-all;
+}
+.floating-toast-notification .notification-content pre.notification-approval-preview-code {
+    margin-top: 2px;
+    max-height: 120px;
+    white-space: pre;
+    word-break: normal;
+    overflow: auto;
+}
+.floating-toast-notification .notification-approval-diff-line.is-add {
+    color: var(--vcp-ui-success, #3fb950);
+}
+.floating-toast-notification .notification-approval-diff-line.is-delete,
+.floating-toast-notification .is-deletion .notification-approval-preview-label {
+    color: var(--vcp-ui-danger, #f85149);
+}
+.floating-toast-notification .is-deletion .notification-approval-preview-label {
+    font-weight: 600;
+}
+.floating-toast-notification .is-deletion pre.notification-approval-preview-code {
+    text-decoration: line-through;
 }
 
 .floating-toast-notification .notification-timestamp {
@@ -1620,7 +1668,153 @@ body[data-vcp-theme="light"] .tool-change-audit-diff-line.is-add {
     color: var(--highlight-text);
 }
 
-/* === Agent 主动消息浮现形态（agent_active_message）=== */
+/* 通知铃铛待审批角标 */
+#toggleNotificationsBtn {
+    position: relative;
+    overflow: visible !important;
+}
+
+.notification-bell-badge {
+    position: absolute;
+    top: -3px;
+    right: -3px;
+    min-width: 16px;
+    height: 16px;
+    padding: 0 4px;
+    box-sizing: border-box;
+    border-radius: 999px;
+    background-color: var(--danger-color, #dc3545);
+    color: #ffffff;
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+    z-index: 5;
+    box-shadow: 0 0 0 1.5px var(--secondary-bg, #1e1e20);
+}
+
+.notification-bell-badge[hidden] {
+    display: none !important;
+}
+/* Body collapse keeps the original content and copy payload intact. */
+.notification-item.is-body-collapsed > .notification-content,
+.floating-toast-notification.is-body-collapsed > .notification-content {
+    display: none !important;
+}
+.notification-item.is-body-collapsed .notification-head {
+    margin-bottom: 0;
+    min-width: 0;
+}
+.notification-item.is-body-collapsed .notification-head strong {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+    margin-bottom: 0;
+}
+.floating-toast-notification.is-body-collapsed {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+}
+.floating-toast-notification.is-body-collapsed > strong {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    margin: 0;
+}
+.floating-toast-notification.is-body-collapsed > .notification-timestamp {
+    flex-shrink: 0;
+    margin: 0;
+}
+.notification-collapse-options {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px 24px;
+}
+.notification-collapse-options label {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+}
+.notification-collapse-menu {
+    position: fixed;
+    z-index: 100000;
+    padding: 5px;
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    background: var(--secondary-bg, #20242c);
+    box-shadow: 0 4px 18px rgba(0, 0, 0, .25);
+}
+.notification-collapse-menu button {
+    display: block;
+    padding: 8px 16px;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--primary-text);
+    cursor: pointer;
+}
+.notification-collapse-menu button:hover,
+.notification-collapse-menu button:focus-visible {
+    background: var(--button-hover-bg);
+}
+
+/* PS 审核摘要：只显示一行命令头，完整脚本由聊天正文承载。 */
+.notification-tool-approval .notification-approval-script {
+    display: flex;
+    min-width: 0;
+    max-width: 100%;
+    gap: 0;
+    font: inherit;
+    color: inherit;
+}
+.notification-tool-approval .notification-approval-script > span:first-child {
+    flex-shrink: 0;
+    white-space: pre;
+    font: inherit;
+    color: inherit;
+}
+.notification-tool-approval .notification-approval-script > .notification-approval-script-value {
+    display: block;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    font: inherit;
+    color: inherit;
+}
+
+.notification-tool-approval .notification-approval-script-card {
+    min-width: 0;
+    max-width: 100%;
+    margin-top: 6px;
+    padding: 6px 8px;
+    border-radius: 4px;
+    background: rgba(0, 0, 0, 0.1);
+    font: 400 0.85em/1.4 var(--vcp-chat-code-font-family, monospace);
+}
+.notification-tool-approval .notification-content .notification-approval-script-card > pre {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    font: inherit;
+    color: inherit;
+    max-height: none;
+    overflow: visible;
+}
+.notification-tool-approval .notification-approval-script-card .notification-approval-script {
+    margin: 0;
+}
+
+/* fork 特性 === Agent 主动消息浮现形态（agent_active_message）=== */
 .notification-agent-active {
     border-left: 3px solid var(--highlight-text, #5b8def);
     background-color: var(--notification-bg, rgba(91, 141, 239, 0.08));

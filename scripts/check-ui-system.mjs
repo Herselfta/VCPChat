@@ -10,12 +10,10 @@ const styleDir = path.join(root, 'styles', 'ui-system');
 const moduleDir = path.join(root, 'modules', 'ui-system');
 const failures = [];
 const crossModeAppearanceFiles = new Set([
-    path.join(styleDir, 'appearance-studio.css'),
     path.join(styleDir, 'fonts.css'),
     path.join(styleDir, 'tokens.css'),
 ]);
 const crossModeGlobalSettingsFiles = new Set([
-    path.join(styleDir, 'appearance-studio.css'),
     path.join(styleDir, 'business-modals.css'),
     path.join(styleDir, 'components.css'),
     path.join(styleDir, 'fonts.css'),
@@ -31,14 +29,14 @@ const portalSelectorFiles = new Set([
     path.join(styleDir, 'settings-portal.css'),
 ]);
 const importantFiles = new Set([
-    path.join(styleDir, 'appearance-studio.css'),
     path.join(styleDir, 'settings-portal.css'),
     path.join(styleDir, 'settings-shell.css'),
     path.join(styleDir, 'settings-template.css'),
     path.join(styleDir, 'settings-stream-animation.css'),
 ]);
 const literalColorFiles = new Set([
-    path.join(styleDir, 'appearance-studio.css'),
+    path.join(styleDir, 'side-pane-plan.css'), // Existing light/dark fallbacks for plan cards retain the original presentation.
+    path.join(styleDir, 'music-capsule.css'), // Upstream music capsule keeps its glass rgba() fallbacks for both themes.
     path.join(styleDir, 'settings-primitives.css'),
     path.join(styleDir, 'settings-shell.css'),
     path.join(styleDir, 'settings-template.css'),
@@ -47,6 +45,7 @@ const literalColorFiles = new Set([
     path.join(styleDir, 'uiux-theme', 'static-scale.css'),
 ]);
 const fixedFontSizeFiles = new Set([
+    path.join(styleDir, 'music-capsule.css'), // Upstream music capsule title is a fixed 12px single line.
     path.join(styleDir, 'settings-template.css'),
     path.join(styleDir, 'settings-stream-animation.css'),
 ]);
@@ -129,13 +128,28 @@ const componentCss = fs.readFileSync(path.join(styleDir, 'components.css'), 'utf
 if (!componentCss.includes(':focus-visible')) report(path.join(styleDir, 'components.css'), 'missing focus-visible rules');
 
 const inlineStyleCompatibilityAllowlist = new Set([
+    path.join(moduleDir, 'settings', 'group-slots.js'), // Legacy group-order icons retain their fixed flex sizing until the settings migration.
     path.join(moduleDir, 'vcp-ui.js'), // Per-instance Range progress cannot be expressed as a static token.
+    path.join(moduleDir, 'lucide-adapter.js'), // A caller-requested icon size is carried as the --vcp-ui-icon-size token.
     path.join(moduleDir, 'next-shell', 'next-shell-controller.js'), // Measured native-view bounds require a runtime sidebar width token.
-    path.join(moduleDir, 'agent-settings-bridge.js'), // Agent settings controls retain canonical geometry and preview colors.
+    path.join(moduleDir, 'settings', 'settings-sidebar-slots.js'), // Dynamic editor height follows measured content.
+    path.join(moduleDir, 'settings', 'agent-model-picker.js'), // Model picker trigger retains canonical geometry and popup placement.
     path.join(moduleDir, 'settings', 'dependent-rows.js'), // Visibility projection writes the canonical row display state.
     path.join(moduleDir, 'settings', 'identity-controls.js'), // ColorPair preview mirrors the canonical color value.
     path.join(moduleDir, 'settings', 'render-visibility.js'), // Legacy custom typography row visibility is an owned projection.
     path.join(moduleDir, 'typed-field-owners.js'), // Settings snapshot projection updates canonical dependent rows.
+    path.join(moduleDir, 'conversation-turn-navigator.js'), // Rail bars magnify by pointer distance; rail and card follow the measured chat scroller.
+    path.join(moduleDir, 'chat-composer-inset.js'), // Publishes the measured composer height and scrollbar width as CSS variables.
+    path.join(moduleDir, 'side-pane', 'side-pane-visibility.js'), // Pane width ratio and the open/close animation are measured at runtime.
+    path.join(moduleDir, 'side-pane', 'side-pane-tab-strip.js'), // Tab title tooltips are placed at the measured tab position.
+    path.join(moduleDir, 'side-pane', 'side-pane-resizer-owner.js'), // Dragged pane width follows the pointer, same as the left sidebar resizer.
+    path.join(moduleDir, 'side-pane', 'side-pane-tab-dnd.js'), // Tab reorder offsets follow the pointer.
+    path.join(moduleDir, 'side-pane', 'menu-position.js'), // Pointer-anchored context menus are placed at measured coordinates.
+    path.join(moduleDir, 'side-pane', 'portrait-display.js'), // Each Agent's own portrait focus point and height are written as CSS variables.
+    path.join(moduleDir, 'conversation-status-panel.js'), // Overlay follows the measured chat header.
+    path.join(moduleDir, 'conversation-status-panel', 'floating.js'), // Popovers follow the measured anchor.
+    path.join(moduleDir, 'conversation-status-panel', 'git-graph.js'), // The commit graph is sized from its layout.
+    path.join(moduleDir, 'music-capsule.js'), // The measured expanded capsule width is published as a CSS variable.
 ]);
 
 for (const file of filesIn(moduleDir, '.js')) {

@@ -124,12 +124,13 @@ function createVisibilityStub() {
     };
 }
 
-async function createRendererFixture(messageContent) {
+async function createRendererFixture(messageContent, appearanceProfile = null, executeScripts = false) {
     const dom = new JSDOM(
         '<!doctype html><html><head></head><body><div class="chat-messages-container"><div id="chat"></div></div></body></html>',
         {
             url: 'https://vcpchat.local/',
             pretendToBeVisual: true,
+            ...(executeScripts ? { runScripts: 'dangerously' } : {}),
         },
     );
     const previousGlobals = {
@@ -139,6 +140,10 @@ async function createRendererFixture(messageContent) {
         NodeFilter: globalThis.NodeFilter,
         MutationObserver: globalThis.MutationObserver,
     };
+    if (appearanceProfile) {
+        dom.window.document.documentElement.dataset.uiMode = 'next';
+        dom.window.VCPAppearance = { getCurrent: () => appearanceProfile };
+    }
     globalThis.window = dom.window;
     globalThis.document = dom.window.document;
     globalThis.Node = dom.window.Node;
@@ -236,6 +241,10 @@ async function createRendererFixture(messageContent) {
         renderer,
         streamProjection,
         messageItem,
+        historyRef,
+        selectedRef,
+        settingsRef,
+        root,
         restoreGlobals() {
             globalThis.window = previousGlobals.window;
             globalThis.document = previousGlobals.document;
@@ -386,4 +395,373 @@ test('multiple nested style elements survive comment literals and tool-payload s
     } finally {
         await disposeFixture(fixture);
     }
+});
+
+test('message media is manual-only and old players unload on redraw and topic clear', async () => {
+    const fixture = await createRendererFixture('<audio controls autoplay loop src="song.mp3"></audio><video autoplay loop src="clip.mp4"></video>');
+    const { dom, renderer, messageItem } = fixture;
+    const prototype = dom.window.HTMLMediaElement.prototype;
+    const previousPause = prototype.pause;
+    const previousLoad = prototype.load;
+    prototype.pause = function () { this._testPaused = true; };
+    prototype.load = function () { this._testUnloaded = true; };
+    try {
+        for (const media of messageItem.querySelectorAll('audio, video')) {
+            assert.equal(media.autoplay, false, 'first synchronous projection must not autoplay');
+            assert.equal(media.loop, false);
+        }
+        await new Promise(resolve => dom.window.setTimeout(resolve, 50));
+        const oldAudio = messageItem.querySelector('audio');
+        const oldVideo = messageItem.querySelector('video');
+        const oldPlayer = messageItem.querySelector('.vcp-audio-player');
+        assert.ok(oldPlayer, 'audio controls must be enhanced');
+        renderer.updateMessageContent('animation-island-message', '<video controls src="next.mp4"></video>');
+        assert.equal(oldAudio._testPaused, true);
+        assert.equal(oldAudio._testUnloaded, true);
+        assert.equal(oldAudio.hasAttribute('src'), false);
+        assert.equal(oldVideo.hasAttribute('src'), false);
+        assert.equal(oldPlayer._vcpAudioCleanup, undefined);
+        const nextVideo = messageItem.querySelector('video');
+        renderer.clearChat();
+        assert.equal(nextVideo._testPaused, true);
+        assert.equal(nextVideo._testUnloaded, true);
+        assert.equal(nextVideo.hasAttribute('src'), false);
+        assert.equal(messageItem.isConnected, false);
+    } finally {
+        prototype.pause = previousPause;
+        prototype.load = previousLoad;
+        await disposeFixture(fixture);
+    }
+});
+
+test('initial production renderer reads the saved tool mode from its owner realm', async () => {
+    const fixture = await createRendererFixture([
+        '<<<[TOOL_REQUEST]>>>',
+        'tool_name:「始」ProjectForge「末」',
+        'command:「始」GetCode「末」',
+        'path:「始」demo/index.html「末」',
+        '<<<[END_TOOL_REQUEST]>>>',
+    ].join('\n'), {toolPresentation:'compact', toolExpansion:'none'});
+    try {
+        await new Promise(resolve => fixture.dom.window.requestAnimationFrame(resolve));
+        await new Promise(resolve => fixture.dom.window.setTimeout(resolve, 0));
+        const button = fixture.messageItem.querySelector('.vcp-tool-row-toggle');
+        assert.ok(button, 'saved compact mode must apply on initial rendering without a preview event');
+        assert.match(button.textContent, /读取源码/);
+        assert.equal(button.getAttribute('aria-expanded'), 'false');
+    } finally {
+        await disposeFixture(fixture);
+    }
+});
+
+test('initial postprocessing and heavy activation preserve mounted content and expanded tools', async () => {
+    const fixture = await createRendererFixture([
+        '[[VCP调用结果信息汇总:',
+        '- 工具名称: Demo',
+        '- 返回内容: ' + Array.from({ length: 150 }, (_, i) => `line-${i} ${'x'.repeat(400)}`).join('\n'),
+        'VCP调用结果结束]]',
+        '<div class="identity-probe">keep</div>',
+    ].join('\n'));
+    try {
+        const probe = fixture.messageItem.querySelector('.identity-probe');
+        assert.ok(probe);
+        const bubble = fixture.messageItem.querySelector('.vcp-tool-result-bubble');
+        bubble.querySelector('.vcp-tool-result-header').click();
+        const notice = bubble.querySelector('.vcp-tool-result-truncated-notice');
+        assert.ok(notice, 'large result must register an expand-all cache entry');
+        await new Promise(resolve => fixture.dom.window.setTimeout(resolve, 60));
+        await fixture.messageItem._vcp_activateHeavy();
+        assert.equal(fixture.messageItem.querySelector('.identity-probe'), probe);
+        assert.equal(fixture.messageItem.querySelector('.vcp-tool-result-bubble'), bubble);
+        assert.ok(bubble.classList.contains('expanded'));
+        notice.click();
+        assert.equal(bubble.querySelector('.vcp-tool-result-truncated-notice'), null);
+        assert.match(bubble.textContent, /line-149/);
+    } finally {
+        await disposeFixture(fixture);
+    }
+});
+
+test('stable stream CSS is regenerated for a recreated message scope', async () => {
+    const fixture = await createRendererFixture('');
+    try {
+        const message = {
+            id: 'animation-island-message', role: 'assistant', content: '',
+            agentId: 'animation-agent', topicId: 'animation-topic',
+            streamOperationId: 'scope-operation',
+        };
+        await fixture.streamProjection.startStreamingMessage(message, fixture.messageItem);
+        fixture.streamProjection.appendStreamChunk(message.id, {
+            content: '<div class="scope-test"><style>.scope-test { width: 123px; }</style>stable</div>',
+        }, message, 'scope-operation');
+        await new Promise(resolve => fixture.dom.window.setTimeout(resolve, 100));
+        const oldScope = fixture.messageItem.id;
+        assert.match(fixture.dom.window.document.head.textContent, new RegExp(`#${oldScope}`));
+        fixture.renderer.clearChat();
+        await fixture.streamProjection.reconcileConversation({
+            itemType: 'agent', itemId: 'animation-agent', topicId: 'animation-topic',
+        });
+        const rebuilt = fixture.root.querySelector('.message-item');
+        assert.ok(rebuilt);
+        assert.notEqual(rebuilt.id, oldScope);
+        const sheet = fixture.dom.window.document.head.querySelector(`style[data-vcp-scope-id="${rebuilt.id}"]`);
+        assert.ok(sheet);
+        assert.match(sheet.textContent, new RegExp(`#${rebuilt.id}`));
+        assert.doesNotMatch(sheet.textContent, new RegExp(`#${oldScope}`));
+        assert.equal(fixture.dom.window.getComputedStyle(rebuilt.querySelector('.scope-test')).width, '123px');
+    } finally {
+        await disposeFixture(fixture);
+    }
+});
+
+
+test('new stable CSS is published even when the rendered tail remains empty', async () => {
+    const fixture = await createRendererFixture('');
+    try {
+        const message = {
+            id: 'animation-island-message', role: 'assistant', content: '',
+            agentId: 'animation-agent', topicId: 'animation-topic', streamOperationId: 'stable-css',
+        };
+        await fixture.streamProjection.startStreamingMessage(message, fixture.messageItem);
+        for (const [name, width] of [['first-rule', 111], ['second-rule', 222]]) {
+            fixture.streamProjection.appendStreamChunk(message.id, {
+                content: `<style>.${name} { width: ${width}px; }</style>`,
+            }, message, 'stable-css');
+            await new Promise(resolve => fixture.dom.window.setTimeout(resolve, 90));
+        }
+        const sheet = fixture.dom.window.document.head.querySelector(`style[data-vcp-scope-id="${fixture.messageItem.id}"]`);
+        assert.match(sheet.textContent, /first-rule/);
+        assert.match(sheet.textContent, /second-rule/);
+        assert.equal(fixture.messageItem.querySelector('.vcp-stream-tail-root').textContent, '');
+    } finally { await disposeFixture(fixture); }
+});
+
+test('discarded history snapshot releases its scoped styles and lazy tool data', async () => {
+    const fixture = await createRendererFixture('initial');
+    try {
+        const message = {
+            id: 'collision-resource', role: 'assistant', timestamp: 1,
+            content: '<style>.collision { width: 2px; }</style>\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」Demo「末」\n<<<[END_TOOL_REQUEST]>>>',
+        };
+        const batch = fixture.renderer.renderMessageBatch([message]);
+        // Batch snapshots are built synchronously but committed in the next animation frame.
+        await Promise.resolve();
+        const live = await fixture.renderer.renderMessage(message);
+        await batch;
+        assert.equal(fixture.root.querySelectorAll('[data-message-id="collision-resource"]').length, 1);
+        assert.equal(fixture.root.querySelector('[data-message-id="collision-resource"]'), live);
+        const sheets = [...fixture.dom.window.document.head.querySelectorAll('style[data-vcp-scope-id]')];
+        assert.equal(sheets.length, 1);
+        assert.equal(sheets[0].dataset.vcpScopeId, live.id);
+        assert.equal(fixture.renderer.getLazyToolStats().entries, 1);
+        live.querySelector('.vcp-tool-summary').click();
+        assert.match(live.querySelector('.vcp-tool-details').textContent, /Demo/);
+    } finally { await disposeFixture(fixture); }
+});
+
+test('style-looking code, comments and tool payloads stay sealed across stream fragments', async () => {
+    const fixture = await createRendererFixture('');
+    try {
+        const message = {
+            id: 'animation-island-message', role: 'assistant', content: '',
+            agentId: 'animation-agent', topicId: 'animation-topic', streamOperationId: 'sealed-css',
+        };
+        await fixture.streamProjection.startStreamingMessage(message, fixture.messageItem);
+        for (const content of [
+            '~~~html\n<style>.evil { width: 999px; }</style>\n',
+            '~~~\n\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」Demo「末」\ntext:「始ESCAPE」<style>.evil2 { width: 999px; }</style>',
+            '「末ESCAPE」\n<<<[END_TOOL_REQUEST]>>>\n\n<!-- <style>.evil3 { width: 999px; }</style> -->\n',
+            '<style>.safe { width: 12px; }</style>',
+        ]) {
+            fixture.streamProjection.appendStreamChunk(message.id, { content }, message, 'sealed-css');
+            await new Promise(resolve => fixture.dom.window.setTimeout(resolve, 80));
+            assert.doesNotMatch(fixture.dom.window.document.head.textContent, /\.evil/);
+        }
+        assert.match(fixture.dom.window.document.head.textContent, /\.safe/);
+    } finally { await disposeFixture(fixture); }
+});
+
+
+test('shared code domains preserve dollar literals while normalizing only safe prose math', async () => {
+    const fixture = await createRendererFixture([
+        '~~~text',
+        '    $x$ and $$ literal',
+        '~~~',
+        '',
+        '````text',
+        '```',
+        '$y$',
+        '````',
+        '',
+        'inline `$z$` remains code.',
+        '',
+        'price $19.99',
+        'next line $29.99',
+        '',
+        'safe $a+b$',
+    ].join('\n'));
+    try {
+        const code = [...fixture.messageItem.querySelectorAll('code')].map(node => node.textContent).join('\n');
+        assert.match(code, /\$x\$/);
+        assert.match(code, /\$y\$/);
+        assert.match(code, /\$z\$/);
+        assert.match(fixture.messageItem.textContent, /price \$19\.99/);
+        assert.match(fixture.messageItem.textContent, /next line \$29\.99/);
+        assert.match(fixture.messageItem.textContent, /\\\(a\+b\\\)/);
+        assert.doesNotMatch(fixture.messageItem.innerHTML, /LATEX_BLOCK_|CODEFENCE_FOR_LATEX_|VCP_CODE_BLOCK_PLACEHOLDER_/);
+    } finally { await disposeFixture(fixture); }
+});
+
+
+test('canvas island script remains valid JavaScript across blank lines and comparison operators', async () => {
+    const script = `
+    (() => {
+      const canvas = container.querySelector('.v5t-canvas');
+      if (!canvas) return;
+
+      const modes = [{ speed: 0.055, amp: 0.34 }];
+      let phase = 0;
+
+      // 双谐波拓扑线
+      for (let x = 0; x &lt;= 480; x += 3) {
+        const t = (x / 480) * Math.PI * 4;
+        phase += Math.sin(t) * modes[0].amp;
+      }
+      canvas.dataset.phase = String(phase);
+    })();
+  `.replace('&lt;', '<');
+    const fixture = await createRendererFixture(`<div class="v5t-osc-box">
+  <style>.v5t-canvas { height: 76px; }</style>
+  <div class="v5t-osc-head"><button type="button">mode</button></div>
+  <canvas class="v5t-canvas"></canvas>
+  <script>${script}</script>
+</div>`);
+    try {
+        const rendered = fixture.messageItem.querySelector('script')?.textContent;
+        assert.ok(rendered);
+        assert.doesNotThrow(() => new Function('container', rendered), rendered);
+        assert.equal(rendered.trim(), script.trim(), 'render pipeline must not rewrite script source');
+    } finally { await disposeFixture(fixture); }
+});
+
+
+test('active stream tool payloads remain expandable after chat DOM recreation', async () => {
+    const fixture = await createRendererFixture('');
+    try {
+        const message = {
+            id: 'animation-island-message', role: 'assistant', content: '思考中', isThinking: true,
+            agentId: 'animation-agent', topicId: 'animation-topic', streamOperationId: 'tool-restore',
+        };
+        await fixture.streamProjection.startStreamingMessage(message, fixture.messageItem);
+        fixture.streamProjection.appendStreamChunk(message.id, { content: [
+            '<<<[TOOL_REQUEST]>>>',
+            'tool_name:「始」Demo「末」',
+            'query:「始」restored-request「末」',
+            '<<<[END_TOOL_REQUEST]>>>',
+            '',
+            '[[VCP调用结果信息汇总:',
+            '- 工具名称: Demo',
+            '- 返回内容: ' + Array.from({ length: 150 }, (_, i) => `restored-${i} ${'x'.repeat(400)}`).join('\n'),
+            'VCP调用结果结束]]',
+            '\n<<<[END_ROLE_DIVIDE_USER]>>>\n',
+        ].join('\n') }, message, 'tool-restore');
+        await new Promise(resolve => fixture.dom.window.setTimeout(resolve, 100));
+        fixture.renderer.clearChat();
+        await fixture.streamProjection.reconcileConversation({
+            itemType: 'agent', itemId: 'animation-agent', topicId: 'animation-topic',
+        });
+        const rebuilt = fixture.root.querySelector('.message-item');
+        assert.ok(rebuilt);
+        assert.equal(rebuilt.classList.contains('thinking'), false);
+        const request = rebuilt.querySelector('.vcp-tool-use-bubble');
+        assert.ok(request);
+        request.querySelector('.vcp-tool-summary').click();
+        assert.match(request.textContent, /restored-request/);
+        const result = rebuilt.querySelector('.vcp-tool-result-bubble');
+        result.querySelector('.vcp-tool-result-header').click();
+        const notice = result.querySelector('.vcp-tool-result-truncated-notice');
+        assert.ok(notice);
+        notice.click();
+        assert.match(result.textContent, /restored-149/);
+    } finally { await disposeFixture(fixture); }
+});
+
+
+test('stream projection accumulates desktop-filtered text rather than the raw push payload', async () => {
+    const fixture = await createRendererFixture('');
+    try {
+        const message = {
+            id: 'animation-island-message', role: 'assistant', content: '',
+            agentId: 'animation-agent', topicId: 'animation-topic', streamOperationId: 'desktop-filter',
+        };
+        await fixture.streamProjection.startStreamingMessage(message, fixture.messageItem);
+        for (const content of ['before<<<[DESK', 'TOP_PUSH]>>><div>desktop-only</div>', '<<<[DESKTOP_PUSH_END]>>>after']) {
+            fixture.streamProjection.appendStreamChunk(message.id, { content }, message, 'desktop-filter');
+        }
+        await new Promise(resolve => fixture.dom.window.setTimeout(resolve, 80));
+        const snapshots = fixture.streamProjection.snapshotConversation({
+            itemType: 'agent', itemId: 'animation-agent', topicId: 'animation-topic',
+        });
+        assert.equal(snapshots[0].accumulatedText, 'beforeafter');
+        assert.doesNotMatch(fixture.messageItem.textContent, /desktop-only|DESKTOP_PUSH/);
+    } finally { await disposeFixture(fixture); }
+});
+
+
+test('script template literals are restored inside sealed payloads before delayed drawing', async () => {
+    const script = [
+        'const node = container.querySelector(".template-probe");',
+        'const title = `动画 ${1 + 2}`;',
+        'function draw(timestamp) {',
+        '  const nested = `rgb(${Math.round(timestamp / 10)}, ${`2${3}`}, 4)`;',
+        '  node.dataset.color = nested;',
+        '  node.textContent = `${title}: ${timestamp >= 1000 ? `仍在运行 ${timestamp}` : "启动"}`;',
+        '  if (timestamp < 1100) requestAnimationFrame(draw);',
+        '}',
+        'requestAnimationFrame(draw);',
+    ].join('\n');
+    const fixture = await createRendererFixture(
+        '<div><span class="template-probe"></span><script>' + script + '</script></div>');
+    try {
+        const rendered = fixture.messageItem.querySelector('script')?.textContent;
+        assert.equal(rendered, script, 'sealed executable source must not retain Markdown code tokens');
+        assert.doesNotMatch(rendered, /__VCP_CODE_BLOCK_PLACEHOLDER_\d+__/);
+        const callbacks = [];
+        new Function('container', 'requestAnimationFrame', rendered)(
+            fixture.messageItem, callback => callbacks.push(callback));
+        for (const timestamp of [16, 500, 1000, 1100]) {
+            assert.equal(callbacks.length, 1);
+            assert.doesNotThrow(() => callbacks.shift()(timestamp));
+        }
+        const node = fixture.messageItem.querySelector('.template-probe');
+        assert.equal(node.textContent, '动画 3: 仍在运行 1100');
+        assert.equal(node.dataset.color, 'rgb(110, 23, 4)');
+        assert.equal(callbacks.length, 0);
+    } finally { await disposeFixture(fixture); }
+});
+
+
+test('rendered animation executes template literals after one second without losing later frames', async () => {
+    const script = [
+        'const output = container.querySelector(".late-template");',
+        'setTimeout(() => {',
+        '  let frameCount = 0;',
+        '  function draw() {',
+        '    output.textContent = `延迟动画 ${++frameCount}`;',
+        '    if (frameCount < 3) window.requestAnimationFrame(draw);',
+        '  }',
+        '  globalThis.requestAnimationFrame(draw);',
+        '}, 1050);',
+    ].join('\n');
+    const fixture = await createRendererFixture(
+        '<div><span class="late-template">等待</span><script>' + script + '</script></div>', null, true);
+    try {
+        const errors = [];
+        fixture.dom.window.addEventListener('error', event => errors.push(event.error || event.message));
+        await fixture.messageItem._vcp_activateHeavy();
+        await new Promise(resolve => setTimeout(resolve, 1200));
+        assert.equal(fixture.messageItem.querySelector('.late-template').textContent, '延迟动画 3');
+        assert.deepEqual(errors, []);
+        assert.doesNotMatch(fixture.messageItem.innerHTML, /__VCP_CODE_BLOCK_PLACEHOLDER_\d+__/);
+    } finally { await disposeFixture(fixture); }
 });

@@ -1,12 +1,22 @@
+import { sanitizeToolDataHtml } from './renderer/toolDataHtml.js';
+import { stripToolBatches, collectToolBatchRanges } from './renderer/toolBatchRegions.js';
+import { splitToolBatchDomains, transformToolBatchText, composeToolBatchHtml } from './renderer/toolBatchDomains.js';
+import { collectToolDataRanges } from './renderer/toolResultRegions.js';
+import { isContextCheckpoint } from './chat/contextCompactionState.js';
+import { createProjectForgeTopicSurface } from './renderer/projectForgeTopicSurface.js';
 import { avatarColorCache, getDominantAvatarColor } from './renderer/colorUtils.js';
 import { createImageHandler } from './renderer/imageHandler.js';
+import { prepareChatMediaHtml, cleanupChatMedia } from './renderer/mediaLifecycle.js';
 import { processAnimationsInContent, cleanupAnimationsInContent } from './renderer/animation.js';
 import { createVisibilityOptimizer } from './renderer/visibilityOptimizer.js';
+
 import { createMessageSkeleton, formatMessageTimestamp } from './renderer/domBuilder.js';
 import { createEmoticonUrlFixer } from './renderer/emoticonUrlFixer.js';
 import { createContentPipeline, PIPELINE_MODES } from './renderer/contentPipeline.js';
 import { createContentRuntime } from './chat/contentRuntime.js';
 import { createMermaidPlaceholderTransform } from './chat/contentTransforms.js';
+import { transformChartReferences } from './chat/chartEmbedTransform.js';
+import { createChartEmbedHost } from './renderer/chartEmbedHost.js';
 import { createChatDomRenderer } from './chat/chatDomRenderer.js';
 import { createRenderDependencies } from './renderer/renderDependencies.js';
 import { createRenderSessionAuthority } from './renderer/renderSessionAuthority.js';
@@ -14,9 +24,22 @@ import { createSurfaceTaskOwner } from './renderer/surfaceTaskOwner.js';
 import {
     findEarliestUnclosedToolBlock,
     findToolRequestEnd,
-    replaceToolRequestBlocks
+    replaceToolRequestBlocks,
+    readToolRequestField
 } from './renderer/toolRequestScanner.js';
 import { replaceMarkdownCodeDomains } from './renderer/markdownCodeDomainScanner.js';
+import {
+    collectToolResultRanges,
+    collectClosedToolResultRanges,
+    isToolResultHidden,
+    setToolResultHidden,
+} from './renderer/toolResultRegions.js';
+import { createToolPresentation } from './renderer/toolPresentation.js';
+import { parseJevToolUse } from './renderer/jevToolUse.js';
+import {
+    findMalformedToolFields,
+    describeToolRequestMarkerProblem
+} from './renderer/toolRequestMarkers.js';
 
 import { createContentProcessor } from './renderer/contentProcessor.js';
 import { createMessageContextMenu } from './renderer/messageContextMenu.js';
@@ -35,6 +58,7 @@ const features = Object.freeze({
     globalCommands: options.exposeGlobalCommands !== false,
 });
 const visibilityOptimizer = options.visibilityOptimizer || createVisibilityOptimizer();
+
 const streamManager = options.streamManager;
 if (!streamManager) throw new TypeError('MessageRenderer requires an owned StreamProjection');
 const emoticonUrlFixer = options.emoticonUrlFixer || createEmoticonUrlFixer();
@@ -44,6 +68,19 @@ const middleClickHandler = options.middleClickHandler || createMiddleClickHandle
 const imageHandler = options.imageHandler || createImageHandler({ fixUrl: emoticonUrlFixer.fixEmoticonUrl });
 const colorExtractionPromises = new Map();
 const ownedStyleElements = new Set();
+const persistedAvatarColorKeys = new Set();
+const scopedCssCache = new Map();
+
+function scopeCssCached(source, scopeId) {
+    let cache = scopedCssCache.get(scopeId);
+    if (!cache) scopedCssCache.set(scopeId, cache = new Map());
+    if (cache.has(source)) return cache.get(source);
+    const css = contentProcessor.scopeCss(source, scopeId);
+    if (cache.size >= 64) cache.delete(cache.keys().next().value);
+    cache.set(source, css);
+    return css;
+}
+const projectForgeTopicSurface = createProjectForgeTopicSurface();
 
 async function getDominantAvatarColorCached(url) {
     if (!colorExtractionPromises.has(url)) {
@@ -62,6 +99,86 @@ const TOOL_RESULT_TRUNCATE_THRESHOLD = 50000; // 50KB 以上触发截断
 const TOOL_RESULT_TRUNCATE_LINES = 80; // 截断后只显示前80行
 const toolResultFullContentMap = new Map(); // placeholderId -> { raw: string, fieldKey: string }
 let toolResultContentIdCounter = 0;
+const lazyToolContents = new Map();
+let lazyToolSequence = 0;
+
+function registerLazyTool(entry) {
+    const id = `${surfaceId}-${++lazyToolSequence}`;
+    lazyToolContents.set(id, entry);
+    return id;
+}
+
+function deferToolRequest(_block, source) {
+    const field = key => readToolRequestField(source, key);
+    const name = field('tool_name') || source.match(/<tool_name>([\s\S]*?)<\/tool_name>/i)?.[1]?.trim() || '';
+    if (name.toLowerCase() === 'dailynote') return null;
+    const jev = parseJevToolUse(field('JEV'));
+    const problem = describeToolRequestMarkerProblem({
+        toolName: name,
+        malformedFields: findMalformedToolFields(source),
+        isJev: Boolean(jev),
+        content: source
+    });
+    const displayName = jev?.displayName || problem.displayName;
+    const summarySource = ['command', 'command1', 'path', 'filePath', 'powershell', 'text', 'keys', 'paths', 'file', 'glob', 'query', 'url', 'prompt']
+        .map(key => {
+            const value = field(key);
+            return value ? `${key}:「始」${value.slice(0, 240)}「末」` : '';
+        }).filter(Boolean).join('\n');
+    const id = registerLazyTool({ type: 'request', raw: source, meta: { summarySource, fingerprint: hashStringFNV1a(source) } });
+    const kind = jev ? 'jev-tool-use' : 'tool-use';
+    const hint = problem.hint ? ` <span class="vcp-tool-malformed-hint">${escapeHtml(problem.hint)}</span>` : '';
+    const label = jev ? (displayName ? 'JEVToolUse:' : 'JEVToolUse') : 'VCP-ToolUse:';
+    const nameHtml = displayName ? ` <span class="vcp-tool-name-highlight">${escapeHtml(displayName)}</span>` : '';
+    const bubbleClass = `vcp-tool-use-bubble${jev ? ' vcp-jev-tool-use-bubble' : ''}${problem.isMalformed ? ' is-malformed' : ''}`;
+    return `<div class="${bubbleClass}" data-vcp-block-type="${kind}" data-vcp-preserve-children="true" data-vcp-lazy-tool-id="${id}"><div class="vcp-tool-summary"><span class="vcp-tool-label">${label}</span>${nameHtml}${hint}</div><div class="vcp-tool-details"></div></div>`;
+}
+
+function bindLazyTools(root) {
+    root?.querySelectorAll?.('[data-vcp-lazy-tool-id]').forEach(block => {
+        const entry = lazyToolContents.get(block.dataset.vcpLazyToolId);
+        if (!entry) return;
+        block._vcpLazyMeta = entry.meta;
+        block._vcpMountTool = expanded => mountLazyTool(block, expanded);
+    });
+}
+
+function mountLazyTool(block, expanded) {
+    const entry = lazyToolContents.get(block.dataset.vcpLazyToolId);
+    const body = block.querySelector(':scope > .vcp-tool-details, :scope > .vcp-tool-result-collapsible-content');
+    if (!entry || !body) return;
+    if (!expanded) {
+        imageHandler.cleanupContent?.(body);
+        cleanupToolResultFullContentForRoot(body);
+        cleanupChatMedia(body);
+        contentProcessor.cleanupPreviewsInContent(body);
+        body.replaceChildren();
+        delete body.dataset.vcpLazyMounted;
+        return;
+    }
+    if (body.dataset.vcpLazyMounted === 'true') return;
+    if (entry.type === 'request') {
+        const pre = body.ownerDocument.createElement('pre');
+        pre.textContent = entry.raw;
+        body.appendChild(pre);
+    } else {
+        const template = body.ownerDocument.createElement('template');
+        template.innerHTML = renderToolResultBlock(entry.raw, entry.ordinal, false);
+        const rendered = template.content.querySelector('.vcp-tool-result-collapsible-content');
+        imageHandler.setContentAndProcessImages(body, rendered?.innerHTML || '', block.closest('.message-item')?.dataset.messageId);
+        contentProcessor.processRenderedContent(body, mainRendererReferences.globalSettingsRef.get());
+    }
+    body.dataset.vcpLazyMounted = 'true';
+}
+
+function releaseLazyTools(root, incomingHtml = '') {
+    const keep = new Set();
+    for (const match of incomingHtml.matchAll(/data-vcp-lazy-tool-id="([^"]+)"/g)) keep.add(match[1]);
+    root?.querySelectorAll?.('[data-vcp-lazy-tool-id]').forEach(block => {
+        mountLazyTool(block, false);
+        if (!keep.has(block.dataset.vcpLazyToolId)) lazyToolContents.delete(block.dataset.vcpLazyToolId);
+    });
+}
 
 // 🟢 完整 Markdown → HTML 渲染缓存：只缓存 raw HTML 字符串，不缓存 DOM / 后处理结果 / message 对象。
 const RENDER_PIPELINE_VERSION = '2026-07-26-dollar-guard-v3';
@@ -149,9 +266,12 @@ function protectLatexBlocks(text) {
 
             let closeIndex = -1;
             let cursor = openIndex + 1;
-            while (cursor < source.length) {
-                const dollarIndex = source.indexOf('$', cursor);
-                if (dollarIndex === -1) break;
+            const newline = source.indexOf('\n', openIndex + 1);
+            const limit = Math.min(source.length, newline < 0 ? source.length : newline, openIndex + 1202);
+            while (cursor < limit) {
+                let dollarIndex = cursor;
+                while (dollarIndex < limit && source[dollarIndex] !== '$') dollarIndex++;
+                if (dollarIndex >= limit) break;
 
                 if (source[dollarIndex - 1] === '\\') {
                     cursor = dollarIndex + 1;
@@ -209,62 +329,14 @@ function protectLatexBlocks(text) {
         return result;
     };
 
-    // 🟢 关键修复：先保护代码围栏，防止代码块内的 $ / $$ 被误匹配为 LaTeX
-    // 例如 Python 代码 `b'$$' in data` 中的 $$ 会与文档后面的 $$ 数学公式匹配，
-    // 导致 LaTeX 占位符跨越并吞噬中间的代码围栏标记
+    // 公式保护与结构修正共享代码域规则，包含行内代码、可变长围栏和波浪号。
+    // 保留此处保护：特殊块转换可能生成新内容，不能假定流水线早期的代码占位符仍覆盖全部输入。
     const codeFenceMap = new Map();
-    let codeFenceId = 0;
-
-    // 使用逐行状态机识别代码围栏（比正则更可靠）
-    const lines = text.split('\n');
-    const resultLines = [];
-    let fenceStartLine = -1;
-    let fenceBacktickCount = 0;
-
-    for (let i = 0; i < lines.length; i++) {
-        const trimmed = lines[i].trimStart();
-
-        if (fenceStartLine === -1) {
-            // 不在代码块内：检测开始围栏
-            const openMatch = trimmed.match(/^(`{3,})/);
-            if (openMatch) {
-                fenceStartLine = resultLines.length;
-                fenceBacktickCount = openMatch[1].length;
-                resultLines.push(lines[i]);
-            } else {
-                resultLines.push(lines[i]);
-            }
-        } else {
-            // 在代码块内：检测关闭围栏
-            const closeMatch = trimmed.match(/^(`{3,})\s*$/);
-            if (closeMatch && closeMatch[1].length >= fenceBacktickCount) {
-                // 找到关闭围栏，将整个代码块替换为占位符
-                resultLines.push(lines[i]);
-                const blockLines = resultLines.splice(fenceStartLine);
-                const blockContent = blockLines.join('\n');
-                const placeholder = `%%CODEFENCE_FOR_LATEX_${codeFenceId}%%`;
-                codeFenceMap.set(placeholder, blockContent);
-                codeFenceId++;
-                resultLines.push(placeholder);
-                fenceStartLine = -1;
-                fenceBacktickCount = 0;
-            } else {
-                resultLines.push(lines[i]);
-            }
-        }
-    }
-
-    // 如果有未关闭的代码围栏（流式传输场景），也保护起来
-    if (fenceStartLine !== -1) {
-        const blockLines = resultLines.splice(fenceStartLine);
-        const blockContent = blockLines.join('\n');
-        const placeholder = `%%CODEFENCE_FOR_LATEX_${codeFenceId}%%`;
-        codeFenceMap.set(placeholder, blockContent);
-        codeFenceId++;
-        resultLines.push(placeholder);
-    }
-
-    let processed = resultLines.join('\n');
+    let processed = replaceMarkdownCodeDomains(text, block => {
+        const placeholder = `%%CODEFENCE_FOR_LATEX_${codeFenceMap.size}%%`;
+        codeFenceMap.set(placeholder, block);
+        return placeholder;
+    });
 
     // 保护顺序很重要：先保护 display math ($$...$$)，再保护 inline math。
     // 块级 $$ 只接受“独占一行”的定界符，避免把 `$10`、`$$` 字符串或表格内容误贪成跨段公式。
@@ -310,9 +382,7 @@ function protectLatexBlocks(text) {
     });
 
     // 🟢 恢复代码围栏（占位符 → 原始代码块）
-    for (const [placeholder, original] of codeFenceMap.entries()) {
-        processed = processed.split(placeholder).join(original);
-    }
+    processed = processed.replace(/%%CODEFENCE_FOR_LATEX_\d+%%/g, token => codeFenceMap.get(token) ?? token);
 
     return { text: processed, map };
 }
@@ -345,7 +415,7 @@ const MERMAID_CODE_REGEX = /<code.*?>\s*(flowchart|graph|mermaid)\s+([\s\S]*?)<\
 const MERMAID_FENCE_REGEX = /```(mermaid|flowchart|graph)[^\S\n]*\n([\s\S]*?)```/g;
 const CODE_FENCE_REGEX = /```[^\n]*([\s\S]*?)```/g;
 const THOUGHT_CHAIN_REGEX = /^[ \t]*\[--- VCP元思考链(?::\s*"([^"]*)")?\s*---\][ \t]*\r?\n([\s\S]*?)^[ \t]*\[--- 元思考链结束 ---\][ \t]*(?:\r?\n|$)/gm;
-const CONVENTIONAL_THOUGHT_REGEX = /^[ \t]*<(think(?:ing)?)>[ \t]*(?:\r?\n)?([\s\S]*?)<\/\1>[ \t]*(?:\r?\n|$)/gim;
+const CONVENTIONAL_THOUGHT_REGEX = /^[ \t]*<(think(?:ing)?|thought(?:s)?)>[ \t]*(?:\r?\n)?([\s\S]*?)<\/(?:think(?:ing)?|thought(?:s)?)>[ \t]*(?:\r?\n|$)/gim;
 const ROLE_DIVIDER_REGEX = /<<<\[(END_)?ROLE_DIVIDE_(SYSTEM|ASSISTANT|USER)\]>>>/g;
 const DESKTOP_PUSH_REGEX = /(?<!`)<<<\[DESKTOP_PUSH\]>>>([\s\S]*?)<<<\[DESKTOP_PUSH_END\]>>>(?!`)/gs;
 const DESKTOP_PUSH_PARTIAL_REGEX = /(?<!`)<<<\[DESKTOP_PUSH\]>>>([\s\S]*)$/s; // 流式传输中未闭合的情况
@@ -379,6 +449,17 @@ const TOOL_RESULT_SAFE_MARKDOWN_OPTIONS = Object.freeze({
     mangle: false,
     headerIds: false
 });
+
+/** 按区间替换工具结果；replacer 返回替换文本。区间须按源码顺序且互不重叠。 */
+function replaceToolResultRanges(text, ranges, replacer) {
+    let result = '';
+    let cursor = 0;
+    for (const range of ranges) {
+        result += text.slice(cursor, range.start) + replacer(text.slice(range.start, range.end), range);
+        cursor = range.end;
+    }
+    return result + text.slice(cursor);
+}
 
 function containsAssistantHtmlNeedingScope(text) {
     return typeof text === 'string' && ASSISTANT_HTML_SCOPE_TRIGGER_REGEX.test(text);
@@ -487,7 +568,10 @@ function renderSafeToolResultMarkdown(markdownText) {
     }
 
     try {
-        return mainRendererReferences.markedInstance.parse(sealedMarkdown, TOOL_RESULT_SAFE_MARKDOWN_OPTIONS);
+        return sanitizeToolDataHtml(
+            mainRendererReferences.markedInstance.parse(sealedMarkdown, TOOL_RESULT_SAFE_MARKDOWN_OPTIONS),
+            mainRendererReferences.document || mainRendererReferences.chatMessagesDiv?.ownerDocument
+        );
     } catch (e) {
         return `<pre class="vcp-tool-result-raw-content">${escapeHtml(sealedMarkdown)}</pre>`;
     }
@@ -538,20 +622,23 @@ async function renderMermaidDiagrams(container) {
     // Get the list of actual .mermaid elements to render
     const elementsToRender = placeholders.filter(el => el.classList.contains('mermaid'));
 
-    if (elementsToRender.length > 0 && typeof mermaid !== 'undefined') {
-        // Initialize mermaid if it hasn't been already
-        mermaid.initialize({ startOnLoad: false });
-
-        // 逐个渲染以防止单个图表错误导致所有图表显示错误
-        for (const el of elementsToRender) {
-            try {
-                await mermaid.run({ nodes: [el] });
-                enhanceMermaidDiagram(el);
-            } catch (error) {
-                console.error("Error rendering Mermaid diagram:", error);
-                const originalCode = el.dataset.mermaidSource || el.textContent;
-                el.innerHTML = `<div class="mermaid-error">Mermaid 渲染错误: ${error.message}</div><pre>${escapeHtml(originalCode)}</pre>`;
+    for (const el of elementsToRender) {
+        el.classList.add('pele-diagram');
+        const originalCode = el.dataset.mermaidSource || el.textContent;
+        try {
+            if (typeof window.pele === 'undefined' || typeof window.pele.render !== 'function') {
+                throw new Error('本地 Pele 渲染依赖未加载。');
             }
+            if (originalCode.length > 100000) {
+                throw new Error('图表源码超过 100,000 字符限制。');
+            }
+            const { svg } = window.pele.render(originalCode);
+            el.innerHTML = svg;
+            enhanceMermaidDiagram(el);
+        } catch (error) {
+            console.error("Error rendering diagram with Pele:", error);
+            el.classList.add('mermaid-error');
+            el.innerHTML = `<div class="mermaid-error">Pele 图表渲染失败: ${error.message}</div><pre>${escapeHtml(originalCode)}</pre>`;
         }
     }
 }
@@ -584,7 +671,7 @@ function enhanceMermaidDiagram(mermaidElement) {
         <button type="button" class="mermaid-viewer-btn" data-mermaid-action="zoom-out" title="缩小">−</button>
         <button type="button" class="mermaid-viewer-btn" data-mermaid-action="reset" title="重置视图">100%</button>
         <button type="button" class="mermaid-viewer-btn" data-mermaid-action="zoom-in" title="放大">＋</button>
-        <button type="button" class="mermaid-viewer-btn" data-mermaid-action="fit" title="适应宽度">适应</button>
+        <button type="button" class="mermaid-viewer-btn" data-mermaid-action="fit" title="自动适应宽高，完整显示图表">适应</button>
     `;
 
     const viewport = ownerDocument.createElement('div');
@@ -594,7 +681,7 @@ function enhanceMermaidDiagram(mermaidElement) {
     const canvas = ownerDocument.createElement('div');
     canvas.className = 'mermaid-viewer-canvas';
 
-    svg.removeAttribute('style');
+    // 保留 Pele 在 svg.style 中内联的 CSS 变量映射（如 --_s, --_b, --_fg），仅覆盖尺寸以便在视口中自由平移缩放
     svg.style.maxWidth = 'none';
     svg.style.height = 'auto';
     canvas.appendChild(svg);
@@ -611,8 +698,8 @@ function enhanceMermaidDiagram(mermaidElement) {
         translateX: parseFloat(wrapper.dataset.translateX) || 0,
         translateY: parseFloat(wrapper.dataset.translateY) || 0
     });
-    const setState = (nextState) => {
-        const scale = clampScale(nextState.scale);
+    const setState = (nextState, minimumScale = 0.2) => {
+        const scale = Math.min(5, Math.max(minimumScale, nextState.scale));
         wrapper.dataset.scale = String(scale);
         wrapper.dataset.translateX = String(nextState.translateX || 0);
         wrapper.dataset.translateY = String(nextState.translateY || 0);
@@ -631,18 +718,28 @@ function enhanceMermaidDiagram(mermaidElement) {
         });
     };
     const resetView = () => setState({ scale: 1, translateX: 0, translateY: 0 });
-    const fitToWidth = () => {
-        const svgWidth = svg.getBBox?.().width || svg.viewBox?.baseVal?.width || svg.getBoundingClientRect().width;
+    const fitToViewport = () => {
+        // 按最终 DOM 的实际显示尺寸测量，而非 SVG 内部坐标；
+        // 通过画布实际缩放消除当前缩放（包括过渡动画）的影响。
+        const canvasRect = canvas.getBoundingClientRect();
+        const svgRect = svg.getBoundingClientRect();
+        const renderedScale = canvas.offsetWidth > 0 ? canvasRect.width / canvas.offsetWidth : 0;
+        if (!(renderedScale > 0) || !(svgRect.width > 0) || !(svgRect.height > 0)
+            || !(viewport.clientWidth > 0) || !(viewport.clientHeight > 0)) return;
+
+        const svgWidth = svgRect.width / renderedScale;
+        const svgHeight = svgRect.height / renderedScale;
+        const offsetX = (svgRect.left - canvasRect.left) / renderedScale;
+        const offsetY = (svgRect.top - canvasRect.top) / renderedScale;
         const availableWidth = Math.max(1, viewport.clientWidth - 32);
-        if (!svgWidth) {
-            resetView();
-            return;
-        }
+        const availableHeight = Math.max(1, viewport.clientHeight - 32);
+        // 较小的比例自动决定适应宽度还是高度，超长图不受手动缩放的 20% 下限限制。
+        const scale = Math.min(1.8, availableWidth / svgWidth, availableHeight / svgHeight);
         setState({
-            scale: clampScale(Math.min(1.8, availableWidth / svgWidth)),
-            translateX: 0,
-            translateY: 0
-        });
+            scale,
+            translateX: (viewport.clientWidth - svgWidth * scale) / 2 - offsetX * scale,
+            translateY: (viewport.clientHeight - svgHeight * scale) / 2 - offsetY * scale
+        }, Math.min(0.2, scale));
     };
 
 
@@ -658,7 +755,7 @@ function enhanceMermaidDiagram(mermaidElement) {
         if (action === 'zoom-in') zoomAt(scale * 1.2);
         else if (action === 'zoom-out') zoomAt(scale / 1.2);
         else if (action === 'reset') resetView();
-        else if (action === 'fit') fitToWidth();
+        else if (action === 'fit') fitToViewport();
     });
 
     listen(viewport, 'wheel', (event) => {
@@ -712,12 +809,9 @@ function enhanceMermaidDiagram(mermaidElement) {
         resetView();
     });
 
-    const ownerWindow = ownerDocument.defaultView;
-    const requestFrame = ownerWindow?.requestAnimationFrame?.bind(ownerWindow) || ((callback) => ownerWindow?.setTimeout?.(() => callback(Date.now()), 0));
-    wrapper._vcpFitRaf = requestFrame?.(() => {
-        delete wrapper._vcpFitRaf;
-        if (wrapper.isConnected) fitToWidth();
-    });
+    // 初始视图固定为 100%，仅在用户点击“适应”时自动匹配视口宽高。
+    // 历史加载期间容器可能尚未完成布局，不应据此覆盖默认缩放。
+    resetView();
 }
 
 function cleanupMermaidViewers(contentDiv) {
@@ -725,12 +819,6 @@ function cleanupMermaidViewers(contentDiv) {
         wrapper._vcpDisposers?.splice(0).forEach(dispose => {
             try { dispose(); } catch { /* listener already removed */ }
         });
-        if (wrapper._vcpFitRaf) {
-            const ownerWindow = wrapper.ownerDocument?.defaultView;
-            if (typeof ownerWindow?.cancelAnimationFrame === 'function') ownerWindow.cancelAnimationFrame(wrapper._vcpFitRaf);
-            else ownerWindow?.clearTimeout?.(wrapper._vcpFitRaf);
-            delete wrapper._vcpFitRaf;
-        }
         const viewport = wrapper.querySelector('.mermaid-viewer-viewport');
         const pointerId = wrapper._vcpPointerId;
         if (pointerId !== undefined && viewport?.hasPointerCapture?.(pointerId)) {
@@ -826,13 +914,13 @@ function applyFrontendRegexRules(text, rules, role, depth) {
         return text;
     }
 
-    let processedText = text;
-
-    activeRules.forEach(rule => {
-        processedText = applyRegexRule(processedText, rule);
+    return transformToolBatchText(text, source => {
+        let processedText = source;
+        activeRules.forEach(rule => {
+            processedText = applyRegexRule(processedText, rule);
+        });
+        return processedText;
     });
-
-    return processedText;
 }
 
 /**
@@ -842,18 +930,12 @@ function applyFrontendRegexRules(text, rules, role, depth) {
  * @param {Map} [codeBlockMap] Map of code block placeholders to their original content.
  * @returns {string} The processed text with special blocks as HTML.
  */
-function transformSpecialBlocks(text, codeBlockMap, thoughtChainMap = null) {
+function transformSpecialBlocks(text, codeBlockMap, thoughtChainMap = null, toolRequestSourceMap = null) {
     let processed = text;
 
     const restoreBlocks = (textStr) => {
         if (!textStr || !codeBlockMap) return textStr;
-        let res = textStr;
-        for (const [placeholder, block] of codeBlockMap.entries()) {
-            if (res.includes(placeholder)) {
-                res = res.replace(placeholder, () => block);
-            }
-        }
-        return res;
+        return textStr.replace(/__VCP_CODE_BLOCK_PLACEHOLDER_\d+__/g, token => codeBlockMap.get(token) ?? token);
     };
 
     // 🟢 架构级修复：VCP Tool Results 不再在此处理
@@ -998,60 +1080,8 @@ function transformSpecialBlocks(text, codeBlockMap, thoughtChainMap = null) {
     };
 
     // Process Tool Call Summaries
-    const renderToolCallSummaryBlock = (rawContent) => {
-        const content = restoreBlocks(rawContent || '').trim();
-        const entries = content
-            .split(/[；;。]\s*/u)
-            .map(item => item.trim())
-            .filter(Boolean);
+    const renderToolCallSummaryBlock = (rawContent) => renderToolCallSummaryHtml(restoreBlocks(rawContent || ''));
 
-        const getStatusInfo = (entry) => {
-            if (/拒绝|被拒|denied|rejected|refused/i.test(entry)) {
-                return { key: 'rejected', label: '拒绝' };
-            }
-            if (/失败|错误|异常|error|failed/i.test(entry)) {
-                return { key: 'failure', label: '失败' };
-            }
-            if (/超时|timeout/i.test(entry)) {
-                return { key: 'timeout', label: '超时' };
-            }
-            if (/成功|完成|success|succeeded|ok/i.test(entry)) {
-                return { key: 'success', label: '成功' };
-            }
-            if (/取消|中止|cancel/i.test(entry)) {
-                return { key: 'cancelled', label: '取消' };
-            }
-            if (/跳过|skip/i.test(entry)) {
-                return { key: 'skipped', label: '跳过' };
-            }
-            return { key: 'unknown', label: '未知' };
-        };
-
-        const renderEntry = (entry) => {
-            const statusInfo = getStatusInfo(entry);
-            const toolNameMatch = entry.match(/^(.+?)\s*调用/u);
-            const toolName = (toolNameMatch?.[1] || entry.replace(/调用.*/u, '') || 'Tool').trim();
-            return `<span class="vcp-tool-call-summary-chip status-${statusInfo.key}">` +
-                `<span class="vcp-tool-call-summary-tool">${escapeHtml(toolName)}</span>` +
-                `<span class="vcp-tool-call-summary-status">${escapeHtml(statusInfo.label)}</span>` +
-                `</span>`;
-        };
-
-        let html = `<div class="vcp-tool-call-summary-bubble" data-vcp-block-type="tool-call-summary" data-vcp-preserve-children="true">`;
-        html += `<div class="vcp-tool-call-summary-header">`;
-        html += `<span class="vcp-tool-call-summary-icon">🧾</span>`;
-        html += `<span class="vcp-tool-call-summary-title">本轮工具调用摘要</span>`;
-        html += `</div>`;
-
-        if (entries.length > 0) {
-            html += `<div class="vcp-tool-call-summary-list">${entries.map(renderEntry).join('')}</div>`;
-        } else {
-            html += `<div class="vcp-tool-call-summary-raw">${escapeHtml(content || '无摘要内容')}</div>`;
-        }
-
-        html += `</div>`;
-        return `\n\n${html}\n\n`;
-    };
 
     const transformToolCallSummariesInRoleSections = (source) => {
         if (typeof source !== 'string' || !source.includes('[本轮工具调用摘要:]') || !source.includes('<<<[ROLE_DIVIDE_')) {
@@ -1099,8 +1129,12 @@ function transformSpecialBlocks(text, codeBlockMap, thoughtChainMap = null) {
 
     // Process Tool Requests
     processed = replaceToolRequestBlocks(processed, (match, content) => {
+        // 保护阶段已把「始」「末」字段值转义过一次（日记分支仍按这份交给 Markdown）。
+        // 工具气泡在输出处自己转义，必须用原文，否则引号等会显示成 &#039;。
+        const source = toolRequestSourceMap?.get(match) ?? content;
         const detectedToolName = extractMarkedField(content, /tool_name:\s*/i);
         const detectedCommand = extractMarkedField(content, /command:\s*/i);
+        const detectedJev = parseJevToolUse(extractMarkedField(source, /JEV:\s*/i));
         const normalizedToolName = (detectedToolName || '').trim().toLowerCase();
         const normalizedCommand = (detectedCommand || '').trim().toLowerCase();
 
@@ -1140,12 +1174,29 @@ function transformSpecialBlocks(text, codeBlockMap, thoughtChainMap = null) {
                 target: dailyNoteTarget || '',
                 replace: dailyNoteReplace || ''
             });
+        } else if (detectedJev) {
+            // JEV 是自然语言工具入口的兼容展示分支，不替代既有 tool_name/XML 协议。
+            // 显式单引号工具名优先；未显式指定时才展示能力名称。
+            const escapedFullContent = escapeHtml(restoreBlocks(source))
+                .replace(/\r\n?|\n/g, '&#10;');
+            const jevLabel = detectedJev.displayName ? 'JEVToolUse:' : 'JEVToolUse';
+            const jevNameHtml = detectedJev.displayName
+                ? ` <span class="vcp-tool-name-highlight">${escapeHtml(detectedJev.displayName)}</span>`
+                : '';
+            return `\n\n<div class="vcp-tool-use-bubble vcp-jev-tool-use-bubble" data-vcp-block-type="jev-tool-use" data-vcp-preserve-children="true">` +
+                `<div class="vcp-tool-summary">` +
+                `<span class="vcp-tool-label">${jevLabel}</span>` +
+                jevNameHtml +
+                `</div>` +
+                `<div class="vcp-tool-details"></div>` +
+                `<template class="vcp-tool-details-template"><pre>${escapedFullContent}</pre></template>` +
+                `</div>\n\n`;
         } else {
             // --- It's a regular tool call, render it normally ---
-            const xmlToolNameMatch = content.match(/<tool_name>([\s\S]*?)<\/tool_name>/i);
+            const xmlToolNameMatch = source.match(/<tool_name>([\s\S]*?)<\/tool_name>/i);
 
-            let toolName = 'Processing...';
-            let extractedName = (xmlToolNameMatch?.[1] || detectedToolName || '').trim();
+            let toolName = '';
+            let extractedName = (xmlToolNameMatch?.[1] || extractMarkedField(source, /tool_name:\s*/i) || '').trim();
             if (extractedName) {
                 extractedName = extractedName.replace(/[「{](?:始|末)(?:[Ee][Ss][Cc][Aa][Pp][Ee])?[」}]/gi, '').replace(/,$/, '').trim();
             }
@@ -1153,18 +1204,36 @@ function transformSpecialBlocks(text, codeBlockMap, thoughtChainMap = null) {
                 toolName = extractedName;
             }
 
+            const malformedFields = findMalformedToolFields(source);
+            const markerProblem = describeToolRequestMarkerProblem({ toolName, malformedFields, content: source });
+            toolName = markerProblem.displayName;
+            const malformedClass = markerProblem.isMalformed ? ' is-malformed' : '';
+            const malformedHintHtml = markerProblem.hint
+                ? ` <span class="vcp-tool-malformed-hint">${escapeHtml(markerProblem.hint)}</span>`
+                : '';
+
             // 工具气泡会在外层继续经过 marked.parse()。如果把参数中的真实换行直接放进
             // <pre>，空行会终止 CommonMark raw HTML block，导致后续 Markdown 被浏览器
             // 收进尚未闭合的 <pre>，表现为“后续渲染被吞”。用字符实体保存换行，使整个
             // 气泡对 Markdown 解析器保持为单行、不可拆分 HTML；写入 DOM 后仍显示为换行。
-            const escapedFullContent = escapeHtml(restoreBlocks(content))
+            const escapedFullContent = escapeHtml(restoreBlocks(source))
                 .replace(/\r\n?|\n/g, '&#10;');
-            return `\n\n<div class="vcp-tool-use-bubble" data-vcp-block-type="tool-use" data-vcp-preserve-children="true">` +
+            /*
+             * ToolUse 载荷可能包含超长单行 JSON / JavaScript。折叠时若仍把
+             * <pre> 放在活动 DOM 中，展开会同时触发内在宽度、换行、高度与
+             * 祖先 backdrop-filter 表面的重新计算。
+             *
+             * <template> 的 DocumentFragment 不参与样式、布局、绘制与合成；
+             * 点击展开时才将其克隆到 .vcp-tool-details，收起时再次释放。
+             */
+            return `\n\n<div class="vcp-tool-use-bubble${malformedClass}" data-vcp-block-type="tool-use" data-vcp-preserve-children="true">` +
                 `<div class="vcp-tool-summary">` +
                 `<span class="vcp-tool-label">VCP-ToolUse:</span> ` +
                 `<span class="vcp-tool-name-highlight">${escapeHtml(toolName)}</span>` +
+                malformedHintHtml +
                 `</div>` +
-                `<div class="vcp-tool-details"><pre>${escapedFullContent}</pre></div>` +
+                `<div class="vcp-tool-details"></div>` +
+                `<template class="vcp-tool-details-template"><pre>${escapedFullContent}</pre></template>` +
                 `</div>\n\n`;
         }
     });
@@ -1235,9 +1304,7 @@ function transformSpecialBlocks(text, codeBlockMap, thoughtChainMap = null) {
     // 所有外层特殊协议转换完成后才恢复思维链。
     // 从这里开始只执行思维链专用 Markdown/LaTeX 渲染，不再运行任何 VCP 特殊规则。
     if (thoughtChainMap && thoughtChainMap.size > 0) {
-        for (const [placeholder, original] of thoughtChainMap.entries()) {
-            processed = processed.split(placeholder).join(original);
-        }
+        processed = processed.replace(/<!--VCP_THOUGHT_CHAIN_\d+-->/g, token => thoughtChainMap.get(token) ?? token);
     }
 
     // Process VCP Thought Chains
@@ -1329,24 +1396,43 @@ function extractSpeakableTextFromContentElement(contentElement) {
     // 旧历史 DOM / 第三方渲染结果的兼容兜底；@tag 是路由提示而非正文，
     // 无论后处理高亮是否已经完成，都不应进入 TTS。
     contentClone.querySelectorAll(
-        '[data-vcp-block-type], .vcp-tool-use-bubble, .vcp-tool-result-bubble, .vcp-tool-call-summary-bubble, .vcp-flowlock-bubble, .maid-diary-bubble, .maid-diary-update-bubble, .vcp-role-divider, .vcp-thought-chain-bubble, .highlighted-tag, .highlighted-alert-tag, style, script'
+        '[data-vcp-block-type], .vcp-tool-use-bubble, .vcp-tool-result-bubble, .vcp-tool-call-summary-bubble, .vcp-flowlock-bubble, .maid-diary-bubble, .maid-diary-update-bubble, .vcp-role-divider, .vcp-thought-chain-bubble, .vcp-desktop-push-placeholder, .highlighted-tag, .highlighted-alert-tag, style, script'
     ).forEach(el => el.remove());
 
-    let speakableText = contentClone.innerText || contentClone.textContent || '';
+    let speakableText = stripToolBatches(contentClone.innerText || contentClone.textContent || '');
 
-    // DOM 块删除是主路径；下面是协议文本残留的防御性兜底。工具请求扫描器
-    // 不依赖换行，支持“前文<<<[TOOL_REQUEST]>>>tool_name...结束标记后文”。
+    // DOM 块删除是主路径；下面是协议文本残留的防御性兜底。
+    // 工具结果优先级最高且嵌套感知，最先整体剥离；其内部的工具请求/推送标记随之移除。
+    // 工具请求扫描器不依赖换行，支持“前文<<<[TOOL_REQUEST]>>>tool_name...结束标记后文”。
     // 因此即使 Markdown 没有生成独立气泡，也不会把完整工具载荷送入 TTS。
+    // Speech is conservative: DOM text may concatenate line-oriented protocol
+    // closers with prose. Match nested receipt literals without requiring lines.
+    const speakableToolResultRanges = [];
+    const receiptMarkers = /\[\[VCP调用结果信息汇总:|VCP调用结果结束\]\]/g;
+    let receiptDepth = 0;
+    let receiptStart = 0;
+    let receiptMarker;
+    while ((receiptMarker = receiptMarkers.exec(speakableText))) {
+        if (receiptMarker[0].startsWith('[[')) {
+            if (receiptDepth++ === 0) receiptStart = receiptMarker.index;
+        } else if (receiptDepth > 0 && --receiptDepth === 0) {
+            speakableToolResultRanges.push({ start: receiptStart, end: receiptMarkers.lastIndex });
+        }
+    }
+    if (receiptDepth > 0) speakableToolResultRanges.push({ start: receiptStart, end: speakableText.length });
+    if (speakableToolResultRanges.length > 0) {
+        speakableText = replaceToolResultRanges(speakableText, speakableToolResultRanges, () => '');
+    }
     speakableText = replaceToolRequestBlocks(speakableText, () => '');
     speakableText = speakableText
-        .replace(TOOL_RESULT_REGEX, '')
         .replace(TOOL_CALL_SUMMARY_REGEX, '')
-        .replace(ROLE_DIVIDER_REGEX, '');
+        .replace(ROLE_DIVIDER_REGEX, '')
+        .replace(DESKTOP_PUSH_REGEX, '');
 
     // 上述正则是带 global 状态的共享常量，显式复位，避免后续渲染调用受影响。
-    TOOL_RESULT_REGEX.lastIndex = 0;
     TOOL_CALL_SUMMARY_REGEX.lastIndex = 0;
     ROLE_DIVIDER_REGEX.lastIndex = 0;
+    DESKTOP_PUSH_REGEX.lastIndex = 0;
 
     return speakableText
         // 提取可能早于异步 @tag 高亮完成，因此还需清理纯文本形式。
@@ -1377,9 +1463,19 @@ function processAndInjectScopedCss(content, scopeId, options = {}) {
         return '<!-- VCP-SCOPED-STYLE-EXTRACTED -->';
     });
 
-    if (injectStyles && cssContent.length > 0) {
+    if (options.cssChunks) {
+        if (cssContent.trim()) {
+            try {
+                options.cssChunks.push(scopeCssCached(cssContent, scopeId));
+            } catch (error) {
+                console.warn('[ScopedCSS] Rejected invalid domain CSS:', error);
+            }
+        }
+        return { processedContent, styleInjected };
+    }
+    if (injectStyles && (cssContent.length > 0 || options.scopedCssOverride)) {
         try {
-            const scopedCss = contentProcessor.scopeCss(cssContent, scopeId);
+            const scopedCss = options.scopedCssOverride ?? scopeCssCached(cssContent, scopeId);
             if (!scopedCss.trim()) {
                 if (options.messageItem) {
                     options.messageItem.dataset.vcpScopedStyleState = 'rejected';
@@ -1404,7 +1500,7 @@ function processAndInjectScopedCss(content, scopeId, options = {}) {
 
             // 流式渲染会多次经过此函数：复用节点并原子替换文本，
             // 避免同一消息累积多个样式节点或出现旧规则覆盖新规则。
-            styleElement.textContent = scopedCss;
+            if (styleElement.textContent !== scopedCss) styleElement.textContent = scopedCss;
             styleInjected = true;
             if (options.messageItem) {
                 options.messageItem.dataset.vcpScopedStyleState = 'active';
@@ -1440,6 +1536,33 @@ function removeOwnedMessageScopeStyle(scopeId) {
 }
 
 function processAssistantScopedHtmlContent(content, scopeId, messageItem = null, options = {}) {
+    // This path also receives authoritative visible stream source before CSS extraction.
+    if (options.injectStyles !== false && messageItem) {
+        const root = messageItem.closest('[data-vcp-projectforge-root]') || mainRendererReferences?.chatMessagesDiv;
+        projectForgeTopicSurface.observe(root, { id: messageItem.dataset.messageId, role: 'assistant', content });
+    }
+    if (scopeId && collectToolBatchRanges(content).length) {
+        const cssChunks = [];
+        const processed = transformToolBatchText(content, source =>
+            processAssistantScopedHtmlContent(source, scopeId, null, {
+                ...options, injectStyles: false, cssChunks,
+            }));
+        if (options.cssChunks) options.cssChunks.push(...cssChunks);
+        if (options.injectStyles !== false) {
+            removeOwnedMessageScopeStyle(scopeId);
+            if (cssChunks.length) {
+                processAndInjectScopedCss('', scopeId, {
+                    ...options, messageItem, scopedCssOverride: cssChunks.join('\n'),
+                });
+            }
+        }
+        if (messageItem) {
+            messageItem.dataset.vcpHtmlScopeCandidate = 'true';
+            if (cssChunks.length) delete messageItem.dataset.vcpInlineHtmlScoped;
+            else messageItem.dataset.vcpInlineHtmlScoped = 'true';
+        }
+        return processed;
+    }
     if (!scopeId || !containsAssistantHtmlNeedingScope(content)) {
         // 规范终稿可能移除了流式预览阶段出现过的 style；此时必须撤销旧消息级样式。
         if (options.injectStyles !== false && messageItem?.dataset?.vcpHtmlScopeCandidate === 'true') {
@@ -1457,32 +1580,37 @@ function processAssistantScopedHtmlContent(content, scopeId, messageItem = null,
         }
     }
 
+    if (!containsStyleTag(content)) return content;
+
     // --- 🟢 关键修复：先保护所有可能包含 <style> 的特殊区域，再提取样式 ---
     // 这样可以避免 HTML 注释、代码块、推送块、工具请求块、工具结果块和
     // 「始」「末」标记内的 <style> 被误当作真正的样式注入。
     // 即使只是结构化 HTML / 内联 style，也会进入该路径以跳过 HTML 缓存并统一保护扫描。
     const protectedBlocks = [];
 
+    // 🔴 最高优先级：保护工具结果块（[[VCP调用结果信息汇总:...VCP调用结果结束]]），
+    // 包括流式中尚未闭合、延伸到流尾的工具结果。工具协议载荷属于不可信数据域，
+    // 不是可执行的 assistant HTML 岛；其中任意 style/script/HTML/注释都只是工具数据。
+    // 必须先于 HTML 注释保护：否则工具结果之前的 <!-- 可能与工具数据中的 --> 配对，
+    // 把起始标记吞进注释，使剩余载荷暴露给消息级 CSS 提取器。
+    const toolResultRanges = collectToolDataRanges(content);
+    let textWithProtectedBlocks = toolResultRanges.length > 0
+        ? replaceToolResultRanges(content, toolResultRanges, (match) => {
+            const placeholder = `__VCP_STYLE_PROTECT_${protectedBlocks.length}__`;
+            protectedBlocks.push(match);
+            return placeholder;
+        })
+        : content;
+
     // HTML 注释是字面量域。诸如
     // <!-- 子组件拥有独立的 <style> 标签 -->
     // 这样的说明不能让 STYLE_REGEX 从伪开始标签跨越吞到后续真实 </style>。
     // 未闭合注释在流式中同样拥有当前尾部，直到 --> 到达前不得产生 CSS 副作用。
-    let textWithProtectedBlocks = content.replace(/<!--[\s\S]*?(?:-->|$)/g, (match) => {
+    textWithProtectedBlocks = textWithProtectedBlocks.replace(/<!--[\s\S]*?(?:-->|$)/g, (match) => {
         const placeholder = `__VCP_STYLE_PROTECT_${protectedBlocks.length}__`;
         protectedBlocks.push(match);
         return placeholder;
     });
-
-    // 🔴 最高优先级：保护完整工具结果块（[[VCP调用结果信息汇总:...VCP调用结果结束]]）。
-    // 工具协议载荷属于不可信数据域，不是可执行的 assistant HTML 岛；其中任意
-    // style/script/HTML 都只能作为工具数据处理，绝不能进入消息级 CSS 提取器。
-    TOOL_RESULT_REGEX.lastIndex = 0;
-    textWithProtectedBlocks = textWithProtectedBlocks.replace(TOOL_RESULT_REGEX, (match) => {
-        const placeholder = `__VCP_STYLE_PROTECT_${protectedBlocks.length}__`;
-        protectedBlocks.push(match);
-        return placeholder;
-    });
-    TOOL_RESULT_REGEX.lastIndex = 0;
 
     // 🔴 保护完整工具请求块（<<<[TOOL_REQUEST]>>>...<<<[END_TOOL_REQUEST]>>>）。
     // 使用 ESCAPE 感知的扫描器，避免参数内容里的 END 标记导致工具块提前闭合。
@@ -1565,13 +1693,13 @@ function processAssistantScopedHtmlContent(content, scopeId, messageItem = null,
  * Wraps raw HTML documents in markdown code fences if they aren't already.
  * 🟢 跳过「始」「末」标记内的 HTML，防止工具调用参数被错误封装
  */
-function ensureHtmlFenced(text) {
+function ensureHtmlFenced(text, options = {}) {
     const doctypeTag = '<!DOCTYPE html>';
     const htmlCloseTag = '</html>';
     const lowerText = text.toLowerCase();
 
     // 已在代码块中，不处理
-    if (HTML_FENCE_CHECK_REGEX.test(text)) {
+    if (!options.codeDomainsProtected && HTML_FENCE_CHECK_REGEX.test(text)) {
         return text;
     }
 
@@ -1597,13 +1725,13 @@ function ensureHtmlFenced(text) {
     let lastIndex = 0;
 
     while (true) {
-        const startIndex = text.toLowerCase().indexOf(doctypeTag.toLowerCase(), lastIndex);
+        const startIndex = lowerText.indexOf(doctypeTag.toLowerCase(), lastIndex);
 
         result += text.substring(lastIndex, startIndex === -1 ? text.length : startIndex);
 
         if (startIndex === -1) break;
 
-        const endIndex = text.toLowerCase().indexOf(htmlCloseTag.toLowerCase(), startIndex + doctypeTag.length);
+        const endIndex = lowerText.indexOf(htmlCloseTag.toLowerCase(), startIndex + doctypeTag.length);
 
         if (endIndex === -1) {
             result += text.substring(startIndex);
@@ -1620,7 +1748,7 @@ function ensureHtmlFenced(text) {
         }
 
         // 正常逻辑：检查是否已在代码块内
-        const fencesInResult = (result.match(/```/g) || []).length;
+        const fencesInResult = options.codeDomainsProtected ? 0 : (result.match(/```/g) || []).length;
 
         if (fencesInResult % 2 === 0) {
             result += `\n\`\`\`html\n${block}\n\`\`\`\n`;
@@ -1642,11 +1770,11 @@ function ensureHtmlFenced(text) {
  * @param {string} text The text content.
  * @returns {string} The processed text.
  */
-function deIndentHtml(text) {
+function deIndentHtml(text, options = {}) {
     const lines = text.split('\n');
     let inFence = false;
     return lines.map(line => {
-        if (line.trim().startsWith('```')) {
+        if (!options.codeDomainsProtected && line.trim().startsWith('```')) {
             inFence = !inFence;
             return line;
         }
@@ -1722,7 +1850,11 @@ function preprocessFullContent(text, settings = {}, messageRole = 'assistant', d
         depth
     });
 
-    return { text: result.text, toolResultMap: result.state.toolResultMap || null };
+    return {
+        text: result.text,
+        toolResultMap: result.state.toolResultMap || null,
+        rawScriptMap: result.state.rawScriptMap || null,
+    };
 }
 
 function preprocessStreamTailContent(text) {
@@ -1761,7 +1893,7 @@ function shouldBypassRenderHtmlCache(text, options = {}) {
 
     // 大工具结果 HTML 含运行时 data-content-id，其完整文本由消息级 Map 持有，
     // 不能跨消息/内容 revision 复用缓存 HTML，否则按钮会引用已释放的条目。
-    if (text.includes('[[VCP调用结果信息汇总:')) return true;
+    if (text.includes('<<<[VCP_TOOL_BATCH_START:') || text.includes('[[VCP调用结果信息汇总:') || text.includes('<<<[TOOL_REQUEST]>>>')) return true;
 
     // scoped CSS 有 scopeId 与 document.head 注入副作用，第一版保守跳过。
     // 同时用大小写无关的 HTML/CSS 风险识别覆盖 <STYLE>、结构化 HTML 与内联 style 场景。
@@ -1848,21 +1980,68 @@ function renderMarkdownToHtmlUncached(text, options = {}) {
     const markedInstance = mainRendererReferences.markedInstance;
     if (!markedInstance) return escapeHtml(text);
 
+    if (!options.batchDomain && collectToolBatchRanges(text).length) {
+        let ordinal = 0;
+        return composeToolBatchHtml(splitToolBatchDomains(text), domain => {
+            const html = renderMarkdownToHtmlUncached(domain.source, {
+                ...options, batchDomain: true, resultOrdinal: ordinal,
+            });
+            ordinal += collectClosedToolResultRanges(domain.source).length;
+            return html;
+        }, mainRendererReferences.document || mainRendererReferences.chatMessagesDiv?.ownerDocument);
+    }
     const globalSettings = options.settings || mainRendererReferences.globalSettingsRef.get();
     const {
         messageRole = 'assistant',
         depth = 0
     } = options;
 
-    const { text: processedText, toolResultMap } = preprocessFullContent(text, globalSettings, messageRole, depth);
+    const { text: processedText, toolResultMap, rawScriptMap } = preprocessFullContent(text, globalSettings, messageRole, depth);
     const { text: protectedText, map: latexMap } = protectLatexBlocks(processedText);
     let html = markedInstance.parse(protectedText);
     html = restoreLatexBlocks(html, latexMap);
-    html = restoreRenderedToolResults(html, toolResultMap);
+    html = restoreRenderedToolResults(html, toolResultMap, options.resultOrdinal || 0);
+    if (rawScriptMap?.size) {
+        html = html.replace(/<!--VCP_RAW_SCRIPT_\d+-->/g, token => rawScriptMap.get(token) ?? token);
+    }
     return html;
 }
 
 function renderMarkdownToHtml(text, options = {}) {
+    if (isContextCheckpoint(options.message)) {
+        const meta = options.message.contextCompaction;
+        const fidelity = meta.fidelity;
+        const fidelityBadge = fidelity && Number.isFinite(fidelity.total) && fidelity.total > 0
+            ? ` · 标识符 ${fidelity.preserved}/${fidelity.total}${fidelity.total > fidelity.preserved ? ' ⚠' : ''}`
+            : '';
+        const continuity = meta.continuity;
+        const continuityBadge = continuity?.applicable && continuity.windows > 0
+            ? ` · 未决 ${continuity.anchors.preserved}/${continuity.anchors.total}${continuity.openIssuesDropped || continuity.anchors.preserved < continuity.anchors.total ? ' ⚠' : ''}`
+            : '';
+        const summary = `上下文智能压缩 · ${meta.sourceCount || 0} 条历史 · ${meta.diaries?.length || 0} 篇日记${fidelityBadge}${continuityBadge}`;
+        const auditLines = [];
+        if (fidelity && Number.isFinite(fidelity.total) && fidelity.total > fidelity.preserved) {
+            const samples = [
+                ...(fidelity.missing?.path || []),
+                ...(fidelity.missing?.hash || []),
+                ...(fidelity.missing?.url || []),
+            ];
+            auditLines.push(`标识符缺失 ${fidelity.total - fidelity.preserved}/${fidelity.total}：${samples.slice(0, 8).join('、')}${samples.length > 8 ? ' …' : ''}`);
+        }
+        if (continuity?.applicable && continuity.windows > 0) {
+            if (continuity.openIssuesDropped) {
+                auditLines.push(`旧快照有 ${continuity.windows} 个未决窗口，新快照未再出现未决标记（可能已解决或被丢弃）`);
+            }
+            if (continuity.anchors.total > continuity.anchors.preserved) {
+                auditLines.push(`未决项标识符未承接：${continuity.anchors.missing.slice(0, 8).join('、')}`);
+            }
+        }
+        const auditHtml = auditLines.length
+            ? `<div class="vcp-context-checkpoint-audit">${auditLines.map(line => `<div class="vcp-context-checkpoint-audit-line">${escapeHtml(line)}</div>`).join('')}</div>`
+            : '';
+        const body = escapeHtml(String(options.message.content || '')).replace(/\r\n?|\n/g, '&#10;');
+        return `<details class="vcp-context-checkpoint" data-vcp-block-type="context-checkpoint" data-vcp-preserve-children="true"><summary data-vcp-system-control="true">${escapeHtml(summary)}</summary><div class="vcp-context-checkpoint-body">${auditHtml}${body}</div></details>`;
+    }
     const markedInstance = mainRendererReferences.markedInstance;
     if (!markedInstance) return escapeHtml(text);
 
@@ -1947,7 +2126,7 @@ function findUnclosedStreamCodeFence(text) {
 function findUnclosedStreamThoughtChain(text) {
     if (
         typeof text !== 'string' ||
-        (!text.includes('[--- VCP元思考链') && !/<think(?:ing)?>/i.test(text))
+        (!text.includes('[--- VCP元思考链') && !/<(?:think(?:ing)?|thought(?:s)?)>/i.test(text))
     ) {
         return null;
     }
@@ -1981,7 +2160,7 @@ function findUnclosedStreamThoughtChain(text) {
                     /^[ \t]*\[--- VCP元思考链(?::\s*"[^"]*")?\s*---\][ \t]*$/
                 );
                 const conventionalStart = line.match(
-                    /^[ \t]*<(think(?:ing)?)>[ \t]*(.*)$/i
+                    /^[ \t]*<(think(?:ing)?|thought(?:s)?)>[ \t]*(.*)$/i
                 );
 
                 if (customStart) {
@@ -1989,7 +2168,7 @@ function findUnclosedStreamThoughtChain(text) {
                 } else if (conventionalStart) {
                     const type = conventionalStart[1].toLowerCase();
                     const trailingContent = conventionalStart[2] || '';
-                    const sameLineEndRegex = new RegExp(`<\\/${type}>[ \\t]*$`, 'i');
+                    const sameLineEndRegex = /<\/(?:think(?:ing)?|thought(?:s)?)>[ \t]*$/i;
                     if (!sameLineEndRegex.test(trailingContent)) {
                         activeThought = { startIndex: offset, type };
                     }
@@ -1997,7 +2176,7 @@ function findUnclosedStreamThoughtChain(text) {
             } else {
                 const isEnd = activeThought.type === 'custom'
                     ? /^[ \t]*\[--- 元思考链结束 ---\][ \t]*$/.test(line)
-                    : new RegExp(`<\\/${activeThought.type}>[ \\t]*$`, 'i').test(line);
+                    : /<\/(?:think(?:ing)?|thought(?:s)?)>[ \t]*$/i.test(line);
 
                 if (isEnd) {
                     activeThought = null;
@@ -2020,12 +2199,49 @@ function findUnclosedStreamThoughtChain(text) {
 }
 
 function parseStreamTailMarkdown(text) {
+    if (collectToolBatchRanges(text).length) {
+        return composeToolBatchHtml(splitToolBatchDomains(text), domain =>
+            domain.type === 'text'
+                ? parseStreamTailMarkdown(domain.source)
+                : renderMarkdownToHtmlUncached(domain.source, { batchDomain: true }),
+            mainRendererReferences.document || mainRendererReferences.chatMessagesDiv?.ownerDocument);
+    }
     const markedInstance = mainRendererReferences.markedInstance;
     if (!markedInstance) return escapeHtml(text);
 
-    const processedText = preprocessStreamTailContent(text);
+    // 工具结果优先级最高：完整工具结果先于任何流式预处理与协议扫描封存为占位符，
+    // 其内部的 DESKTOP_PUSH / TOOL_REQUEST / <think> / 围栏等不能开启流尾隔离域，
+    // 也不会被 marked 按原始 Markdown/HTML 解释。流尾只做安全的转义预览；
+    // 规范气泡由稳定区或终态完整渲染生成（避免每帧登记大内容懒加载条目）。
+    const streamToolResults = new Map();
+    const closedToolResultRanges = collectClosedToolResultRanges(text);
+    const sourceText = closedToolResultRanges.length > 0
+        ? replaceToolResultRanges(text, closedToolResultRanges, (match) => {
+            const placeholder = `<!--VCP_STREAM_TOOL_RESULT_${streamToolResults.size}-->`;
+            streamToolResults.set(placeholder, match);
+            return `\n\n${placeholder}\n\n`;
+        })
+        : text;
+    const STREAM_TOOL_RESULT_PLACEHOLDER_REGEX = /<!--VCP_STREAM_TOOL_RESULT_\d+-->/g;
+    // HTML 输出：占位符 → 转义后的封印预览。
+    const restoreToolResultHtml = (html) => streamToolResults.size === 0 ? html : html.replace(
+        STREAM_TOOL_RESULT_PLACEHOLDER_REGEX,
+        (placeholder) => {
+            const raw = streamToolResults.get(placeholder);
+            return raw === undefined
+                ? placeholder
+                : `<pre class="vcp-stream-tool-result-sealed"><code>${escapeHtml(raw)}</code></pre>`;
+        }
+    );
+    // 将要被整体转义显示的源码：占位符 → 原文，避免把占位符本身显示给用户。
+    const restoreToolResultSource = (source) => streamToolResults.size === 0 ? source : source.replace(
+        STREAM_TOOL_RESULT_PLACEHOLDER_REGEX,
+        (placeholder) => streamToolResults.get(placeholder) ?? placeholder
+    );
 
-    // 工具请求、工具结果和思维链都属于流式隔离域。按源码中最早出现的入口决定
+    const processedText = preprocessStreamTailContent(sourceText);
+
+    // 工具请求、工具结果、桌面推送和思维链都属于流式隔离域。按源码中最早出现的入口决定
     // 封印边界，禁止后续协议扫描或 Markdown 原始 HTML 解释进入其不可信载荷。
     const unclosedToolBlock = findEarliestUnclosedToolBlock(processedText);
     const unclosedThoughtChain = findUnclosedStreamThoughtChain(processedText);
@@ -2035,31 +2251,34 @@ function parseStreamTailMarkdown(text) {
 
     if (sealedBlock) {
         const prefixHtml = sealedBlock.prefix
-            ? markedInstance.parse(sealedBlock.prefix)
+            ? restoreToolResultHtml(markedInstance.parse(sealedBlock.prefix))
             : '';
         const isThoughtChain = sealedBlock === unclosedThoughtChain;
-        const sealedText = isThoughtChain ? sealedBlock.thought : sealedBlock.content;
-        const sealClass = isThoughtChain
-            ? 'vcp-stream-thought-chain-sealed'
-            : (sealedBlock.type === 'tool-result'
-                ? 'vcp-stream-tool-result-sealed'
-                : 'vcp-stream-tool-request-sealed');
+        const sealedText = restoreToolResultSource(isThoughtChain ? sealedBlock.thought : sealedBlock.content);
+        let sealClass = 'vcp-stream-tool-request-sealed';
+        if (isThoughtChain) {
+            sealClass = 'vcp-stream-thought-chain-sealed';
+        } else if (sealedBlock.type === 'tool-result') {
+            sealClass = 'vcp-stream-tool-result-sealed';
+        } else if (sealedBlock.type === 'desktop-push') {
+            sealClass = 'vcp-stream-desktop-push-sealed';
+        }
         return `${prefixHtml}<pre class="${sealClass}"><code>${escapeHtml(sealedText)}</code></pre>`;
     }
 
     const unclosedFence = findUnclosedStreamCodeFence(processedText);
 
     if (!unclosedFence) {
-        return markedInstance.parse(processedText);
+        return restoreToolResultHtml(markedInstance.parse(processedText));
     }
 
     const prefixHtml = unclosedFence.prefix
-        ? markedInstance.parse(unclosedFence.prefix)
+        ? restoreToolResultHtml(markedInstance.parse(unclosedFence.prefix))
         : '';
     const languageClass = unclosedFence.language
         ? ` language-${escapeHtml(unclosedFence.language)}`
         : '';
-    const codeLines = unclosedFence.code.replace(/\r\n?/g, '\n').split('\n');
+    const codeLines = restoreToolResultSource(unclosedFence.code).replace(/\r\n?/g, '\n').split('\n');
     const completedLineCount = Math.max(0, codeLines.length - 1);
     const lineHtml = codeLines.map((lineText, lineIndex) => {
         const escapedLine = lineText ? escapeHtml(lineText) : '&#8203;';
@@ -2101,7 +2320,7 @@ function prepareFinalTextForRender(messageId, rawText, role = 'assistant', histo
  * @param {string} fullMatch - 完整的工具结果文本（含 [[VCP调用结果信息汇总: ... VCP调用结果结束]] 标记）
  * @returns {string} 渲染后的 HTML
  */
-function renderToolResultBlock(fullMatch) {
+function renderToolResultBlock(fullMatch, ordinal = -1, deferred = true) {
     const startMarker = '[[VCP调用结果信息汇总:';
     const endMarker = 'VCP调用结果结束]]';
     const markdownFieldKeys = new Set(['返回内容', '内容', 'Result', '返回结果', 'output']);
@@ -2152,15 +2371,31 @@ function renderToolResultBlock(fullMatch) {
         else details.push({ key: currentKey, value: val });
     }
 
-    let html = `<div class="vcp-tool-result-bubble collapsible" data-vcp-block-type="tool-result" data-vcp-preserve-children="true">`;
+    // 序号 + 原文哈希用于在消息原始内容中精确定位该工具结果块（删除功能使用）。
+    const toolResultHash = hashStringFNV1a(fullMatch);
+    const isHidden = isToolResultHidden(fullMatch);
+    const previewSource = (details.find(item => markdownFieldKeys.has(item.key))?.value || otherContent.join('\n')).slice(0, 600);
+    const preview = previewSource.split('\n').map(line => line.trim()).find(line => line && !/^(```|~~~)/.test(line))?.replace(/^[#>*\s]+|[*`]/g, '').slice(0, 160) || '';
+    const rich = details.some(({ key, value }) =>
+        /^(?:可访问URL|返回内容|url|image)$/.test(key) && /^https?:\/\/[^\s]+$/i.test(value) && /\.(jpeg|jpg|png|gif|webp)([?&#]|$)/i.test(value)
+        || markdownFieldKeys.has(key) && /!\[[^\]]*\]\([^)\n]+\)/.test(value));
+    const lazyId = deferred ? registerLazyTool({ type: 'result', raw: fullMatch, ordinal, meta: { preview, rich } }) : null;
+    let html = `<div class="vcp-tool-result-bubble collapsible${isHidden ? ' vcp-tool-result-bubble--hidden' : ''}" data-vcp-block-type="tool-result" data-vcp-preserve-children="true"${lazyId ? ` data-vcp-lazy-tool-id="${lazyId}"` : ''} data-vcp-tool-result-index="${Number.isInteger(ordinal) ? ordinal : -1}" data-vcp-tool-result-hash="${toolResultHash}">`;
     html += `<div class="vcp-tool-result-header">`;
     html += `<span class="vcp-tool-result-label">VCP-ToolResult</span>`;
     html += `<span class="vcp-tool-result-name">${escapeHtml(toolName)}</span>`;
-    html += `<span class="vcp-tool-result-status">${escapeHtml(status)}</span>`;
+    html += `<span class="vcp-tool-result-status">${escapeHtml(status.replace(/[✅❌⚠⏳\uFE0F]/gu, '').trim())}</span>`;
+    if (isHidden) {
+        html += `<span class="vcp-tool-result-hidden-badge" title="当前工具结果已排除，后续对话不会注入到AI上下文中">已隐藏</span>`;
+    }
     html += `<span class="vcp-result-toggle-icon"></span>`;
+    const btnTitle = isHidden ? '当前已从上下文中隐藏（点击恢复注入）' : '当前已注入上下文（点击在上下文中隐藏）';
+    // 视觉语义：可见时为单纯睁眼图标；不可见时为带斜杠划掉的眼睛图标
+    const btnIcon = isHidden ? TOOL_RESULT_HIDE_ICON : TOOL_RESULT_SHOW_ICON;
+    html += `<button type="button" class="vcp-tool-result-delete-btn vcp-tool-result-toggle-btn${isHidden ? ' is-hidden' : ''}" data-vcp-hidden="${isHidden ? 'true' : 'false'}" title="${btnTitle}" aria-label="${btnTitle}">${btnIcon}</button>`;
     html += `</div>`;
-
     html += `<div class="vcp-tool-result-collapsible-content">`;
+    if (deferred) return html + `</div></div>`;
     html += `<div class="vcp-tool-result-details">`;
 
     details.forEach(({ key, value }) => {
@@ -2169,7 +2404,7 @@ function renderToolResultBlock(fullMatch) {
         let processedValue;
 
         if (isImageUrl && (key === '可访问URL' || key === '返回内容' || key === 'url' || key === 'image')) {
-            processedValue = `<a href="${value}" target="_blank" rel="noopener noreferrer" title="点击预览"><img src="${value}" class="vcp-tool-result-image" alt="Generated Image"></a>`;
+            processedValue = `<a href="${escapeHtml(value)}" target="_blank" rel="noopener noreferrer" title="点击预览"><img src="${escapeHtml(value)}" class="vcp-tool-result-image" alt="Generated Image"></a>`;
         } else if (isMarkdownField) {
             // 🟢 架构级修复：工具结果内容使用独立的 Markdown 渲染
             // 由于工具结果块已经从外部文本中完全隔离，这里可以安全地使用 Markdown 解析器
@@ -2242,17 +2477,202 @@ function renderToolResultBlock(fullMatch) {
  * @param {Map|null} toolResultMap - 占位符到原始工具结果文本的映射
  * @returns {string} 恢复后的 HTML
  */
-function restoreRenderedToolResults(html, toolResultMap) {
+function renderToolCallSummaryHtml(rawContent) {
+    const statuses = [
+        [/拒绝|被拒|denied|rejected|refused/i, 'rejected', '拒绝'],
+        [/失败|错误|异常|error|failed/i, 'failure', '失败'],
+        [/超时|timeout/i, 'timeout', '超时'],
+        [/成功|完成|success|succeeded|ok/i, 'success', '成功'],
+        [/取消|中止|cancel/i, 'cancelled', '取消'],
+        [/跳过|skip/i, 'skipped', '跳过'],
+    ];
+    const entries = String(rawContent || '').trim().split(/[；;。]\s*/u).map(value => value.trim()).filter(Boolean);
+    const chips = entries.map(entry => {
+        const [, key, label] = statuses.find(([pattern]) => pattern.test(entry)) || [null, 'unknown', '未知'];
+        const name = (entry.match(/^(.+?)\s*调用/u)?.[1] || entry.replace(/调用.*/u, '') || 'Tool').trim();
+        return `<span class="vcp-tool-call-summary-chip status-${key}"><span class="vcp-tool-call-summary-tool">${escapeHtml(name)}</span><span class="vcp-tool-call-summary-status">${label}</span></span>`;
+    }).join('');
+    return `<div class="vcp-tool-call-summary-bubble" data-vcp-block-type="tool-call-summary" data-vcp-preserve-children="true"><div class="vcp-tool-call-summary-header"><span class="vcp-tool-call-summary-icon">🧾</span><span class="vcp-tool-call-summary-title">本轮工具调用摘要</span></div>${chips ? `<div class="vcp-tool-call-summary-list">${chips}</div>` : '<div class="vcp-tool-call-summary-raw">无摘要内容</div>'}</div>`;
+}
+
+function renderToolBatchBody(body, ranges, firstOrdinal = 0) {
+    let cursor = 0;
+    let html = '';
+    const plain = source => {
+        let result = '';
+        let offset = 0;
+        for (const match of source.matchAll(new RegExp(TOOL_CALL_SUMMARY_REGEX.source, 'g'))) {
+            const preceding = source.slice(offset, match.index);
+            if (preceding.trim()) result += `<pre>${escapeHtml(preceding)}</pre>`;
+            result += renderToolCallSummaryHtml(match[1]);
+            offset = match.index + match[0].length;
+        }
+        const tail = source.slice(offset);
+        return result + (tail.trim() ? `<pre>${escapeHtml(tail)}</pre>` : '');
+    };
+    let ordinal = firstOrdinal;
+    for (const range of ranges) {
+        html += plain(body.slice(cursor, range.start));
+        html += renderToolResultBlock(body.slice(range.start, range.end), ordinal++);
+        cursor = range.end;
+    }
+    html += plain(body.slice(cursor));
+    return `<div data-vcp-block-type="tool-batch" data-vcp-preserve-children="true">${html}</div>`;
+}
+
+function restoreRenderedToolResults(html, toolResultMap, firstOrdinal = 0) {
     if (!toolResultMap || toolResultMap.size === 0 || typeof html !== 'string') return html;
 
+    let resultOrdinal = firstOrdinal;
     // P1-5：工具结果占位符使用 HTML 注释格式，单遍匹配即可恢复。
     // 同时兼容 marked 将注释占位符包裹成 <p><!--VCP_TOOL_RESULT_n--></p> 的情况。
     return html.replace(/<p>\s*(<!--VCP_TOOL_RESULT_(\d+)-->)\s*<\/p>|<!--VCP_TOOL_RESULT_(\d+)-->/g, (match, wrappedPlaceholder, wrappedId, bareId) => {
         const placeholder = wrappedPlaceholder || `<!--VCP_TOOL_RESULT_${bareId}-->`;
         const rawMatch = toolResultMap.get(placeholder);
         if (!rawMatch) return match;
-        return `\n\n${renderToolResultBlock(rawMatch)}\n\n`;
+        if (rawMatch.type === 'batch') {
+            const result = renderToolBatchBody(rawMatch.body, rawMatch.results, resultOrdinal);
+            resultOrdinal += rawMatch.results.length;
+            return result;
+        }
+        // 占位符 ID 按源文本中出现顺序从 0 递增，可直接作为序号。
+        const ordinal = resultOrdinal++;
+        return `\n\n${renderToolResultBlock(rawMatch, ordinal)}\n\n`;
     });
+}
+
+// 隐藏图标（Eye-Off：当前正常注入，点击后在上下文中隐藏）
+const TOOL_RESULT_HIDE_ICON = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path><line x1="1" y1="1" x2="23" y2="23"></line></svg>`;
+
+// 显示/恢复图标（Eye：当前已被隐藏，点击后恢复注入上下文）
+const TOOL_RESULT_SHOW_ICON = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>`;
+
+const TOOL_RESULT_DELETE_ICON = TOOL_RESULT_HIDE_ICON; // 兼容旧引用
+
+/**
+ * 切换工具结果的显隐状态（从上下文中隐藏或恢复）。
+ */
+function handleToolResultDeleteClick(button) {
+    const bubble = button.closest('.vcp-tool-result-bubble');
+    const messageItem = button.closest('.message-item');
+    if (!bubble || !messageItem) return;
+
+    const ordinal = Number.parseInt(bubble.dataset.vcpToolResultIndex, 10);
+    const isCurrentlyHidden = button.dataset.vcpHidden === 'true';
+    const targetHidden = !isCurrentlyHidden;
+
+    toggleToolResultVisibilityInMessage(
+        messageItem,
+        Number.isInteger(ordinal) ? ordinal : -1,
+        bubble.dataset.vcpToolResultHash || '',
+        targetHidden
+    );
+}
+
+/**
+ * 在消息原始内容中切换工具结果的隐藏状态并持久化。
+ * 隐藏后其效果与原先垃圾桶删除一致（在发给 AI 的上下文中完全剔除，节省 Token 且不干扰对话），
+ * 且具备完全无损性，用户随时可以再次点击恢复注入。
+ */
+function toggleToolResultVisibilityInMessage(messageItem, ordinal, hash, targetHidden) {
+    const notify = (text, type = 'info') => mainRendererReferences.uiHelper?.showToastNotification?.(text, type);
+    const messageId = messageItem?.dataset?.messageId;
+    if (!messageId) return false;
+
+    if (
+        messageItem.classList.contains('streaming')
+        || messageItem.classList.contains('thinking')
+        || streamManager.isMessageActive?.(messageId)
+    ) {
+        notify('消息仍在生成中，暂时无法修改工具结果状态', 'warning');
+        return false;
+    }
+
+    const history = [...mainRendererReferences.currentChatHistoryRef.get()];
+    const messageIndex = history.findIndex(m => m.id === messageId);
+    if (messageIndex === -1) {
+        notify('未在历史记录中找到该消息', 'error');
+        return false;
+    }
+
+    const message = history[messageIndex];
+    const isTextObject = !!message.content && typeof message.content === 'object' && typeof message.content.text === 'string';
+    const content = typeof message.content === 'string' ? message.content : (isTextObject ? message.content.text : null);
+    if (typeof content !== 'string') {
+        notify('消息内容格式异常，无法修改工具结果状态', 'error');
+        return false;
+    }
+
+    const matches = collectClosedToolResultRanges(content).map((range, index) => {
+        const raw = content.slice(range.start, range.end);
+        return {
+            start: range.start,
+            end: range.end,
+            ordinal: index,
+            hash: hashStringFNV1a(raw),
+            raw
+        };
+    });
+
+    let target = null;
+    const hashMatches = hash ? matches.filter(item => item.hash === hash) : [];
+    if (hashMatches.length > 0) {
+        target = hashMatches.reduce((best, cur) =>
+            Math.abs(cur.ordinal - ordinal) < Math.abs(best.ordinal - ordinal) ? cur : best);
+    } else if (ordinal >= 0 && ordinal < matches.length) {
+        target = matches[ordinal];
+    }
+
+    if (!target) {
+        notify('未能在原始内容中定位该工具结果', 'error');
+        return false;
+    }
+
+    const updatedRawBlock = setToolResultHidden(target.raw, targetHidden);
+    const newText = content.slice(0, target.start) + updatedRawBlock + content.slice(target.end);
+
+    const updatedMessage = {
+        ...message,
+        content: isTextObject ? { ...message.content, text: newText } : newText
+    };
+    history[messageIndex] = updatedMessage;
+    mainRendererReferences.currentChatHistoryRef.set(history);
+    messageItem._vcpMessageModel = updatedMessage;
+
+    const selectedItem = mainRendererReferences.currentSelectedItemRef.get();
+    const topicId = mainRendererReferences.currentTopicIdRef.get();
+    if (selectedItem?.id && topicId && mainRendererReferences.historyMutationAuthority) {
+        void mainRendererReferences.historyMutationAuthority.mutate({
+            itemId: selectedItem.id,
+            itemType: selectedItem.type,
+            topicId,
+            category: targetHidden ? 'tool-result-hide' : 'tool-result-show',
+        }, latest => {
+            const index = latest.findIndex(item => item.id === messageId);
+            if (index < 0) throw new Error('消息已删除，请刷新');
+            if (JSON.stringify(latest[index].content) !== JSON.stringify(message.content)) {
+                throw new Error('消息内容已变化，请刷新后重试');
+            }
+            latest[index] = { ...latest[index], content: updatedMessage.content };
+            return latest;
+        }).catch(error => {
+            console.error('[MessageRenderer] Failed to persist tool result visibility state:', error);
+            notify('工具结果状态已更新，但保存历史失败', 'error');
+        });
+    }
+
+    updateMessageContent(messageId, updatedMessage.content);
+    if (targetHidden) {
+        notify('已在上下文中隐藏此工具结果（不会注入给后续AI）', 'success');
+    } else {
+        notify('已恢复此工具结果，后续对话将重新包含此上下文', 'success');
+    }
+    return true;
+}
+
+// 保留旧函数名作为兼容别名
+function removeToolResultFromMessage(messageItem, ordinal, hash) {
+    return toggleToolResultVisibilityInMessage(messageItem, ordinal, hash, true);
 }
 
 /**
@@ -2322,23 +2742,36 @@ let mainRendererReferences = null;
 let contentPipeline = null;
 let contentRuntime = null;
 let rendererListenerDisposers = [];
+let toolPresentation = null;
+let chartEmbedHost = null;
 function disposeRendererListeners() {
+    chartEmbedHost?.dispose();
+    chartEmbedHost = null;
+    toolPresentation?.dispose();
+    toolPresentation = null;
     rendererListenerDisposers.splice(0).reverse().forEach(dispose => { try { dispose(); } catch (error) { console.warn('[MessageRenderer] listener dispose failed:', error); } });
 }
 function disposeRendererResources() {
     disposeRendererListeners();
+    projectForgeTopicSurface.dispose();
+    if (mainRendererReferences?.chatMessagesDiv) releaseLazyTools(mainRendererReferences.chatMessagesDiv);
+    lazyToolContents.clear();
     contentProcessor.dispose?.();
     middleClickHandler.dispose?.();
     contextMenu.dispose?.();
     imageHandler.dispose?.();
     visibilityOptimizer.destroyVisibilityOptimizer?.();
+
     for (const styleElement of ownedStyleElements) {
         styleElement.remove();
     }
     ownedStyleElements.clear();
+    scopedCssCache.clear();
+    persistedAvatarColorKeys.clear();
 }
 async function disposeRootResources(root) {
     if (!root?.querySelectorAll) return;
+    projectForgeTopicSurface.clear(root);
     invalidateRenderSession(root);
     await renderTaskOwner.dispose(root);
     root.querySelectorAll('.message-item').forEach(item => cleanupMessageDomResources(item, item.dataset?.messageId || null));
@@ -2381,6 +2814,7 @@ function cleanupScopedStylesForMessage(messageItem, messageId = null) {
     if (!messageItem && !messageId) return;
     const scopeId = messageItem?.id;
     const chatScopeId = messageItem?.getAttribute?.('data-chat-scope') || (messageId ? `vcp-${surfaceId}-chat-${messageId}` : null);
+    scopedCssCache.delete(scopeId);
     for (const styleElement of ownedStyleElements) {
         if ((styleElement.getAttribute('data-vcp-surface-id') === surfaceId)
             && ((scopeId && styleElement.getAttribute('data-vcp-scope-id') === scopeId)
@@ -2401,24 +2835,17 @@ function cleanupToolResultFullContentForRoot(root) {
 function cleanupMessageDomResources(messageItem, messageId = null) {
     if (!messageItem) return;
 
+    releaseLazyTools(messageItem);
     cleanupToolResultFullContentForRoot(messageItem);
     const contentDiv = messageItem.querySelector('.md-content');
     if (contentDiv) {
+        chartEmbedHost?.beforeReplace(contentDiv);
         imageHandler.cleanupContent?.(contentDiv);
         if (contentDiv._vcpDeferredHighlightTimer) {
             clearTimeout(contentDiv._vcpDeferredHighlightTimer);
             delete contentDiv._vcpDeferredHighlightTimer;
         }
-        if (contentDiv._vcpPretextIdleHandle) {
-            const { kind, id } = contentDiv._vcpPretextIdleHandle;
-            const ownerWindow = contentDiv.ownerDocument?.defaultView;
-            if (kind === 'idle' && typeof ownerWindow?.cancelIdleCallback === 'function') {
-                ownerWindow.cancelIdleCallback(id);
-            } else if (kind === 'timer') {
-                clearTimeout(id);
-            }
-            delete contentDiv._vcpPretextIdleHandle;
-        }
+        cancelPretextEstimate(contentDiv);
         cleanupMermaidViewers(contentDiv);
         contentProcessor.cleanupPreviewsInContent(contentDiv);
         cleanupAnimationsInContent(contentDiv);
@@ -2426,14 +2853,7 @@ function cleanupMessageDomResources(messageItem, messageId = null) {
             node._vcpAttachmentCleanup?.();
             delete node._vcpAttachmentCleanup;
         });
-        contentDiv.querySelectorAll('.vcp-audio-player').forEach(player => player._vcpAudioCleanup?.());
-        contentDiv.querySelectorAll('video, audio').forEach(media => {
-            if (media.closest('.vcp-audio-player')) return;
-            try { media.pause?.(); } catch { /* detached media may already be closed */ }
-            media.removeAttribute('src');
-            media.querySelectorAll?.('source').forEach(source => source.removeAttribute('src'));
-            try { media.load?.(); } catch { /* detached media may already be closed */ }
-        });
+        cleanupChatMedia(contentDiv);
     }
 
     cleanupScopedStylesForMessage(messageItem, messageId || messageItem.dataset?.messageId || null);
@@ -2445,6 +2865,7 @@ function cleanupMessageDomResources(messageItem, messageId = null) {
 }
 
 function removeMessageById(messageId, saveHistory = false, root = mainRendererReferences.chatMessagesDiv) {
+    projectForgeTopicSurface.remove(root, messageId);
     const item = root?.querySelector?.(`.message-item[data-message-id="${messageId}"]`);
     if (item) {
         // --- NEW: Cleanup dynamic content before removing from DOM ---
@@ -2468,21 +2889,27 @@ function removeMessageById(messageId, saveHistory = false, root = mainRendererRe
             const currentSelectedItemVal = mainRendererReferences.currentSelectedItemRef.get();
             const currentTopicIdVal = mainRendererReferences.currentTopicIdRef.get();
             if (currentSelectedItemVal.id && currentTopicIdVal) {
-                void mainRendererReferences.historyMutationAuthority?.replace({
+                void mainRendererReferences.historyMutationAuthority?.mutate({
                     itemId: currentSelectedItemVal.id,
                     itemType: currentSelectedItemVal.type,
                     topicId: currentTopicIdVal,
                     category: 'message-remove',
-                }, currentChatHistoryArray).catch(error => console.error('[MessageRenderer] history mutation failed:', error));
+                }, latest => latest.filter(message => message.id !== messageId))
+                    .catch(error => {
+                        console.error('[MessageRenderer] history mutation failed:', error);
+                        mainRendererReferences.uiHelper?.showToastNotification?.('消息删除未保存，请刷新后重试', 'error');
+                    });
+                // fork 特性：删除写盘后刷新话题列表，让消息数徽标重新统计（loadTopicMessageCount 靠 countLoaded 缓存，不重建 li 不会重算）
+                try { window.topicListManager?.loadTopicList?.(); } catch (_) {}
             }
-            // 删除写盘后刷新话题列表，让消息数徽标重新统计（loadTopicMessageCount 靠 countLoaded 缓存，不重建 li 不会重算）
-            try { window.topicListManager?.loadTopicList?.(); } catch (_) {}
         }
     }
 }
 
 function clearChat(root = mainRendererReferences.chatMessagesDiv) {
+    projectForgeTopicSurface.clear(root);
     invalidateRenderSession(root);
+    chartEmbedHost?.clear();
     mainRendererReferences.uiHelper.resetChatScrollFollow?.();
 
     // 清空聊天通常意味着用户希望释放当前渲染上下文占用；HTML 字符串缓存不持有 DOM，但这里主动释放更保守。
@@ -2490,6 +2917,7 @@ function clearChat(root = mainRendererReferences.chatMessagesDiv) {
 
     // 只清理当前视图的 DOM/渲染相关内容，不触碰底层异步流状态
     // 这样可避免切换话题时误伤同窗口内其他 agent 的后台流式聊天
+    lazyToolContents.clear();
     toolResultFullContentMap.clear();
     toolResultContentIdCounter = 0;
 
@@ -2510,6 +2938,12 @@ function clearChat(root = mainRendererReferences.chatMessagesDiv) {
 function initializeMessageRenderer(refs) {
     disposeRendererListeners();
     mainRendererReferences = createRenderDependencies(refs);
+    chartEmbedHost = createChartEmbedHost({
+        root: mainRendererReferences.chatMessagesDiv,
+        api: mainRendererReferences.electronAPI,
+    });
+    mainRendererReferences.chatMessagesDiv.setAttribute('data-vcp-projectforge-root', '');
+    projectForgeTopicSurface.replaceHistory(mainRendererReferences.chatMessagesDiv, mainRendererReferences.currentChatHistoryRef.get());
 
     contentPipeline = createContentPipeline({
         escapeHtml,
@@ -2517,10 +2951,13 @@ function initializeMessageRenderer(refs) {
         fixEmoticonUrlsInMarkdown,
         deIndentMisinterpretedCodeBlocks: contentProcessor.deIndentMisinterpretedCodeBlocks,
         deIndentHtml,
+        normalizeRenderLines: text => contentProcessor.deIndentMisinterpretedCodeBlocks(text, {
+            codeDomainsProtected: true, normalizeHtml: true,
+        }),
         deIndentToolRequestBlocks: contentProcessor.deIndentToolRequestBlocks,
         applyContentProcessors: contentProcessor.applyContentProcessors,
-        transformSpecialBlocks: (text, codeBlockMap, thoughtChainMap) =>
-            transformSpecialBlocks(text, codeBlockMap, thoughtChainMap),
+        transformSpecialBlocks: (text, codeBlockMap, thoughtChainMap, toolRequestSourceMap) =>
+            transformSpecialBlocks(text, codeBlockMap, thoughtChainMap, toolRequestSourceMap),
         ensureHtmlFenced,
         transformFlowlockBlocks: (text) => {
             if (!mainRendererReferences.flowlockProtocol || typeof mainRendererReferences.flowlockProtocol.transformForRender !== 'function') {
@@ -2528,10 +2965,12 @@ function initializeMessageRenderer(refs) {
             }
             return mainRendererReferences.flowlockProtocol.transformForRender(text);
         },
-        transformMermaidPlaceholders: createMermaidPlaceholderTransform({ escapeHtml }),
+        transformMermaidPlaceholders: text =>
+            createMermaidPlaceholderTransform({ escapeHtml })(transformChartReferences(text)),
         getToolResultRegex: () => TOOL_RESULT_REGEX,
         getToolRequestRegex: () => TOOL_REGEX,
         replaceToolRequestBlocks,
+        deferToolRequest,
         getCodeFenceRegex: () => CODE_FENCE_REGEX,
         getDesktopPushRegex: () => DESKTOP_PUSH_REGEX,
         getDesktopPushPartialRegex: () => DESKTOP_PUSH_PARTIAL_REGEX,
@@ -2562,14 +3001,67 @@ function initializeMessageRenderer(refs) {
     const scrollContainer = mainRendererReferences.chatMessagesDiv.closest('.chat-messages-container');
     visibilityOptimizer.initializeVisibilityOptimizer(scrollContainer || mainRendererReferences.chatMessagesDiv);
 
+
+    toolPresentation = createToolPresentation({
+        root: mainRendererReferences.chatMessagesDiv,
+        getLocalConfig: () => {
+            const item = mainRendererReferences.currentSelectedItemRef.get();
+            return item?.config || item;
+        },
+        getProfile: () => {
+            const appearance = mainRendererReferences.realm?.VCPAppearance;
+            return appearance?.getCurrent?.()
+                || appearance?.normalize?.(mainRendererReferences.globalSettingsRef.get().appearanceProfile, 'next');
+        }
+    });
+
     // --- Event Delegation ---
     ownRendererListener(mainRendererReferences.chatMessagesDiv, 'click', (e) => {
-        // 1. Handle collapsible tool results and thought chains
+        // 0. 工具结果删除按钮（位于 header 内，必须先于折叠逻辑处理）
+        const toolResultDeleteBtn = e.target.closest('.vcp-tool-result-delete-btn');
+        if (toolResultDeleteBtn) {
+            e.preventDefault();
+            e.stopPropagation();
+            handleToolResultDeleteClick(toolResultDeleteBtn);
+            return;
+        }
+
+        // 1. Handle collapsible tool calls, tool results and thought chains
+        const toolSummary = e.target.closest('.vcp-tool-summary');
+        if (toolSummary) {
+            const bubble = toolSummary.closest('.vcp-tool-use-bubble');
+            if (bubble) {
+                if (bubble._vcpMountTool) {
+                    const expanded = !bubble.classList.contains('expanded');
+                    bubble.classList.toggle('expanded', expanded);
+                    bubble._vcpMountTool(expanded);
+                    return;
+                }
+                const details = bubble.querySelector(':scope > .vcp-tool-details');
+                const template = bubble.querySelector(':scope > .vcp-tool-details-template');
+                const willExpand = !bubble.classList.contains('expanded');
+
+                if (willExpand) {
+                    // 真正的懒挂载：折叠态不让完整工具载荷进入活动布局树。
+                    if (details && template?.content && details.childNodes.length === 0) {
+                        details.appendChild(template.content.cloneNode(true));
+                    }
+                    bubble.classList.add('expanded');
+                } else {
+                    bubble.classList.remove('expanded');
+                    // 收起后释放活动 DOM；原始载荷仍安全保存在 inert template 中。
+                    details?.replaceChildren();
+                }
+            }
+            return;
+        }
+
         const toolHeader = e.target.closest('.vcp-tool-result-header');
         if (toolHeader) {
             const bubble = toolHeader.closest('.vcp-tool-result-bubble.collapsible');
             if (bubble) {
                 bubble.classList.toggle('expanded');
+                bubble._vcpMountTool?.(bubble.classList.contains('expanded'));
             }
             return;
         }
@@ -2629,8 +3121,11 @@ function initializeMessageRenderer(refs) {
         if (!messageItem) return;
 
         const messageId = messageItem.dataset.messageId;
+        // 历史数组可能正被 JEV 文件同步原子替换。气泡自身保存其渲染模型，
+        // 使右键交互不依赖某一瞬间的外部状态命中；历史仍是菜单修改操作的权威。
         const message = mainRendererReferences.currentChatHistoryRef.get()
-            .find(m => m.id === messageId);
+            .find(m => m.id === messageId)
+            || messageItem._vcpMessageModel;
 
         if (message && (message.role === 'assistant' || message.role === 'user')) {
             e.preventDefault();
@@ -2678,6 +3173,8 @@ function initializeMessageRenderer(refs) {
         renderMessage: renderMessage,
         startStreamingMessage: mainRendererReferences.streamStartCapability || streamManager.startStreamingMessage,
         startStream: mainRendererReferences.streamStartCapability,
+        cancelStream: mainRendererReferences.cancelStreamCapability,
+        cancelStreamAdmissionRelay: mainRendererReferences.cancelStreamAdmissionRelay,
         discardStreamingMessage: streamManager.discardStreamingMessage,
         setContentAndProcessImages: imageHandler.setContentAndProcessImages,
         processRenderedContent: wrappedProcessRenderedContent,
@@ -2721,6 +3218,15 @@ function initializeMessageRenderer(refs) {
         runTextHighlights: contentProcessor.highlightAllPatternsInMessage,
         preprocessFullContent: preprocessFullContent,
         processAssistantScopedHtmlContent,
+        observeStreamSource: (content, messageItem) => {
+            const root = messageItem.closest('[data-vcp-projectforge-root]') || mainRendererReferences.chatMessagesDiv;
+            projectForgeTopicSurface.observe(root, { id: messageItem.dataset.messageId, role: 'assistant', content });
+        },
+        updateStreamScopedCss: (chunks, scopeId, messageItem) => {
+            const css = chunks.filter(Boolean).join('\n');
+            if (css) processAndInjectScopedCss('', scopeId, { scopedCssOverride: css, messageItem });
+            else removeOwnedMessageScopeStyle(scopeId);
+        },
         findToolRequestEnd: (text, startIndex) => findToolRequestEnd(text, startIndex),
         removeSpeakerTags: contentProcessor.removeSpeakerTags,
         ensureNewlineAfterCodeBlock: contentProcessor.ensureNewlineAfterCodeBlock,
@@ -3000,7 +3506,11 @@ function enhanceAudioPlayers(container) {
         let progressAnimationFrame = null;
         const stopSmoothProgress = () => {
             if (progressAnimationFrame !== null) {
-                ownerDocument.defaultView?.cancelAnimationFrame?.(progressAnimationFrame);
+                if (ownerDocument.defaultView?.cancelAnimationFrame) {
+                    ownerDocument.defaultView.cancelAnimationFrame(progressAnimationFrame);
+                } else {
+                    ownerDocument.defaultView?.clearTimeout?.(progressAnimationFrame);
+                }
                 progressAnimationFrame = null;
             }
         };
@@ -3221,7 +3731,21 @@ async function renderAttachments(message, contentDiv) {
                 iconSpan.innerHTML = fileVisual.iconMarkup;
                 const nameSpan = ownerDocument.createElement('span');
                 nameSpan.className = 'message-attachment-file-name';
-                nameSpan.textContent = att.name;
+                let displayName = att.name;
+                const pdfMeta = att.pdfMeta || att._fileManagerData?.pdfMeta;
+                const isPdf = fileVisual.kind === 'pdf' || /\.pdf$/i.test(att.name || '');
+                const hasImageFrames = (Array.isArray(att.imageFrames) && att.imageFrames.length > 0)
+                    || (Array.isArray(att._fileManagerData?.imageFrames) && att._fileManagerData.imageFrames.length > 0);
+                const isScannedPdf = isPdf && (pdfMeta?.isScanned === true || hasImageFrames);
+
+                if (isScannedPdf) {
+                    const pages = pdfMeta?.totalPages || att.imageFrames?.length || att._fileManagerData?.imageFrames?.length;
+                    displayName += pages ? ` [扫描件·${pages}页]` : ` [扫描件]`;
+                    attachmentElement.title = `点击打开文件: ${att.name} (扫描版·已提供多模态图像)`;
+                } else if (isPdf && pdfMeta?.totalPages) {
+                    displayName += ` [${pdfMeta.totalPages}页]`;
+                }
+                nameSpan.textContent = displayName;
                 attachmentElement.appendChild(iconSpan);
                 attachmentElement.appendChild(nameSpan);
             }
@@ -3257,13 +3781,13 @@ async function renderPostProcessedHtml(contentDiv, rawHtml, options = {}) {
     const renderRevision = replacesContent
         ? (Number(contentDiv._vcpRenderRevision) || 0) + 1
         : (Number(contentDiv._vcpRenderRevision) || 0);
-    if (replacesContent) contentDiv._vcpRenderRevision = renderRevision;
+    contentDiv._vcpRenderRevision = renderRevision;
 
     const {
         messageId = null,
         message = null,
         settings = mainRendererReferences.globalSettingsRef.get(),
-        renderSessionId = getActiveRenderSessionId(),
+        renderSessionId = getActiveRenderSessionId(contentDiv.closest?.('[data-vcp-projectforge-root]')),
         runHeavy = true,
         includeAttachments = true,
         deferHighlights = true,
@@ -3281,8 +3805,12 @@ async function renderPostProcessedHtml(contentDiv, rawHtml, options = {}) {
     };
 
     if (typeof rawHtml === 'string') {
+        chartEmbedHost?.beforeReplace(contentDiv);
+        toolPresentation?.capture(contentDiv);
         // 替换 innerHTML 前必须释放旧子树上的预览 iframe、window message 监听器、
         // 动画/WebGL 资源及大工具结果完整文本。
+        releaseLazyTools(contentDiv, rawHtml);
+        cleanupChatMedia(contentDiv);
         cleanupToolResultFullContentForRoot(contentDiv);
         contentProcessor.cleanupPreviewsInContent(contentDiv);
         cleanupAnimationsInContent(contentDiv);
@@ -3293,18 +3821,31 @@ async function renderPostProcessedHtml(contentDiv, rawHtml, options = {}) {
 
     if (includeAttachments && message) {
         const existingAttachments = contentDiv.querySelector('.message-attachments');
-        if (existingAttachments) existingAttachments.remove();
+        if (existingAttachments) {
+            cleanupChatMedia(existingAttachments);
+            existingAttachments.querySelectorAll('*').forEach(node => {
+                node._vcpAttachmentCleanup?.();
+                delete node._vcpAttachmentCleanup;
+            });
+            existingAttachments.remove();
+        }
         await renderAttachments(message, contentDiv);
         // 不在旧任务中扫描删除附件：同一节点可能已被新 revision 重新挂载。
         // 新渲染开始时的统一 DOM 资源清理负责释放旧附件。
         if (!isStillValid()) return;
+        contentDiv.dataset.vcpAttachmentsProcessed = 'true';
     }
 
     if (!isStillValid()) return;
 
+    bindLazyTools(contentDiv);
+    toolPresentation?.apply(contentDiv);
+
     // 原生 audio 负责媒体播放，自定义控件层负责一致的主题与交互。
     // 放在附件渲染之后，可同时覆盖 Markdown HTML 音频和消息附件音频。
     enhanceAudioPlayers(contentDiv);
+
+    chartEmbedHost?.scan(contentDiv, { auto: processScripts });
 
     if (!runHeavy) {
         if (messageItem) {
@@ -3365,6 +3906,8 @@ async function renderMessage(message, isInitialLoad = false, appendToDom = true,
     // console.debug('[MessageRenderer renderMessage] Received message:', JSON.parse(JSON.stringify(message)));
     const { chatMessagesDiv, electronAPI, markedInstance, uiHelper } = mainRendererReferences;
     const renderRoot = renderContext.root || chatMessagesDiv;
+    renderRoot.setAttribute('data-vcp-projectforge-root', '');
+    projectForgeTopicSurface.observe(renderRoot, message);
     const globalSettings = mainRendererReferences.globalSettingsRef.get();
     const currentSelectedItem = mainRendererReferences.currentSelectedItemRef.get();
     const currentChatHistory = mainRendererReferences.currentChatHistoryRef.get();
@@ -3392,6 +3935,9 @@ async function renderMessage(message, isInitialLoad = false, appendToDom = true,
         currentSelectedItem,
         { document: mainRendererReferences.document, window: mainRendererReferences.window }
     );
+    // DOM 气泡拥有只用于交互解析的消息快照。JEV 的历史同步可能在右键事件
+    // 到达时正处于替换窗口，不能因此让一个仍可见的气泡失去上下文菜单。
+    messageItem._vcpMessageModel = message;
     messageItem.dataset.vcpInitialLoad = isInitialLoad ? 'true' : 'false';
 
     // --- NEW: Scoped CSS Implementation ---
@@ -3426,26 +3972,95 @@ async function renderMessage(message, isInitialLoad = false, appendToDom = true,
         shouldApplyColorToName = true;
     } else if (message.role === 'assistant') {
         if (message.isGroupMessage) {
-            avatarColorToUse = message.avatarColor;
-            avatarUrlToUse = message.avatarUrl;
-            // 群组消息中的Agent，获取其自定义颜色
-            if (message.agentId) {
-                const agentConfig = currentSelectedItem?.config?.agents?.find(a => a.id === message.agentId);
-                if (agentConfig) {
-                    useThemeColors = agentConfig.useThemeColorsInChat || false;
-                    if (!useThemeColors) {
-                        customBorderColor = agentConfig.avatarBorderColor;
-                        customNameColor = agentConfig.nameTextColor;
-                    }
+            avatarColorToUse = message.avatarColor || null;
+            avatarUrlToUse = message.avatarUrl || null;
+
+            // 群组消息中的 Agent：从全局已加载列表或兼容配置中动态解析真实头像、计算主色与自定义边框/名称色
+            const ownerWindow = mainRendererReferences.window || mainRendererReferences.document?.defaultView;
+            const loadedItems = typeof ownerWindow?.itemListManager?.getLoadedItems === 'function'
+                ? ownerWindow.itemListManager.getLoadedItems()
+                : (typeof window !== 'undefined' && typeof window.itemListManager?.getLoadedItems === 'function'
+                    ? window.itemListManager.getLoadedItems()
+                    : []);
+            const senderLower = message.name ? String(message.name).toLowerCase() : '';
+            const matchedItem = loadedItems.find(it => {
+                if (!it || it.type !== 'agent') return false;
+                if (message.agentId && it.id === message.agentId) return true;
+                return !message.agentId && senderLower && String(it.name || '').toLowerCase() === senderLower;
+            });
+            const agentConfig = matchedItem?.config
+                || matchedItem
+                || currentSelectedItem?.config?.agents?.find(a => a.id === message.agentId)
+                || null;
+
+            const isMissingOrGroupAvatar = !avatarUrlToUse
+                || avatarUrlToUse === 'assets/default_avatar.png'
+                || (currentSelectedItem?.avatarUrl && avatarUrlToUse === currentSelectedItem.avatarUrl);
+            if (isMissingOrGroupAvatar && matchedItem?.avatarUrl) {
+                avatarUrlToUse = matchedItem.avatarUrl;
+                if (avatarImg) {
+                    avatarImg.src = avatarUrlToUse;
+                }
+            }
+            if (!avatarColorToUse && matchedItem) {
+                avatarColorToUse = matchedItem.avatarColor
+                    || matchedItem.avatarCalculatedColor
+                    || matchedItem.config?.avatarCalculatedColor
+                    || matchedItem.config?.avatarColor
+                    || null;
+            }
+            if (agentConfig) {
+                useThemeColors = agentConfig.useThemeColorsInChat || false;
+                if (!useThemeColors) {
+                    customBorderColor = agentConfig.avatarBorderColor || null;
+                    customNameColor = agentConfig.nameTextColor || null;
                 }
             }
         } else if (currentSelectedItem) {
-            avatarColorToUse = currentSelectedItem.config?.avatarCalculatedColor
-                || currentSelectedItem.avatarCalculatedColor
-                || currentSelectedItem.config?.avatarColor
-                || currentSelectedItem.avatarColor
-                || message.avatarColor;
-            avatarUrlToUse = message.avatarUrl || currentSelectedItem.avatarUrl;
+            const hostName = currentSelectedItem.name || currentSelectedItem.config?.name || '';
+            const senderName = message.name || message._metadata?.sender_name || '';
+            const isCrossAgentMessage = message._metadata?.isPluginReply === true
+                || (Boolean(message.agentId) && message.agentId !== currentSelectedItem.id)
+                || (Boolean(senderName) && Boolean(hostName) && senderName !== hostName);
+
+            if (isCrossAgentMessage) {
+                // 跨 Agent 发言：基础采用消息自带的属性
+                avatarColorToUse = message.avatarColor || null;
+                avatarUrlToUse = message.avatarUrl || null;
+
+                // 历史旧错/空头像动态自愈机制 (三级降级防线)
+                const isBadAvatar = !avatarUrlToUse || (typeof avatarUrlToUse === 'string' && avatarUrlToUse.includes(currentSelectedItem.id));
+                if (isBadAvatar && senderName && senderName !== hostName) {
+                    const senderLower = senderName.toLowerCase();
+                    // 防线 1: 从 window.itemListManager 的缓存快照自愈查表 (三级匹配: 精确 > 前缀 > 双向包含)
+                    const loadedItems = typeof window !== 'undefined' && window.itemListManager?.getLoadedItems
+                        ? window.itemListManager.getLoadedItems()
+                        : [];
+
+                    const matchedItem = loadedItems.find(it => {
+                        if (it.type !== 'agent' || !it.name) return false;
+                        const itLower = it.name.toLowerCase();
+                        return message.agentId && message.agentId !== currentSelectedItem.id
+                            ? it.id === message.agentId
+                            : itLower === senderLower;
+                    });
+
+                    if (matchedItem && matchedItem.avatarUrl) {
+                        avatarUrlToUse = matchedItem.avatarUrl;
+                        avatarColorToUse = matchedItem.avatarColor || matchedItem.avatarCalculatedColor || avatarColorToUse;
+                    }
+                }
+
+                // 无法解析的发送者保留中性占位，绝不冒用话题主人的头像。
+                avatarColorToUse ||= 'rgb(96,106,116)';
+            } else {
+                avatarColorToUse = currentSelectedItem.config?.avatarCalculatedColor
+                    || currentSelectedItem.avatarCalculatedColor
+                    || currentSelectedItem.config?.avatarColor
+                    || currentSelectedItem.avatarColor
+                    || message.avatarColor;
+                avatarUrlToUse = message.avatarUrl || currentSelectedItem.avatarUrl;
+            }
 
             // 非群组消息，获取当前Agent的设置
             const agentConfig = currentSelectedItem.config || currentSelectedItem;
@@ -3530,6 +4145,7 @@ async function renderMessage(message, isInitialLoad = false, appendToDom = true,
         // --- 正则规则应用结束 ---
 
         let rawHtml = renderMarkdownToHtml(textToRender, {
+            message,
             settings: globalSettings,
             messageRole: message.role,
             depth
@@ -3540,26 +4156,32 @@ async function renderMessage(message, isInitialLoad = false, appendToDom = true,
         rawHtml = rawHtml.replace(/viewBox="0 "/g, 'viewBox="0 0 24 24"');
 
         // Synchronously set the base HTML content
-        const finalHtml = rawHtml;
-        contentDiv.innerHTML = finalHtml;
+        imageHandler.setContentAndProcessImages(contentDiv, rawHtml, message.id);
+        contentDiv._vcpRenderRevision = 1;
+        bindLazyTools(contentDiv);
 
-        // [Pretext集成] 延后填充文本高度缓存，避免阻塞首屏与批量历史渲染
-        scheduleMessagePretextEstimate(message.id, textToRender, chatMessagesDiv);
+        // [Pretext集成] 延后填充文本高度缓存，避免阻塞首屏与批量历史渲染。
+        // 必须传入当前消息自己的内容节点；传聊天根会令 querySelector 始终命中
+        // 第一条 .md-content，导致所有消息争用同一个 idle handle。
+        scheduleMessagePretextEstimate(message.id, textToRender, contentDiv);
 
+        const initialRevision = contentDiv._vcpRenderRevision;
         // Define the post-processing logic as a function.
         // This allows us to control WHEN it gets executed.
         const runPostRenderProcessing = async (postOptions = {}) => {
-            if (!isRenderSessionActive(renderSessionId) || !messageItem.isConnected || !contentDiv.isConnected) {
+            if (!isRenderSessionActive(renderSessionId) || !messageItem.isConnected || !contentDiv.isConnected
+                || contentDiv._vcpRenderRevision !== initialRevision
+                || isActiveStreamRequest) {
                 return;
             }
 
-            return renderPostProcessedHtml(contentDiv, finalHtml, {
+            return renderPostProcessedHtml(contentDiv, null, {
                 messageId: message.id,
                 message,
                 settings: globalSettings,
                 renderSessionId,
                 runHeavy: postOptions.runHeavy !== false,
-                includeAttachments: true
+                includeAttachments: contentDiv.dataset.vcpAttachmentsProcessed !== 'true'
             });
         };
 
@@ -3627,9 +4249,17 @@ async function renderMessage(message, isInitialLoad = false, appendToDom = true,
             avatarImg.style.borderColor = customBorderColor;
             avatarImg.style.borderWidth = '2px';
             avatarImg.style.borderStyle = 'solid';
+            if (customNameColor && senderNameDiv) {
+                senderNameDiv.style.color = customNameColor;
+            }
         } else if (avatarColorToUse) {
             // 没有自定义颜色或禁用时，使用计算的颜色
             applyColorToElements(avatarColorToUse);
+            if (customNameColor && senderNameDiv) {
+                senderNameDiv.style.color = customNameColor;
+            }
+        } else if (customNameColor && senderNameDiv) {
+            senderNameDiv.style.color = customNameColor;
         } else if (avatarUrlToUse && !avatarUrlToUse.includes('default_')) { // No persisted color, try to extract
             // 🟢 Non-blocking color calculation
             // Immediately apply a default border, which will be overridden if color extraction succeeds.
@@ -3651,19 +4281,23 @@ async function renderMessage(message, isInitialLoad = false, appendToDom = true,
                     let typeToSave, idToSaveFor;
                     if (message.role === 'user') {
                         typeToSave = 'user'; idToSaveFor = 'user_global';
-                    } else if (message.isGroupMessage && message.agentId) {
+                    } else if (message.agentId) {
                         typeToSave = 'agent'; idToSaveFor = message.agentId;
                     } else if (currentSelectedItem && currentSelectedItem.type === 'agent') {
                         typeToSave = 'agent'; idToSaveFor = currentSelectedItem.id;
                     }
 
-                    if (typeToSave && idToSaveFor) {
+                    const persistKey = `${typeToSave}:${idToSaveFor}:${avatarUrlToUse}:${dominantColor}`;
+                    if (typeToSave && idToSaveFor && !persistedAvatarColorKeys.has(persistKey)) {
+                        persistedAvatarColorKeys.add(persistKey);
                         electronAPI.saveAvatarColor({ type: typeToSave, id: idToSaveFor, color: dominantColor })
                             .then(result => {
                                 if (result.success) {
                                     if (typeToSave === 'user') {
-                                        mainRendererReferences.globalSettingsRef.set({ ...globalSettings, userAvatarCalculatedColor: dominantColor });
-                                    } else if (typeToSave === 'agent' && idToSaveFor === currentSelectedItem.id) {
+                                        const latestSettings = mainRendererReferences.globalSettingsRef.get();
+                                        if (latestSettings.userAvatarUrl !== avatarUrlToUse) return;
+                                        mainRendererReferences.globalSettingsRef.set({ ...latestSettings, userAvatarCalculatedColor: dominantColor });
+                                    } else if (typeToSave === 'agent') {
                                         const liveSelectedItem = mainRendererReferences.currentSelectedItemRef.get();
                                         if (liveSelectedItem?.id !== idToSaveFor || liveSelectedItem.type !== 'agent') return;
                                         const nextSelectedItem = liveSelectedItem.config
@@ -3671,7 +4305,12 @@ async function renderMessage(message, isInitialLoad = false, appendToDom = true,
                                             : { ...liveSelectedItem, avatarCalculatedColor: dominantColor };
                                         mainRendererReferences.currentSelectedItemRef.set(nextSelectedItem);
                                     }
+                                } else {
+                                    persistedAvatarColorKeys.delete(persistKey);
                                 }
+                            }).catch(error => {
+                                persistedAvatarColorKeys.delete(persistKey);
+                                console.warn('[Color] Failed to persist avatar color:', error);
                             });
                     }
                 }
@@ -3709,7 +4348,7 @@ async function renderMessage(message, isInitialLoad = false, appendToDom = true,
                 console.debug(`[DEBUG] Applying chat CSS to message ${message.id}:`, chatCss);
 
                 // 为此消息创建唯一的scope ID
-                const chatScopeId = `vcp-${surfaceId}-chat-${message.id}`;
+                const chatScopeId = `vcp-${surfaceId}-chat-${message.id}-${messageItem.id}`;
                 messageItem.setAttribute('data-chat-scope', chatScopeId);
 
                 // 检查是否已存在相同的style标签
@@ -3836,6 +4475,8 @@ async function renderFullMessage(messageId, fullContent, agentName, agentId, opt
         console.debug(`[renderFullMessage] No DOM element for ${messageId}. History updated, UI skipped.`);
         return; // No UI to update, but history is now consistent.
     }
+    const projectedMessage = currentChatHistoryArray.find(msg => msg.id === messageId);
+    if (projectedMessage) messageItem._vcpMessageModel = projectedMessage;
 
     messageItem.classList.remove('thinking', 'streaming');
     mainRendererReferences.messageCommands.updateSendButtonState?.();
@@ -3889,7 +4530,7 @@ async function renderFullMessage(messageId, fullContent, agentName, agentId, opt
         messageId,
         message: messageFromHistoryForRegex ? { ...messageFromHistoryForRegex, content: fullContent } : null,
         settings: globalSettings,
-        renderSessionId: null,
+        renderSessionId: getActiveRenderSessionId(chatMessagesDiv),
         runHeavy: true,
         includeAttachments: !!messageFromHistoryForRegex
     });
@@ -3897,37 +4538,78 @@ async function renderFullMessage(messageId, fullContent, agentName, agentId, opt
     mainRendererReferences.uiHelper.scrollToBottom();
 }
 
-function scheduleMessagePretextEstimate(messageId, text, container) {
+function scheduleMessagePretextEstimate(messageId, text, contentDiv) {
     if (!mainRendererReferences.pretextBridge || !mainRendererReferences.pretextBridge.isReady() || !messageId || !text) return;
+    if (isContextCheckpoint(mainRendererReferences.currentChatHistoryRef.get().find(message => message.id === messageId))) return;
+
+    /*
+     * Pretext 只能估算纯文本换行，无法复现 ToolUse 折叠态、角色分隔器、
+     * 图片、表格和任意 HTML 的真实 DOM 高度。把这类结果写进墓碑缓存，
+     * 会在 content-visibility 切换时以错误高度替换真实消息，反而造成跳动。
+     * 结构化消息由 visibilityOptimizer 的实测高度路径负责。
+     */
+    const containsStructuredLayout =
+        /<<<\[(?:TOOL_REQUEST|ROLE_DIVIDE_|END_ROLE_DIVIDE_|DESKTOP_PUSH)|\[\[VCP调用结果信息汇总:|<\s*(?:img|table|audio|video|canvas|svg|iframe|style|script)\b|```|!\[[^\]]*\]\(/i.test(text);
+    if (containsStructuredLayout) return;
 
     const run = () => {
         try {
-            const containerWidth = container ? container.clientWidth : 800;
-        mainRendererReferences.pretextBridge.estimateHeight(messageId, text, 'body', containerWidth);
+            const messageItem = contentDiv?.closest?.('.message-item');
+            const widthSource = contentDiv || messageItem?.parentElement;
+            const containerWidth = widthSource?.clientWidth || 800;
+            mainRendererReferences.pretextBridge.estimateHeight(messageId, text, 'body', containerWidth);
         } catch (e) {
             // Pretext 失败不影响正常渲染
         }
     };
 
-    const contentDiv = container?.closest?.('.md-content') || container?.querySelector?.('.md-content') || null;
-    if (contentDiv?._vcpPretextIdleHandle) {
-        const previous = contentDiv._vcpPretextIdleHandle;
-        const ownerWindow = contentDiv.ownerDocument?.defaultView;
-        if (previous.kind === 'idle' && typeof ownerWindow?.cancelIdleCallback === 'function') ownerWindow.cancelIdleCallback(previous.id);
-        else if (previous.kind === 'timer') clearTimeout(previous.id);
-    }
-    const wrappedRun = () => {
-        if (contentDiv) delete contentDiv._vcpPretextIdleHandle;
-        run();
-    };
     const ownerWindow = contentDiv?.ownerDocument?.defaultView;
-    if (typeof ownerWindow?.requestIdleCallback === 'function') {
-        const id = ownerWindow.requestIdleCallback(wrappedRun, { timeout: 300 });
-        if (contentDiv) contentDiv._vcpPretextIdleHandle = { kind: 'idle', id };
-    } else {
-        const id = ownerWindow?.setTimeout?.(wrappedRun, 0) || setTimeout(wrappedRun, 0);
-        if (contentDiv) contentDiv._vcpPretextIdleHandle = { kind: 'timer', id };
+    enqueuePretextEstimate(ownerWindow, contentDiv || messageId, run);
+}
+
+/*
+ * 每条消息各占一个 requestIdleCallback 时，40 条历史就是 40 个排在前面的回调，
+ * 历史分批插入的 idle 回调只能等它们逐个跑完（每个还要读一次 clientWidth 触发布局），
+ * 大话题打开因此慢约 0.4s。这里每个窗口只挂一个 idle 回调，按 deadline 分片消费队列，
+ * 没做完就重新排队，让已经排着的分批插入先执行。同一节点重复渲染时覆盖旧任务。
+ */
+const pretextEstimateQueues = new WeakMap();
+
+function getPretextQueueOwner(ownerWindow) {
+    return typeof ownerWindow?.requestIdleCallback === 'function' ? ownerWindow : globalThis;
+}
+
+function enqueuePretextEstimate(ownerWindow, key, run) {
+    const queueOwner = getPretextQueueOwner(ownerWindow);
+    let state = pretextEstimateQueues.get(queueOwner);
+    if (!state) {
+        state = { jobs: new Map(), scheduled: false };
+        pretextEstimateQueues.set(queueOwner, state);
     }
+    state.jobs.delete(key);
+    state.jobs.set(key, run);
+    if (state.scheduled) return;
+
+    const schedule = () => {
+        state.scheduled = true;
+        if (queueOwner !== globalThis) queueOwner.requestIdleCallback(drain, { timeout: 300 });
+        else setTimeout(drain, 0);
+    };
+    const drain = (deadline) => {
+        state.scheduled = false;
+        for (const [jobKey, job] of state.jobs) {
+            state.jobs.delete(jobKey);
+            job();
+            if (!deadline || deadline.didTimeout || deadline.timeRemaining() <= 1) break;
+        }
+        if (state.jobs.size > 0) schedule();
+    };
+    schedule();
+}
+
+function cancelPretextEstimate(contentDiv) {
+    const queueOwner = getPretextQueueOwner(contentDiv?.ownerDocument?.defaultView);
+    pretextEstimateQueues.get(queueOwner)?.jobs.delete(contentDiv);
 }
 
 async function renderFullMessageProjection(messageId, fullContent, agentName, agentId, root = mainRendererReferences.chatMessagesDiv) {
@@ -3973,6 +4655,7 @@ function updateMessageContent(messageId, newContent) {
     }
 
     const rawHtml = renderMarkdownToHtml(textToRender, {
+        message: messageInHistory,
         settings: globalSettings,
         messageRole: messageInHistory?.role || 'assistant',
         depth: depthForUpdate
@@ -3984,7 +4667,7 @@ function updateMessageContent(messageId, newContent) {
         messageId,
         message: messageInHistory ? { ...messageInHistory, content: newContent } : null,
         settings: globalSettings,
-        renderSessionId: null,
+        renderSessionId: getActiveRenderSessionId(contentDiv.closest('[data-vcp-projectforge-root]')),
         runHeavy: true,
         includeAttachments: !!messageInHistory
     }).catch(error => {
@@ -4030,7 +4713,10 @@ function prepareUserMessageText(text) {
  * @param {number} options.batchDelay - Delay between batches in ms (default: 100)
  */
 async function renderHistory(history, options = {}) {
-    const renderSessionId = invalidateRenderSession(options.root || mainRendererReferences.chatMessagesDiv);
+    const renderRoot = options.root || mainRendererReferences.chatMessagesDiv;
+    renderRoot.setAttribute('data-vcp-projectforge-root', '');
+    projectForgeTopicSurface.replaceHistory(renderRoot, history || []);
+    const renderSessionId = invalidateRenderSession(renderRoot);
     mainRendererReferences.uiHelper.resetChatScrollFollow?.();
 
     const {
@@ -4112,7 +4798,7 @@ function processDeferredMessageElement(el, renderSessionId, renderContext = {}) 
 }
 
 /**
- * 批6-A：相邻两条消息跨天时生成日期分隔条。
+ * 批6-A fork 特性：相邻两条消息跨天时生成日期分隔条。
  * 仅当至少一条是主动消息（proactive）时才插入——不改变普通会话的观感，
  * 只在悄悄话（或混入主动消息的）对话里提供时间锚点。先例：topic-timestamp-bubble。
  * @param {Message} prevMessage
@@ -4159,7 +4845,7 @@ async function renderMessageBatch(messages, scrollToBottom = false, renderSessio
 
     if (!isRenderSessionActive(renderSessionId)) return;
 
-    // 一次性添加到 fragment（批6-A：相邻消息跨天时插入日期分隔条，先例 topic-timestamp-bubble）
+    // 一次性添加到 fragment（fork 特性批6-A：相邻消息跨天时插入日期分隔条，先例 topic-timestamp-bubble）
     messageElements.forEach((el, idx) => {
         if (idx > 0) {
             const divider = createProactiveDivider(renderRoot.ownerDocument, renderedMessages[idx - 1], renderedMessages[idx]);
@@ -4176,11 +4862,15 @@ async function renderMessageBatch(messages, scrollToBottom = false, renderSessio
             // 不能只删除 fragment 中的历史快照，否则实时节点会留在旧位置并被
             // 随后追加的历史消息压到顶部。把实时节点移动到快照槽位，才能同时
             // 保持唯一身份和 history 数组定义的最终楼层。
-            messageElements.forEach(el => {
+            messageElements.forEach((el, index) => {
                 const messageId = el.dataset?.messageId;
                 if (!messageId) return;
                 const mounted = renderRoot.querySelector(`.message-item[data-message-id="${messageId}"]`);
-                if (mounted && mounted !== el) el.replaceWith(mounted);
+                if (mounted && mounted !== el) {
+                    cleanupMessageDomResources(el);
+                    el.replaceWith(mounted);
+                    messageElements[index] = mounted;
+                }
             });
 
             // Step 1: Append all elements to the DOM at once.
@@ -4238,11 +4928,15 @@ async function renderOlderMessagesInBatches(olderMessages, batchSize, batchDelay
 
                 // idle 等待期间流式恢复可能已建立同 ID 节点。用实时节点替换
                 // fragment 中的快照槽位，使节点随该批次进入准确的历史位置。
-                elementsForProcessing.forEach(el => {
+                elementsForProcessing.forEach((el, index) => {
                     const messageId = el.dataset?.messageId;
                     if (!messageId) return;
                     const mounted = renderRoot.querySelector(`.message-item[data-message-id="${messageId}"]`);
-                    if (mounted && mounted !== el) el.replaceWith(mounted);
+                    if (mounted && mounted !== el) {
+                        cleanupMessageDomResources(el);
+                        el.replaceWith(mounted);
+                        elementsForProcessing[index] = mounted;
+                    }
                 });
 
                 let insertPoint = renderRoot.firstChild;
@@ -4307,11 +5001,15 @@ async function renderHistoryLegacy(history, renderSessionId = null, renderContex
 
             // 构建 fragment 后到本帧挂载前，活动流补建可能已经恢复同 ID 节点。
             // 将实时节点移入对应快照槽位，避免它停留在历史队列顶部。
-            allMessageElements.forEach(el => {
+            allMessageElements.forEach((el, index) => {
                 const messageId = el.dataset?.messageId;
                 if (!messageId) return;
                 const mounted = renderRoot.querySelector(`.message-item[data-message-id="${messageId}"]`);
-                if (mounted && mounted !== el) el.replaceWith(mounted);
+                if (mounted && mounted !== el) {
+                    cleanupMessageDomResources(el);
+                    el.replaceWith(mounted);
+                    allMessageElements[index] = mounted;
+                }
             });
 
             // Step 1: Append all elements to the DOM.
@@ -4371,6 +5069,7 @@ const messageRenderer = {
     disposeRendererResources,
     disposeRootResources,
     createDomRenderer: (root = mainRendererReferences.chatMessagesDiv) => createChatDomRenderer({ root, renderer: messageRenderer }),
+    getLazyToolStats: () => ({ entries: lazyToolContents.size }),
     getRenderHtmlCacheStats: () => ({
         entries: renderHtmlCache.size,
         bytes: renderHtmlCacheBytes,

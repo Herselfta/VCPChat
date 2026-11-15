@@ -1,5 +1,6 @@
 // modules/renderer/contentProcessor.js
 import * as cssTree from '../../node_modules/css-tree/dist/csstree.esm.js';
+import { replaceMarkdownCodeDomains } from './markdownCodeDomainScanner.js';
 
 /** Creates one rendered-content interaction owner for one MessageRenderer instance. */
 export function createContentProcessor() {
@@ -8,8 +9,10 @@ let mainRefs = {};
 function scheduleOwnedTimeout(owner, callback, delay) {
     if (!owner) return setTimeout(callback, delay);
     if (!owner._vcpOwnedTimeouts) owner._vcpOwnedTimeouts = new Set();
+    owner.setAttribute?.('data-vcp-has-timeout', 'true');
     const timerId = setTimeout(() => {
         owner._vcpOwnedTimeouts?.delete(timerId);
+        if (!owner._vcpOwnedTimeouts?.size) owner.removeAttribute?.('data-vcp-has-timeout');
         callback();
     }, delay);
     owner._vcpOwnedTimeouts.add(timerId);
@@ -21,6 +24,7 @@ function clearOwnedTimeouts(owner) {
     for (const timerId of owner._vcpOwnedTimeouts) clearTimeout(timerId);
     owner._vcpOwnedTimeouts.clear();
     delete owner._vcpOwnedTimeouts;
+    owner.removeAttribute?.('data-vcp-has-timeout');
 }
 
 /**
@@ -179,8 +183,9 @@ function processStartEndMarkers(text) {
  */
 function ensureNewlineAfterCodeBlock(text) {
     if (typeof text !== 'string') return text;
-    // Replace ``` (possibly with leading spaces) not followed by \n or \r\n with the same ``` (and spaces) followed by \n
-    return text.replace(/^(\s*```)(?![\r\n])/gm, '$1\n');
+    // 仅当代码围栏标记后在同一行紧随实际代码内容时，才将代码移至下一行（如 ```html <div>）
+    // 绝不能在 ``` 与语言标记之间（如 ```html）插入多余换行，避免围栏被切断
+    return text.replace(/^([ \t]{0,3}(?:`{3,}|~{3,})[^\S\r\n]*\w*)[^\S\r\n]+(\S.*)$/gm, '$1\n$2');
 }
 
 /**
@@ -241,18 +246,74 @@ function removeSpeakerTags(text) {
 }
 
 /**
-* Ensures there is a separator between an <img> tag and a subsequent code block fence (```).
-* This prevents the markdown parser from failing to recognize the code block.
-* It inserts a double newline and an HTML comment. The comment acts as a "hard" separator
-* for the markdown parser, forcing it to reset its state after the raw HTML img tag.
-* @param {string} text The input string.
-* @returns {string} The processed string.
-*/
+ * Ensures a standalone raw HTML <img> line has a blank-line boundary before
+ * subsequent Markdown. CommonMark keeps a type-6 raw HTML block open until a
+ * blank line; without this boundary, following backticks, lists and emphasis
+ * are treated as raw HTML text instead of Markdown.
+ *
+ * Fenced code domains are left byte-for-byte unchanged. Existing blank lines
+ * are preserved without adding another one.
+ * @param {string} text The input string.
+ * @returns {string} The processed string.
+ */
+function ensureBlankLineAfterStandaloneImageTag(text, options = {}) {
+    if (typeof text !== 'string'
+        || (!options.normalizeFenceMarkers && !/<img\b/i.test(text))) return text;
+
+    const lines = text.split('\n');
+    const result = [];
+    let activeFence = null;
+
+    for (let index = 0; index < lines.length; index++) {
+        const sourceLine = lines[index];
+        const line = options.normalizeFenceMarkers && sourceLine.trim().startsWith('```')
+            ? sourceLine.trim() : sourceLine;
+        const fenceMatch = line.match(/^[ \t]{0,3}(`{3,}|~{3,})(.*)$/);
+
+        if (fenceMatch) {
+            const marker = fenceMatch[1];
+            const trailingText = fenceMatch[2] || '';
+            if (!activeFence) {
+                activeFence = { char: marker[0], length: marker.length };
+            } else if (
+                marker[0] === activeFence.char
+                && marker.length >= activeFence.length
+                && trailingText.trim() === ''
+            ) {
+                activeFence = null;
+            }
+            result.push(line);
+            continue;
+        }
+
+        result.push(line);
+
+        if (
+            !activeFence
+            && /^[ \t]*<img\b(?:[^>"']|"[^"]*"|'[^']*')*\/?>[ \t]*\r?$/i.test(line)
+            && index + 1 < lines.length
+            && lines[index + 1].trim() !== ''
+        ) {
+            result.push('');
+        }
+    }
+
+    return result.join('\n');
+}
+
+/**
+ * Preserves the legacy hard separator before a code fence, while also closing
+ * standalone image raw-HTML blocks before ordinary Markdown.
+ * @param {string} text The input string.
+ * @returns {string} The processed string.
+ */
 function ensureSeparatorBetweenImgAndCode(text) {
     if (typeof text !== 'string') return text;
-    // Looks for an <img> tag, optional whitespace, and then a ```.
-    // Inserts a double newline and an HTML comment.
-    return text.replace(/(<img[^>]+>)\s*(```)/g, '$1\n\n<!-- VCP-Renderer-Separator -->\n\n$2');
+    const normalizedText = ensureBlankLineAfterStandaloneImageTag(text);
+    return normalizedText.replace(
+        /(<img[^>]+>)\s*(```)/g,
+        '$1\n\n<!-- VCP-Renderer-Separator -->\n\n$2'
+    );
 }
 
 
@@ -376,9 +437,7 @@ function prettifySinglePreElement(preElement, type, relevantContent) {
     }
 }
 
-const TAG_REGEX = /@([\u4e00-\u9fa5A-Za-z0-9_]+)/g;
-const ALERT_TAG_REGEX = /@!([\u4e00-\u9fa5A-Za-z0-9_]+)/g;
-const QUOTE_REGEX = /(?:"([^"]*)"|“([^”]*)”)/g; // Matches English "..." and Chinese “...”
+const PATTERN_REGEX = /(@![\u4e00-\u9fa5A-Za-z0-9_]+)|(@[\u4e00-\u9fa5A-Za-z0-9_]+)|"([^"]*)"|“([^”]*)”/g;
 
 /**
  * 一次性高亮所有文本模式（标签、引号），替换旧的多次遍历方法。
@@ -387,7 +446,7 @@ const QUOTE_REGEX = /(?:"([^"]*)"|“([^”]*)”)/g; // Matches English "..." a
  * @param {HTMLElement} messageElement The message content element.
  */
 function highlightAllPatternsInMessage(messageElement) {
-    if (!messageElement) return;
+    if (!messageElement || messageElement.querySelector(':scope > .vcp-context-checkpoint')) return;
     const ownerDocument = messageElement.ownerDocument;
     const ownerWindow = ownerDocument?.defaultView;
     const NodeFilterRef = ownerWindow?.NodeFilter;
@@ -401,7 +460,8 @@ function highlightAllPatternsInMessage(messageElement) {
             while (parent && parent !== messageElement) {
                 // 只跳过不应改写的技术内容和已高亮节点；不要跳过 STRONG/B。
                 // 这样 Markdown 先完成加粗后，引号高亮仍可进入加粗文本内部执行。
-                if (['PRE', 'CODE', 'STYLE', 'SCRIPT'].includes(parent.tagName) ||
+                // 按钮里是界面文字（如工具行的单行摘要），插入的高亮会打破它的单行省略。
+                if (['PRE', 'CODE', 'STYLE', 'SCRIPT', 'BUTTON'].includes(parent.tagName) ||
                     parent.classList.contains('highlighted-tag') ||
                     parent.classList.contains('highlighted-alert-tag') ||
                     parent.classList.contains('highlighted-quote')) {
@@ -423,26 +483,17 @@ function highlightAllPatternsInMessage(messageElement) {
             if (!text) continue;
             const matches = [];
 
-            // 收集所有匹配
             let match;
-            while ((match = TAG_REGEX.exec(text)) !== null) {
-                matches.push({ type: 'tag', index: match.index, length: match[0].length, content: match[0] });
-            }
-            while ((match = ALERT_TAG_REGEX.exec(text)) !== null) {
-                matches.push({ type: 'alert-tag', index: match.index, length: match[0].length, content: match[0] });
-            }
-            while ((match = QUOTE_REGEX.exec(text)) !== null) {
-                // 确保引号内有内容
-                if (match[1] || match[2]) {
-                    matches.push({ type: 'quote', index: match.index, length: match[0].length, content: match[0] });
-                }
+            PATTERN_REGEX.lastIndex = 0;
+            while ((match = PATTERN_REGEX.exec(text)) !== null) {
+                if (!match[1] && !match[2] && !match[3] && !match[4]) continue;
+                matches.push({
+                    type: match[1] ? 'alert-tag' : match[2] ? 'tag' : 'quote',
+                    index: match.index, length: match[0].length, content: match[0],
+                });
             }
 
-            if (matches.length > 0) {
-                // 按位置排序
-                matches.sort((a, b) => a.index - b.index);
-                nodesToProcess.push({ node, matches });
-            }
+            if (matches.length > 0) nodesToProcess.push({ node, matches });
         }
     } catch (error) {
         if (!error.message.includes("no longer runnable")) {
@@ -455,17 +506,7 @@ function highlightAllPatternsInMessage(messageElement) {
         const { node, matches } = nodesToProcess[i];
         if (!node.parentNode) continue;
 
-        // 健壮的重叠匹配过滤逻辑
-        const filteredMatches = [];
-        let lastIndexProcessed = -1;
-        for (const currentMatch of matches) {
-            if (currentMatch.index >= lastIndexProcessed) {
-                filteredMatches.push(currentMatch);
-                lastIndexProcessed = currentMatch.index + currentMatch.length;
-            }
-        }
-
-        if (filteredMatches.length === 0) continue;
+        const filteredMatches = matches;
 
         const fragment = ownerDocument.createDocumentFragment();
         let lastIndex = 0;
@@ -558,6 +599,44 @@ function setupSingleCodeCopyButton(preElement, rawText) {
     copyButton.setAttribute('aria-label', '复制代码');
     copyButton.innerHTML = '<span class="vcp-code-copy-icon">📋</span><span class="vcp-code-copy-text">复制</span>';
 
+    const sideViewBtn = document.createElement('button');
+    sideViewBtn.type = 'button';
+    sideViewBtn.className = 'vcp-code-copy-button vcp-code-sideview-button';
+    sideViewBtn.dataset.vcpInteractive = 'true';
+    sideViewBtn.title = '在侧边副屏中查看代码';
+    sideViewBtn.setAttribute('aria-label', '侧边副屏查看');
+    sideViewBtn.innerHTML = '<span class="vcp-code-copy-icon">⤢</span><span class="vcp-code-copy-text">副屏</span>';
+
+    sideViewBtn.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+
+        const commands = globalThis.VCPContributions?.commands;
+        if (commands?.get('sidepane.open-tab')) {
+            const codeEl = preElement.querySelector('code');
+            const classList = codeEl ? Array.from(codeEl.classList) : [];
+            const langClass = classList.find(c => c.startsWith('language-'));
+            const language = langClass ? langClass.replace('language-', '') : 'plaintext';
+            // 同一段代码重复点击回到已有标签，不再堆出重复标签
+            let hash = 5381;
+            for (let i = 0; i < codeText.length; i++) hash = ((hash * 33) ^ codeText.charCodeAt(i)) >>> 0;
+            commands.execute('sidepane.open-tab', {
+                id: `code-viewer:snippet-${hash.toString(36)}-${codeText.length}`,
+                kind: 'code-viewer',
+                title: `${language.toUpperCase()} 代码片段`,
+                icon: 'code',
+                closable: true,
+                scopeMode: 'global',
+                payload: {
+                    code: codeText,
+                    language,
+                    mode: 'view'
+                }
+            });
+        }
+    });
+
     copyButton.addEventListener('click', async (event) => {
         event.preventDefault();
         event.stopPropagation();
@@ -592,11 +671,16 @@ function setupSingleCodeCopyButton(preElement, rawText) {
             actions.className = 'vcp-codeblock-actions';
             previewContainer.appendChild(actions);
         }
+        actions.insertBefore(sideViewBtn, actions.firstChild);
         actions.insertBefore(copyButton, actions.firstChild);
         previewContainer.classList.add('has-code-copy');
     } else {
+        // 两个按钮放进同一行，各自绝对定位会叠在同一个角上，「复制」把「副屏」整个盖住
+        const actions = document.createElement('div');
+        actions.className = 'vcp-codeblock-actions';
+        actions.append(sideViewBtn, copyButton);
         preElement.classList.add('vcp-codeblock-with-copy');
-        preElement.appendChild(copyButton);
+        preElement.appendChild(actions);
     }
 
     preElement.dataset.vcpCodeCopy = 'true';
@@ -648,14 +732,14 @@ function processAllPreBlocksInContentDiv(contentDiv) {
         // 这是为了在后续的上下文净化过程中，能够恢复原始内容，避免特殊字符被转义
         preElement.setAttribute('data-raw-content', blockText);
 
-        // Check for VCP Tool Request
-        if (blockText.includes('<<<[TOOL_REQUEST]>>>') && blockText.includes('<<<[END_TOOL_REQUEST]>>>')) {
-            const vcpContentMatch = blockText.match(/<<<\[TOOL_REQUEST\]>>>([\s\S]*?)<<<\[END_TOOL_REQUEST\]>>>/);
-            const actualVcpText = vcpContentMatch ? vcpContentMatch[1].trim() : "";
+        // Check for VCP Tool Request (only prettify standalone blocks; never swallow surrounding content)
+        const trimmedBlockText = blockText.trim();
+        if (trimmedBlockText.startsWith('<<<[TOOL_REQUEST]>>>') && trimmedBlockText.endsWith('<<<[END_TOOL_REQUEST]>>>')) {
+            const actualVcpText = trimmedBlockText.slice('<<<[TOOL_REQUEST]>>>'.length, trimmedBlockText.length - '<<<[END_TOOL_REQUEST]>>>'.length).trim();
             prettifySinglePreElement(preElement, 'vcptool', actualVcpText);
         }
         // Check for DailyNote
-        else if (blockText.includes('<<<DailyNoteStart>>>') && blockText.includes('<<<DailyNoteEnd>>>')) {
+        else if (trimmedBlockText.startsWith('<<<DailyNoteStart>>>') && trimmedBlockText.endsWith('<<<DailyNoteEnd>>>')) {
             const dailyNoteContentMatch = blockText.match(/<<<DailyNoteStart>>>([\s\S]*?)<<<DailyNoteEnd>>>/);
             const actualDailyNoteText = dailyNoteContentMatch ? dailyNoteContentMatch[1].trim() : "";
             prettifySinglePreElement(preElement, 'dailynote', actualDailyNoteText);
@@ -875,12 +959,23 @@ function processInteractiveButtons(contentDiv, settings = {}) {
         return;
     }
 
-    // Find all button elements
+    // 排除系统内建的控制按钮（工具结果删除、代码复制、Mermaid 视图栏等），避免劫持系统功能
     const buttons = contentDiv.querySelectorAll('button');
 
     buttons.forEach(button => {
         // Skip if already processed
         if (button.dataset.vcpInteractive === 'true') return;
+
+        // 🟢 第一道防线：识别系统内建按钮与工具栏控件，直接放行
+        if (
+            button.classList.contains('vcp-tool-result-delete-btn') ||
+            button.classList.contains('code-copy-btn') ||
+            button.classList.contains('mermaid-viewer-btn') ||
+            button.dataset.vcpSystemControl === 'true' ||
+            button.closest('.vcp-tool-result-header, .code-copy-toolbar, .mermaid-viewer-toolbar')
+        ) {
+            return;
+        }
 
         // Mark as processed
         button.dataset.vcpInteractive = 'true';
@@ -919,24 +1014,25 @@ function handleAIButtonClick(event) {
     const button = event.currentTarget;
     if (!button || button.tagName !== 'BUTTON') return false;
 
-    // Completely prevent any default behavior
-    event.preventDefault();
-    event.stopPropagation();
-    event.stopImmediatePropagation();
-
     // Check if button is disabled
     if (button.disabled) {
+        event.preventDefault();
+        event.stopPropagation();
         return false;
     }
 
     // Get text to send (priority: data-send attribute > button text)
     const sendText = button.dataset.send || button.textContent.trim();
 
-    // Validate text
+    // 🟢 第二道防线：若无有效发送内容，静默让出事件处理权，绝不掐死系统级事件冒泡
     if (!sendText || sendText.length === 0) {
-        console.warn('[ContentProcessor] Button has no text to send');
         return false;
     }
+
+    // 确定是合法的 AI 交互按钮时，才完全阻断默认行为与上层冒泡
+    event.preventDefault();
+    event.stopPropagation();
+    event.stopImmediatePropagation();
 
     // Format the text to be sent
     let finalSendText = `[[点击按钮:${sendText}]]`;
@@ -1138,7 +1234,7 @@ function normalizeSafeSingleDollarMathInTextNodes(root) {
  * @param {HTMLElement} contentDiv The message content element.
  */
 function processRenderedContent(contentDiv, settings = {}) {
-    if (!contentDiv) return;
+    if (!contentDiv || contentDiv.querySelector(':scope > .vcp-context-checkpoint')) return;
     const ownerWindow = contentDiv.ownerDocument?.defaultView;
 
     // 将经严格判定的单美元公式转换为 \(...\)；普通价格保持原始 `$` 文本。
@@ -1155,6 +1251,7 @@ function processRenderedContent(contentDiv, settings = {}) {
                 {left: "\\[", right: "\\]", display: true}
             ],
             ignoredTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'],
+            ignoredClasses: ['mermaid', 'mermaid-placeholder'],
             throwOnError: false
         });
     }
@@ -1281,13 +1378,13 @@ function applyContentProcessors(text) {
     // Apply processors that need special handling first
     let processedText = text;
 
-    // Use the proper function for code block markers (preserves content formatting)
-    processedText = removeIndentationFromCodeBlockMarkers(processedText);
+    // Normalize fence markers and standalone images in one line pass.
+    processedText = ensureBlankLineAfterStandaloneImageTag(processedText, { normalizeFenceMarkers: true });
 
     // Then apply simple regex replacements
     return processedText
         // ensureNewlineAfterCodeBlock
-        .replace(/^(\s*```)(?![\r\n])/gm, '$1\n')
+        .replace(/^([ \t]{0,3}(?:`{3,}|~{3,})[^\S\r\n]*\w*)[^\S\r\n]+(\S.*)$/gm, '$1\n$2')
         // ensureSpaceAfterTilde
         .replace(/(^|[^/\\=~])~(?![\s~=/])/g, '$1~ ')
         // removeSpeakerTags - Simplified regex to remove all occurrences at the start
@@ -1309,11 +1406,20 @@ function applyContentProcessors(text) {
  * @param {string} text 输入文本。
  * @returns {string} 处理后的文本。
  */
-function deIndentMisinterpretedCodeBlocks(text) {
+function deIndentMisinterpretedCodeBlocks(text, options = {}) {
     if (typeof text !== 'string') return text;
+    if (!options.codeDomainsProtected && (text.includes('`') || text.includes('~~~'))) {
+        const blocks = new Map();
+        const protectedText = replaceMarkdownCodeDomains(text, block => {
+            const token = `<!--VCP_DEINDENT_CODE_${blocks.size}-->`;
+            blocks.set(token, block);
+            return token;
+        });
+        return deIndentMisinterpretedCodeBlocks(protectedText, { codeDomainsProtected: true })
+            .replace(/<!--VCP_DEINDENT_CODE_\d+-->/g, token => blocks.get(token) ?? token);
+    }
 
     const lines = text.split('\n');
-    let inFence = false;
 
     // 匹配 Markdown 列表标记，例如 *, -, 1.
     const listRegex = /^\s*([-*]|\d+\.)\s+/;
@@ -1332,20 +1438,19 @@ function deIndentMisinterpretedCodeBlocks(text) {
     // 匹配中文字符开头，用于识别首行缩进的段落
     const chineseParagraphRegex = /^[\u4e00-\u9fa5]/;
 
+    let listIndent = null;
     return lines.map(line => {
-        // 检测代码围栏
-        if (line.trim().startsWith('```')) {
-            inFence = !inFence;
-            // 移除代码围栏标记本身的缩进
-            return line.trimStart();
-        }
-
-        // 如果在代码块内，完全不处理
-        if (inFence) {
+        const trimmedStartLine = line.trimStart();
+        const indentation = line.length - trimmedStartLine.length;
+        if (listRegex.test(line)) {
+            listIndent = indentation;
             return line;
         }
-
-        const trimmedStartLine = line.trimStart();
+        if (trimmedStartLine && listIndent !== null) {
+            if (indentation > listIndent) return line;
+            listIndent = null;
+        }
+        if (/^[ \t]*>/.test(line)) return line;
         const hasIndentation = line.length > trimmedStartLine.length;
 
         // 只处理有缩进的行
@@ -1356,7 +1461,9 @@ function deIndentMisinterpretedCodeBlocks(text) {
             }
 
             // 🟢 如果是HTML标签、HTML注释或中文段落，则移除会触发 Markdown 缩进代码块的缩进
-            if (htmlTagRegex.test(line) || indentedHtmlCommentRegex.test(line) || chineseParagraphRegex.test(trimmedStartLine)) {
+            if ((options.normalizeHtml && /^\s+<(!|[a-zA-Z])/.test(line) && !line.includes('<img'))
+                || htmlTagRegex.test(line) || indentedHtmlCommentRegex.test(line)
+                || (/^(?: {4,}|\t+)/.test(line) && chineseParagraphRegex.test(trimmedStartLine))) {
                 return trimmedStartLine;
             }
         }
@@ -1375,7 +1482,7 @@ function deIndentMisinterpretedCodeBlocks(text) {
 function cleanupPreviewsInContent(contentDiv) {
     if (!contentDiv) return;
     clearOwnedTimeouts(contentDiv);
-    contentDiv.querySelectorAll('*').forEach(clearOwnedTimeouts);
+    contentDiv.querySelectorAll('[data-vcp-has-timeout]').forEach(clearOwnedTimeouts);
     contentDiv.querySelectorAll('button[data-vcp-interactive="true"]').forEach(button => {
         button._vcpInteractiveCleanup?.();
         delete button._vcpInteractiveCleanup;

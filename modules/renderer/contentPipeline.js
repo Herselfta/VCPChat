@@ -13,7 +13,16 @@
  * - 业务细节（特殊块转换、HTML fenced 等）通过依赖注入提供
  */
 
+import { collectToolBatchRanges } from './toolBatchRegions.js';
 import { PIPELINE_MODES } from '../chat/contentModes.js';
+import { replaceMarkdownCodeDomains } from './markdownCodeDomainScanner.js';
+import { stripEmotionTags } from '../emotion/emotionTags.js';
+import {
+    collectToolResultRanges,
+    collectClosedToolResultRanges,
+    maskToolResults,
+    transformOutsideToolResults,
+} from './toolResultRegions.js';
 
 function noop(value) {
     return value;
@@ -48,7 +57,21 @@ function findPersonaJsonEnd(text, startIndex) {
     return -1;
 }
 
-function stripPersonaBackfillTail(text) {
+function stripPersonaBackfillTail(text, ranges) {
+    if (!text || text.indexOf('persona_') === -1) return text;
+    // 工具结果是权威数据域：其中出现的 persona 注释只是数据，不能被剥离；
+    // 工具结果之前的半截回填也只能剥到工具结果边界，不得吞掉整个工具结果。
+    return transformOutsideToolResults(text, stripPersonaBackfillSegment, ranges);
+}
+
+// 情绪标签 <!--emo:happy 0.8--> 只给立绘等助手形象看，显示时剥掉；工具结果里的同样是数据，不动。
+// 流式时连尾巴上没写完的半个标签一起藏起来，免得闪出 "<!--emo"。
+function stripEmotionTagsOutsideToolResults(text, streaming, ranges) {
+    if (!text || text.indexOf('<!') === -1) return text;
+    return transformOutsideToolResults(text, segment => stripEmotionTags(segment, { streaming }), ranges);
+}
+
+function stripPersonaBackfillSegment(text) {
     if (!text || text.indexOf('persona_') === -1) return text;
     let result = '';
     let cursor = 0;
@@ -130,15 +153,7 @@ function createMapPlaceholderReplacer(map) {
         return noop;
     }
 
-    return (text) => {
-        let result = text;
-        for (const [placeholder, original] of map.entries()) {
-            if (result.includes(placeholder)) {
-                result = result.replace(placeholder, () => original);
-            }
-        }
-        return result;
-    };
+    return text => text.replace(/<!--VCP_TOOL_REQUEST_\d+-->/g, token => map.get(token) ?? token);
 }
 
 function createContentPipeline(deps = {}) {
@@ -148,6 +163,7 @@ function createContentPipeline(deps = {}) {
         fixEmoticonUrlsInMarkdown = (text) => text,
         deIndentMisinterpretedCodeBlocks = (text) => text,
         deIndentHtml = (text) => text,
+        normalizeRenderLines = null,
         deIndentToolRequestBlocks = (text) => text,
         applyContentProcessors = (text) => text,
         transformSpecialBlocks = (text) => text,
@@ -157,6 +173,7 @@ function createContentPipeline(deps = {}) {
         getToolResultRegex = null,
         getToolRequestRegex = null,
         replaceToolRequestBlocks = null,
+        deferToolRequest = null,
         getCodeFenceRegex = null,
         getDesktopPushRegex = null,
         getDesktopPushPartialRegex = null,
@@ -189,15 +206,40 @@ function createContentPipeline(deps = {}) {
         return ctx;
     }
 
+    function toolRanges(text, ctx) {
+        if (ctx.state.toolRangesText !== text) {
+            ctx.state.toolRangesText = text;
+            ctx.state.toolResultRanges = collectToolResultRanges(text);
+        }
+        return ctx.state.toolResultRanges;
+    }
+
     function protectThoughtChains(text, ctx) {
         if (
             typeof text !== 'string' ||
-            (!text.includes('[--- VCP元思考链') && !/<think(?:ing)?>/i.test(text))
+            (!text.includes('[--- VCP元思考链') && !/<(?:think(?:ing)?|thought(?:s)?)>/i.test(text))
         ) {
             return text;
         }
 
         ctx.state.thoughtChainMap = new Map();
+
+        // 工具结果优先级高于思维链：先以等长空白遮蔽（保持偏移与换行），
+        // 其内部的 <think> / 元思考链 / 围栏都不参与扫描；并以工具结果为硬边界，
+        // 跨越工具结果的思维链视为未闭合，不得把工具结果吞进思维链渲染域。
+        const toolResultRanges = toolRanges(text, ctx);
+        const scanText = maskToolResults(text, toolResultRanges);
+        let toolResultCursor = 0;
+        const lineOverlapsToolResult = (lineStart, lineEnd) => {
+            while (
+                toolResultCursor < toolResultRanges.length
+                && toolResultRanges[toolResultCursor].end <= lineStart
+            ) {
+                toolResultCursor += 1;
+            }
+            const range = toolResultRanges[toolResultCursor];
+            return !!range && range.start < lineEnd;
+        };
 
         // 使用围栏感知的逐行扫描器，避免把 Markdown 代码块中用于说明协议的
         // <think> 或 VCP 元思考链示例误识别为真实思维链。
@@ -207,9 +249,14 @@ function createContentPipeline(deps = {}) {
         let activeThought = null;
         let lineMatch;
 
-        while ((lineMatch = lineRegex.exec(text)) !== null) {
+        while ((lineMatch = lineRegex.exec(scanText)) !== null) {
             const line = lineMatch[0];
-            if (line === '' && lineMatch.index === text.length) break;
+            if (line === '' && lineMatch.index === scanText.length) break;
+
+            if (toolResultRanges.length > 0 && lineOverlapsToolResult(lineMatch.index, lineMatch.index + line.length)) {
+                activeThought = null;
+                continue;
+            }
 
             const lineWithoutEnding = line.replace(/\r\n|\n|\r$/, '');
             const fenceMatch = lineWithoutEnding.match(/^[ \t]{0,3}(`{3,}|~{3,})(.*)$/);
@@ -241,7 +288,7 @@ function createContentPipeline(deps = {}) {
                     /^[ \t]*\[--- VCP元思考链(?::\s*"[^"]*")?\s*---\][ \t]*$/
                 );
                 const conventionalStart = lineWithoutEnding.match(
-                    /^[ \t]*<(think(?:ing)?)>[ \t]*$/i
+                    /^[ \t]*<(think(?:ing)?|thought(?:s)?)>[ \t]*$/i
                 );
 
                 if (customStart) {
@@ -260,7 +307,7 @@ function createContentPipeline(deps = {}) {
 
             const isEnd = activeThought.type === 'custom'
                 ? /^[ \t]*\[--- 元思考链结束 ---\][ \t]*$/.test(lineWithoutEnding)
-                : new RegExp(`^[ \\t]*<\\/${activeThought.type}>[ \\t]*$`, 'i').test(lineWithoutEnding);
+                : /^[ \t]*<\/(?:think(?:ing)?|thought(?:s)?)>[ \t]*$/i.test(lineWithoutEnding);
 
             if (isEnd) {
                 ranges.push({
@@ -288,27 +335,30 @@ function createContentPipeline(deps = {}) {
     }
 
     function protectToolResults(text, ctx) {
-        const toolResultRegex = typeof getToolResultRegex === 'function' ? getToolResultRegex() : null;
-        if (!toolResultRegex) return text;
+        // 未注入工具结果能力的流水线不做保护（保持原有依赖注入契约）。
+        if (typeof getToolResultRegex !== 'function') return text;
 
-        toolResultRegex.lastIndex = 0;
-        const hasToolResults = toolResultRegex.test(text);
-        toolResultRegex.lastIndex = 0;
+        // 嵌套感知配对：工具结果内部成对出现的字面量起止标记（例如读取渲染器源码）
+        // 被整体包含在最外层工具结果中，不会在第一个内层结束标记处截断。
+        // 占位符序号与删除功能（removeToolResultFromMessage）使用同一配对规则，保持一致。
+        const ranges = toolRanges(text, ctx).filter(range => range.closed);
+        ctx.state.toolResultsProtected = !toolRanges(text, ctx).some(range => !range.closed);
+        if (ranges.length === 0) return text;
 
-        if (!hasToolResults) return text;
-
-        ctx.state.toolResultMap = new Map();
-        const result = text.replace(toolResultRegex, (match) => {
+        ctx.state.toolResultMap ||= new Map();
+        let result = '';
+        let cursor = 0;
+        for (const range of ranges) {
             // 🟢 架构级修复：工具结果块保持原始内容不做任何转义
             // 占位符将贯穿整个 Markdown 解析过程，在 parse() 之后才恢复为渲染好的 HTML
             // 🔴 关键：使用 HTML 注释格式，避免 __ 被 Markdown 解释为粗体
             const placeholder = `<!--VCP_TOOL_RESULT_${ctx.state.toolResultPlaceholderId}-->`;
-            ctx.state.toolResultMap.set(placeholder, match);
+            ctx.state.toolResultMap.set(placeholder, text.slice(range.start, range.end));
             ctx.state.toolResultPlaceholderId += 1;
-            return placeholder;
-        });
-        toolResultRegex.lastIndex = 0;
-        return result;
+            result += text.slice(cursor, range.start) + placeholder;
+            cursor = range.end;
+        }
+        return result + text.slice(cursor);
     }
 
     function protectToolRequests(text, ctx) {
@@ -319,18 +369,30 @@ function createContentPipeline(deps = {}) {
         if (!hasToolRequests) return text;
 
         ctx.state.toolRequestMap = new Map();
+        ctx.state.toolRequestSourceMap = new Map();
 
-        const protectMatch = (match) => {
+        const protectMatch = (match, content) => {
             // 「始/末」标记是 Tool Request 字段语法的一部分，只应在工具请求围栏内部生效。
             // 因此在保护工具请求时局部处理字段内容，后续全局流水线不再扫描裸「始/末」。
             const placeholder = `<!--VCP_TOOL_REQUEST_${ctx.state.toolRequestPlaceholderId}-->`;
-            ctx.state.toolRequestMap.set(placeholder, processStartEndMarkers(match));
+            const deferredHtml = deferToolRequest?.(match, content);
+            if (typeof deferredHtml === 'string') {
+                ctx.state.toolRequestMap.set(placeholder, deferredHtml);
+                ctx.state.toolRequestPlaceholderId += 1;
+                return placeholder;
+            }
+            const escapedMatch = processStartEndMarkers(match);
+            ctx.state.toolRequestMap.set(placeholder, escapedMatch);
+            // 工具气泡在输出处自己转义一次，需要字段转义之前的原文；按转义后的整块查回。
+            if (typeof content === 'string') ctx.state.toolRequestSourceMap.set(escapedMatch, content);
             ctx.state.toolRequestPlaceholderId += 1;
             return placeholder;
         };
 
         if (typeof replaceToolRequestBlocks === 'function') {
-            return replaceToolRequestBlocks(text, protectMatch);
+            return replaceToolRequestBlocks(text, protectMatch, {
+                toolResultRanges: ctx.state.toolResultsProtected ? [] : toolRanges(text, ctx),
+            });
         }
 
         toolRequestRegex.lastIndex = 0;
@@ -344,11 +406,10 @@ function createContentPipeline(deps = {}) {
     }
 
     function protectCodeBlocks(text, ctx) {
-        const codeFenceRegex = typeof getCodeFenceRegex === 'function' ? getCodeFenceRegex() : null;
-        if (!codeFenceRegex || !/```/.test(text)) return text;
+        if (typeof text !== 'string' || (!text.includes('`') && !text.includes('~~~'))) return text;
 
         ctx.state.codeBlockMap = new Map();
-        return text.replace(codeFenceRegex, (match) => {
+        return replaceMarkdownCodeDomains(text, (match) => {
             const placeholder = `__VCP_CODE_BLOCK_PLACEHOLDER_${ctx.state.codeBlockPlaceholderId}__`;
             ctx.state.codeBlockMap.set(placeholder, match);
             ctx.state.codeBlockPlaceholderId += 1;
@@ -357,7 +418,9 @@ function createContentPipeline(deps = {}) {
     }
 
     function restoreCodeBlocks(text, ctx) {
-        return createMapPlaceholderReplacer(ctx.state.codeBlockMap)(text);
+        const map = ctx.state.codeBlockMap;
+        if (!map || map.size === 0) return text;
+        return text.replace(/__VCP_CODE_BLOCK_PLACEHOLDER_\d+__/g, token => map.get(token) ?? token);
     }
 
     function transformDesktopPush(text, ctx) {
@@ -405,8 +468,34 @@ function createContentPipeline(deps = {}) {
     function runFullRenderPipeline(inputText, options = {}) {
         const ctx = createContext(inputText, { ...options, mode: PIPELINE_MODES.FULL_RENDER });
 
+        // 后端批次先于所有内容修正封存，原始字节与边界不被内部语法改变。
+        const batches = collectToolBatchRanges(ctx.text);
+        if (batches.length) {
+            ctx.state.toolResultMap = new Map();
+            let cursor = 0;
+            let sealed = '';
+            for (const batch of batches) {
+                const placeholder = `<!--VCP_TOOL_RESULT_${ctx.state.toolResultPlaceholderId++}-->`;
+                ctx.state.toolResultMap.set(placeholder, {
+                    type: 'batch',
+                    body: ctx.text.slice(batch.contentStart, batch.contentEnd),
+                    results: collectClosedToolResultRanges(ctx.text.slice(batch.start, batch.end))
+                        .map(range => ({
+                            start: range.start - (batch.contentStart - batch.start),
+                            end: range.end - (batch.contentStart - batch.start),
+                        })),
+                });
+                sealed += ctx.text.slice(cursor, batch.start) + `\n\n${placeholder}\n\n`;
+                cursor = batch.end;
+            }
+            ctx.text = sealed + ctx.text.slice(cursor);
+        }
+
         if ((options.messageRole || 'assistant') === 'assistant') {
-            step(ctx, 'strip-persona-backfill-tail', (text) => stripPersonaBackfillTail(text));
+            step(ctx, 'strip-persona-backfill-tail', text =>
+                stripPersonaBackfillTail(text, text.includes('persona_') ? toolRanges(text, ctx) : undefined));
+            step(ctx, 'strip-emotion-tags', text =>
+                stripEmotionTagsOutsideToolResults(text, false, text.includes('<!') ? toolRanges(text, ctx) : undefined));
         }
         step(ctx, 'normalize-emoticon-urls', (text) => fixEmoticonUrlsInMarkdown(text));
 
@@ -428,6 +517,27 @@ function createContentPipeline(deps = {}) {
         // 4. 保护代码块
         step(ctx, 'protect-code-blocks', protectCodeBlocks);
 
+        // 裸 HTML 岛可被空行终止，后续缩进 JS 会被 Markdown 解释为代码块。
+        // 代码/工具/思维链已隔离后，仅封存真正的完整 script 原文，贯穿 marked。
+        ctx.state.rawScriptMap = new Map();
+        step(ctx, 'protect-raw-scripts', text => text.replace(
+            /<script\b[^>]*>[\s\S]*?<\/script\s*>/gi,
+            source => {
+                const token = `<!--VCP_RAW_SCRIPT_${ctx.state.rawScriptMap.size}-->`;
+                // Code protection ran first and may have replaced JS template
+                // literals. Restore inside the sealed payload, not only ctx.text.
+                ctx.state.rawScriptMap.set(token, restoreCodeBlocks(source, ctx));
+                return token;
+            }
+        ));
+
+        // Only hide a complete reply-address footer at the end of assistant display text.
+        // Protected code/tool/thought domains remain data; history and request text are untouched.
+        if ((options.messageRole || 'assistant') === 'assistant') {
+            step(ctx, 'strip-topic-reply-footer', text =>
+                text.replace(/[ \t\r\n]*\[该发言发送自topic_[A-Za-z0-9_-]+话题\][ \t\r\n]*$/, ''));
+        }
+
         // 5. 在工具结果、工具请求、代码围栏仍为占位符时转换 Flowlock 控制块。
         // Flowlock 协议解析器还会自行排除思维链、桌面推送和行内代码，
         // 因此工具内容中的同名标记不会被误识别或渲染。
@@ -436,9 +546,13 @@ function createContentPipeline(deps = {}) {
         }
 
         // 6. 再做会改变行首语义/结构边界的修正
-        step(ctx, 'deindent-misinterpreted-code-blocks', (text) => deIndentMisinterpretedCodeBlocks(text));
-        step(ctx, 'deindent-html', (text) => deIndentHtml(text));
-        step(ctx, 'deindent-tool-request-blocks', (text) => deIndentToolRequestBlocks(text));
+        if (normalizeRenderLines) {
+            step(ctx, 'normalize-render-lines', normalizeRenderLines);
+        } else {
+            step(ctx, 'deindent-misinterpreted-code-blocks', text => deIndentMisinterpretedCodeBlocks(text, { codeDomainsProtected: true }));
+            step(ctx, 'deindent-html', text => deIndentHtml(text, { codeDomainsProtected: true }));
+        }
+        // Closed requests are opaque placeholders here; unclosed requests stay literal.
 
         // 7. 再做结构转换
         step(ctx, 'transform-desktop-push', transformDesktopPush);
@@ -455,9 +569,10 @@ function createContentPipeline(deps = {}) {
         step(ctx, 'transform-special-blocks', (text) => transformSpecialBlocks(
             text,
             ctx.state.codeBlockMap,
-            ctx.state.thoughtChainMap
+            ctx.state.thoughtChainMap,
+            ctx.state.toolRequestSourceMap
         ));
-        step(ctx, 'ensure-html-fenced', (text) => ensureHtmlFenced(text));
+        step(ctx, 'ensure-html-fenced', (text) => ensureHtmlFenced(text, { codeDomainsProtected: true }));
         step(ctx, 'apply-common-content-processors', (text) => applyContentProcessors(text));
 
         // 10. Markdown 解析前修复相邻粗体边界；此时代码块仍是占位符，避免污染代码内容。
@@ -480,10 +595,13 @@ function createContentPipeline(deps = {}) {
         // 注意：「始/末」仅属于工具请求围栏内部字段语法；流式尾部不做全局扫描，
         // 防止普通正文提及该语法时被提前转义或造成排版抖动。
         step(ctx, 'strip-persona-backfill-tail', (text) => stripPersonaBackfillTail(text));
+        step(ctx, 'strip-emotion-tags', (text) => stripEmotionTagsOutsideToolResults(text, true));
         step(ctx, 'normalize-emoticon-urls', (text) => fixEmoticonUrlsInMarkdown(text));
+        step(ctx, 'protect-code-blocks', protectCodeBlocks);
         step(ctx, 'deindent-misinterpreted-code-blocks', (text) => deIndentMisinterpretedCodeBlocks(text));
         step(ctx, 'apply-common-content-processors', (text) => applyContentProcessors(text));
         step(ctx, 'normalize-adjacent-bold-boundaries', normalizeAdjacentBoldBoundaries);
+        step(ctx, 'restore-code-blocks', restoreCodeBlocks);
 
         return {
             text: ctx.text,

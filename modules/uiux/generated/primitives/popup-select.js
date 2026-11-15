@@ -1,5 +1,4 @@
 import { mountRiskConfirmation } from './risk-confirmation.js';
-import { mountSemanticIcon } from './semantic-icon.js';
 const STYLE_ID = 'vcp-uiux-uiux-popup-select';
 /**
  * ModelSelect renders its selected marker as a 16px inline SVG, not through
@@ -38,16 +37,136 @@ const POPUP_CLOSED = {
     open: false, command: null, status: 'pending', options: [], search: '', active: 0,
     submitting: false, confirming: null, acknowledged: false, error: null,
 };
+/** Extra weight for name starts and separator boundaries (- _ / . space). */
+function boundaryBonus(name, index) {
+    if (index === 0) return 8;
+    const prev = name.charAt(index - 1);
+    return prev === '-' || prev === '_' || prev === ' ' || prev === '/' || prev === '.' ? 8 : 0;
+}
+
 /**
- * Filter option rows case-insensitively over label and detail (blank search keeps every row).
- * Replicates ui-commands/src/client/popup.ts filterOptions.
+ * Score the strongest ordered-subsequence alignment in O(name × query).
+ * Boundary and adjacent matches earn weight; skipped characters cost weight.
+ * Undefined when the query is not a subsequence of the name.
+ */
+function alignmentScore(name, query) {
+    if (query.length > name.length) return undefined;
+    const noMatch = Number.NEGATIVE_INFINITY;
+    let previous = new Array(name.length).fill(noMatch);
+    for (let index = 0; index < name.length; index++) {
+        if (name.charAt(index) === query.charAt(0)) {
+            previous[index] = 1 + boundaryBonus(name, index) - index;
+        }
+    }
+    for (let queryIndex = 1; queryIndex < query.length; queryIndex++) {
+        const current = new Array(name.length).fill(noMatch);
+        let left = noMatch;
+        let leftLeft = noMatch;
+        let bestGapped = noMatch;
+        for (let index = 0; index < previous.length; index++) {
+            const prior = previous[index];
+            if (leftLeft !== noMatch) bestGapped = Math.max(bestGapped, leftLeft + index - 2);
+            if (name.charAt(index) === query.charAt(queryIndex)) {
+                const bonus = 1 + boundaryBonus(name, index);
+                let score = noMatch;
+                if (left !== noMatch) score = left + bonus + 4;
+                if (bestGapped !== noMatch) score = Math.max(score, bestGapped + bonus + 1 - index);
+                current[index] = score;
+            }
+            leftLeft = left;
+            left = prior;
+        }
+        previous = current;
+    }
+    let best = noMatch;
+    for (let i = 0; i < previous.length; i++) {
+        if (previous[i] > best) best = previous[i];
+    }
+    return best === noMatch ? undefined : best;
+}
+
+/**
+ * Rank items by name query using ordered-subsequence alignment.
+ */
+export function rankByName(items, rawQuery) {
+    const query = String(rawQuery ?? '').toLowerCase().trim();
+    if (query === '') return items;
+    const ranked = [];
+    items.forEach((item, index) => {
+        const name = String(item.name ?? item.label ?? '').toLowerCase();
+        const score = alignmentScore(name, query);
+        if (score !== undefined) {
+            ranked.push({ item, index, prefix: name.startsWith(query), score });
+        }
+    });
+    ranked.sort((left, right) =>
+        Number(right.prefix) - Number(left.prefix) || right.score - left.score || left.index - right.index
+    );
+    return ranked.map(match => match.item);
+}
+
+/**
+ * Filter and rank option rows case-insensitively over label and detail.
+ * Combines ordered-subsequence alignment with whitespace AND terms.
+ * Prefix matches and boundary-aligned terms are boosted to the top of the list.
  */
 export function filterOptions(options, search) {
-    const query = search.trim().toLowerCase();
-    if (query === '')
+    const terms = String(search ?? '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (terms.length === 0)
         return options;
-    return options.filter(option => option.label.toLowerCase().includes(query)
-        || (option.detail?.toLowerCase().includes(query) ?? false));
+
+    const ranked = [];
+    options.forEach((option, index) => {
+        const labelText = String(option.label ?? '').toLowerCase();
+        const detailText = String(option.detail ?? '').toLowerCase();
+        const searchableText = [option.label, option.detail]
+            .filter(value => value !== undefined && value !== null)
+            .join(' ')
+            .toLowerCase();
+
+        let totalScore = 0;
+        let isPrefix = false;
+        let allMatch = true;
+
+        for (let i = 0; i < terms.length; i++) {
+            const term = terms[i];
+            const includesWhole = searchableText.includes(term);
+            const includesLabel = labelText.includes(term);
+            const labelScore = alignmentScore(labelText, term);
+            const detailScore = detailText ? alignmentScore(detailText, term) : undefined;
+
+            if (!includesWhole && labelScore === undefined && detailScore === undefined) {
+                allMatch = false;
+                break;
+            }
+
+            if (labelText.startsWith(term)) {
+                isPrefix = true;
+                totalScore += 24;
+            } else if (includesLabel) {
+                totalScore += 12;
+            } else if (includesWhole) {
+                totalScore += 6;
+            }
+
+            const bestSubseqScore = Math.max(
+                labelScore !== undefined ? labelScore : Number.NEGATIVE_INFINITY,
+                detailScore !== undefined ? detailScore - 4 : Number.NEGATIVE_INFINITY
+            );
+            if (bestSubseqScore > Number.NEGATIVE_INFINITY) {
+                totalScore += bestSubseqScore;
+            }
+        }
+
+        if (allMatch) {
+            ranked.push({ option, index, isPrefix, score: totalScore });
+        }
+    });
+
+    ranked.sort((left, right) =>
+        Number(right.isPrefix) - Number(left.isPrefix) || right.score - left.score || left.index - right.index
+    );
+    return ranked.map(entry => entry.option);
 }
 /**
  * Headless popupSelect controller replicating ui-commands PopupSelectController:
@@ -309,12 +428,16 @@ export function mountPopupSelectView(host, props, scope) {
     let riskScope = null;
     let rowsScope = null;
     let focusActiveOption = false;
+    let scrollActiveIntoView = false;
     const moveAndFocus = (direction) => {
         const before = popup.getSnapshot().active;
         focusActiveOption = optionRole === 'menuitemradio';
+        scrollActiveIntoView = true; // 键盘主动移动光标，授权执行滚入视野
         popup.move(direction);
-        if (popup.getSnapshot().active === before)
+        if (popup.getSnapshot().active === before) {
             focusActiveOption = false;
+            scrollActiveIntoView = false;
+        }
     };
     viewScope.listen(card, 'keydown', event => {
         const s = popup.getSnapshot();
@@ -336,7 +459,9 @@ export function mountPopupSelectView(host, props, scope) {
                 // select/submit contract remains owned here.
                 const target = event.target;
                 if (target?.tagName === 'BUTTON'
-                    && target.getAttribute('role') === 'menuitem'
+                    && (target.getAttribute('role') === 'menuitem'
+                        || target.dataset?.optionAction === 'favorite'
+                        || target.classList?.contains('vcp-uiux-popup-select-favorite'))
                     && !target.disabled)
                     return;
                 event.preventDefault();
@@ -352,7 +477,10 @@ export function mountPopupSelectView(host, props, scope) {
             default: return; // ArrowLeft/Right fall through: native caret movement.
         }
     });
-    viewScope.listen(search, 'input', () => popup.setSearch(search.value));
+    viewScope.listen(search, 'input', () => {
+        scrollActiveIntoView = true; // 输入过滤词发生变化时，将焦点首项复位到可视区域
+        popup.setSearch(search.value);
+    });
     viewScope.listen(retryButton, 'click', () => popup.retry());
     viewScope.listen(document, 'pointerdown', event => {
         const s = popup.getSnapshot();
@@ -364,6 +492,18 @@ export function mountPopupSelectView(host, props, scope) {
         if (card.contains(target) || props.anchor?.contains(target))
             return;
         popup.dismiss();
+    }, { capture: true });
+    viewScope.listen(window, 'scroll', () => {
+        const s = popup.getSnapshot();
+        if (!s.open || s.confirming !== null)
+            return;
+        if (props.anchor && typeof props.anchor.getBoundingClientRect === 'function') {
+            const rect = props.anchor.getBoundingClientRect();
+            const viewportHeight = window.innerHeight || document.documentElement?.clientHeight || 800;
+            if (rect.bottom <= 0 || rect.top >= viewportHeight) {
+                popup.dismiss();
+            }
+        }
     }, { capture: true });
     const renderRows = (s) => {
         const previousRowsScope = rowsScope;
@@ -389,15 +529,19 @@ export function mountPopupSelectView(host, props, scope) {
             }
             row.setAttribute('role', optionRole);
             row.setAttribute('aria-disabled', String(disabled));
-            if (optionRole === 'menuitemradio')
+            const isActive = index === s.active;
+            row.dataset.active = String(isActive);
+            if (optionRole === 'menuitemradio') {
                 row.setAttribute('aria-checked', String(option.active === true));
-            else
-                row.setAttribute('aria-selected', String(index === s.active));
-            row.className = optionRole === 'menuitemradio'
-                ? 'vcp-uiux-popup-select-option'
-                : (index === s.active
+                row.className = isActive
+                    ? 'vcp-uiux-popup-select-option vcp-uiux-popup-select-option-active'
+                    : 'vcp-uiux-popup-select-option';
+            } else {
+                row.setAttribute('aria-selected', String(isActive));
+                row.className = isActive
                     ? 'vcp-uiux-popup-select-row vcp-uiux-popup-select-row-active'
-                    : 'vcp-uiux-popup-select-row');
+                    : 'vcp-uiux-popup-select-row';
+            }
             if (disabled)
                 row.classList.add(optionRole === 'menuitemradio' ? 'vcp-uiux-popup-select-option-disabled' : 'vcp-uiux-popup-select-row-disabled');
             const copy = document.createElement('span');
@@ -420,11 +564,8 @@ export function mountPopupSelectView(host, props, scope) {
                 const check = document.createElement('span');
                 check.className = optionRole === 'menuitemradio' ? 'vcp-uiux-popup-select-option-check' : 'vcp-uiux-popup-select-check';
                 check.setAttribute('aria-hidden', 'true');
-                if (option.active === true && grouped && optionRole === 'menuitemradio') {
+                if (option.active === true) {
                     mountUiuxModelSelectCheck(check);
-                }
-                else if (option.active === true) {
-                    mountSemanticIcon(check, { name: 'check', size: 16 }, nextRowsScope.child('uiux-popup-select-check'));
                 }
                 row.append(check);
             }
@@ -451,15 +592,23 @@ export function mountPopupSelectView(host, props, scope) {
                 actionRow.className = 'vcp-uiux-popup-select-action-row';
                 nextRowsScope.listen(row, 'click', () => { if (!disabled)
                     void popup.select(index); });
-                nextRowsScope.listen(row, 'mouseenter', () => { if (!disabled)
-                    popup.highlight(index); });
+                nextRowsScope.listen(row, 'mouseenter', () => {
+                    if (!disabled) {
+                        scrollActiveIntoView = false; // 严防死守：鼠标移动引发的高亮决不触发 scrollIntoView
+                        popup.highlight(index);
+                    }
+                });
                 actionRow.append(row, favorite);
                 return actionRow;
             }
             nextRowsScope.listen(row, 'click', () => { if (!disabled)
                 void popup.select(index); });
-            nextRowsScope.listen(row, 'mouseenter', () => { if (!disabled)
-                popup.highlight(index); });
+            nextRowsScope.listen(row, 'mouseenter', () => {
+                if (!disabled) {
+                    scrollActiveIntoView = false; // 严防死守：鼠标移动引发的高亮决不触发 scrollIntoView
+                    popup.highlight(index);
+                }
+            });
             return row;
         };
         if (grouped) {
@@ -487,9 +636,12 @@ export function mountPopupSelectView(host, props, scope) {
         }
         else
             rows.forEach((option, index) => listbox.append(renderOption(option, index)));
-        // Focus ownership sits with the search input, so scrolling the virtual
-        // highlight into view is explicit here (source useEffect on `active`).
-        listbox.querySelector('[aria-selected="true"], [aria-checked="true"]')?.scrollIntoView?.({ block: 'nearest' });
+        // 仅在明确需要滚动（如键盘上下移动或搜索词刷新）时执行，且靶点必须是真正的当前光标项
+        if (scrollActiveIntoView) {
+            scrollActiveIntoView = false;
+            const targetRow = listbox.querySelector('[data-active="true"]');
+            targetRow?.scrollIntoView?.({ block: 'nearest' });
+        }
         if (focusActiveOption) {
             focusActiveOption = false;
             const row = listbox.querySelectorAll('[role="menuitemradio"]')[s.active];

@@ -2,8 +2,8 @@
 
 const { getDb } = require("../core/db");
 const { getLogger } = require("../core/logger");
-const { parseJsonWithoutDuplicateKeys } = require("../protocol");
-const { SyncProtocolError, canonicalizeTopicFrame } = require("./canonical");
+const { parseJsonWithoutDuplicateKeys, WIRE_PROTOCOL_VERSION } = require("../protocol");
+const { SyncProtocolError } = require("./canonical");
 const {
   requireCompoundTopicStates,
   requireMessageDiffStates,
@@ -16,8 +16,6 @@ const {
   withSyncErrorContext,
 } = require("../error-contract");
 const {
-  MAX_NDJSON_MESSAGES,
-  MAX_NDJSON_TOPICS,
   NdjsonWriter,
   decodeNdjsonLine,
   readNdjsonLines,
@@ -40,7 +38,7 @@ function withCdsErrorContext(error, fallback = {}) {
       "cds_error",
       String(root?.code || fallback.code || "UNKNOWN"),
       "error",
-      `status=${root?.status ?? "n/a"} retryable=${root?.retryable ?? "n/a"} ${rawMessage.slice(0, 300)}`,
+      `status=${root?.status ?? "n/a"} retryable=${root?.retryable ?? "n/a"} ${rawMessage}`,
     );
   } catch {
     // 日志通道失败不得影响错误传播
@@ -177,15 +175,43 @@ class CentralSyncAdapter {
     return client;
   }
 
-  async reconcile({ maxAttempts = 30, retryDelayMs = 500 } = {}) {
-    const client = this.requireClient();
+  requestCds(method, pathname, body, options = {}) {
+    return this.requireClient().request(method, pathname, body, {
+      ...options,
+      timeoutMs: null,
+    });
+  }
 
+  async checkSyncVersion() {
+    let response;
+    try {
+      response = await this.requestCds("GET", "/v3/sync/version");
+    } catch (error) {
+      if (error?.status === 404) {
+        throw createSyncError(
+          "CDS_PROTOCOL_MISMATCH",
+          `VCP-CDS does not provide Wire ${WIRE_PROTOCOL_VERSION} sync; rebuild the CDS binary`,
+          { origin: "desktop_cds", stage: "startup" },
+        );
+      }
+      throw withCdsErrorContext(error, { stage: "startup" });
+    }
+    if (response?.wireVersion !== WIRE_PROTOCOL_VERSION) {
+      throw createSyncError(
+        "CDS_PROTOCOL_MISMATCH",
+        `VCP-CDS sync version mismatch: expected ${WIRE_PROTOCOL_VERSION}, received ${response?.wireVersion}`,
+        { origin: "desktop_cds", stage: "startup" },
+      );
+    }
+  }
+
+  async reconcile({ maxAttempts = 30, retryDelayMs = 500 } = {}) {
     // VCP-CDS 在发布 READY 后会启动一次后台 reconcile。MobileSync 紧接着
     // 初始化时可能与该任务争用 reconcile_lock，并收到可重试的 SERVICE_BUSY
     // (HTTP 429)。不能让这个瞬时状态阻止整个 HTTP/WS 同步路由注册。
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       try {
-        return await client.reconcile();
+        return await this.requireClient().reconcile();
       } catch (error) {
         const isBusy = error?.code === "SERVICE_BUSY";
         if (!isBusy || attempt === maxAttempts) {
@@ -204,15 +230,11 @@ class CentralSyncAdapter {
     throw new Error("VCP-CDS reconcile retry loop exhausted");
   }
 
-  async reconcileOwners(owners, stage = "owner_metadata") {
-    if (
-      !Array.isArray(owners) ||
-      owners.length === 0 ||
-      owners.length > 1_000
-    ) {
+  async reconcileOwners(owners, topicVersions, stage = "owner_metadata") {
+    if (!Array.isArray(owners) || owners.length === 0) {
       throw createSyncError(
         "SYNC_REQUEST_INVALID",
-        "Targeted CDS reconcile requires 1 to 1000 owners",
+        "Targeted CDS reconcile requires at least one owner",
         { origin: "desktop_plugin", stage },
       );
     }
@@ -228,12 +250,18 @@ class CentralSyncAdapter {
       }
       seen.add(key);
     }
+    if (!Array.isArray(topicVersions)) {
+      throw createSyncError(
+        "SYNC_REQUEST_INVALID",
+        "Targeted CDS reconcile requires topicVersions array",
+        { origin: "desktop_plugin", stage },
+      );
+    }
     try {
-      const response = await this.requireClient().request(
+      const response = await this.requestCds(
         "POST",
         "/v3/sync/owners/reconcile",
-        { owners },
-        { timeoutMs: 270_000 },
+        { owners, topicVersions },
       );
       if (
         !isRecord(response) ||
@@ -311,7 +339,7 @@ class CentralSyncAdapter {
       throw cdsProtocolError(
         "CDS recovery pull returned an incomplete topic set",
         "topic_metadata",
-        liveIds.slice(0, 8),
+        liveIds,
       );
     }
     for (const result of results) {
@@ -319,7 +347,7 @@ class CentralSyncAdapter {
         throw cdsProtocolError(
           "CDS recovery pull could not read committed topic metadata",
           "topic_metadata",
-          liveIds.slice(0, 8),
+          liveIds,
         );
       }
       states.set(result.topicId, { deleted: false, topic: result.data });
@@ -333,7 +361,7 @@ class CentralSyncAdapter {
       ? "topic_metadata"
       : "owner_metadata";
     try {
-      const response = await this.requireClient().request(
+      const response = await this.requestCds(
         "POST",
         "/v3/sync/manifest",
         {
@@ -373,7 +401,7 @@ class CentralSyncAdapter {
       ? "topic_metadata"
       : "owner_metadata";
     try {
-      const response = await this.requireClient().request(
+      const response = await this.requestCds(
         "POST",
         "/v3/sync/entities/pull",
         { items },
@@ -446,7 +474,7 @@ class CentralSyncAdapter {
       );
     }
     try {
-      const value = await this.requireClient().request(
+      const value = await this.requestCds(
         "POST",
         "/v3/sync/avatars/state",
         { ownerType, ownerId },
@@ -476,7 +504,7 @@ class CentralSyncAdapter {
     }
     try {
       const value = validateAvatarState(
-        await this.requireClient().request(
+        await this.requestCds(
           "POST",
           "/v3/sync/avatars/commit",
           { ownerType, ownerId },
@@ -505,11 +533,10 @@ class CentralSyncAdapter {
     const topics = requireCompoundTopicStates(payload);
     const expected = new Set(topics.map(topicIdentityKey));
     try {
-      const response = await this.requireClient().request(
+      const response = await this.requestCds(
         "POST",
         "/v3/sync/topic-diff",
         { topics },
-        { timeoutMs: 270_000 },
       );
       const changedKeys = Array.isArray(response?.changedTopics)
         ? response.changedTopics.map(topicIdentityKey)
@@ -540,11 +567,10 @@ class CentralSyncAdapter {
     const topics = requireMessageDiffStates(payload);
     const expected = new Set(topics.map(topicIdentityKey));
     try {
-      const response = await this.requireClient().request(
+      const response = await this.requestCds(
         "POST",
         "/v3/sync/message-diff",
         { topics },
-        { timeoutMs: 270_000 },
       );
       if (
         !isRecord(response) ||
@@ -566,7 +592,7 @@ class CentralSyncAdapter {
         throw cdsProtocolError(
           "CDS message diff response does not cover the requested topics",
           "messages",
-          topics.map((topic) => topic.topicId).slice(0, 8),
+          topics.map((topic) => topic.topicId),
         );
       }
       const results = [];
@@ -589,8 +615,10 @@ class CentralSyncAdapter {
             Object.keys(decision).sort().join("\0") !==
               "error\0ok\0ownerId\0ownerType\0topicId" ||
             !isCdsItemError(decision.error) ||
+            decision.pullAll !== undefined ||
             decision.pullMessageIds !== undefined ||
-            decision.pushTopic !== undefined ||
+            decision.pushMessageIds !== undefined ||
+            decision.pushDeletedMessages !== undefined ||
             decision.deleteMessages !== undefined
           ) {
             throw cdsProtocolError(
@@ -615,14 +643,31 @@ class CentralSyncAdapter {
         const deleteIds = Array.isArray(deleteMessages)
           ? deleteMessages.map((item) => item?.msgId)
           : [];
+        const pushDeletedMessages = decision.pushDeletedMessages;
+        const pushDeletedIds = Array.isArray(pushDeletedMessages)
+          ? pushDeletedMessages.map((item) => item?.msgId)
+          : [];
         if (
           Object.keys(decision).sort().join("\0") !==
-            "deleteMessages\0ok\0ownerId\0ownerType\0pullMessageIds\0pushTopic\0topicId" ||
+            "deleteMessages\0ok\0ownerId\0ownerType\0pullAll\0pullMessageIds\0pushDeletedMessages\0pushMessageIds\0topicId" ||
           decision.ok !== true ||
+          typeof decision.pullAll !== "boolean" ||
           !Array.isArray(decision.pullMessageIds) ||
           decision.pullMessageIds.some((id) => typeof id !== "string" || id.length === 0) ||
           new Set(decision.pullMessageIds).size !== decision.pullMessageIds.length ||
-          typeof decision.pushTopic !== "boolean" ||
+          !Array.isArray(decision.pushMessageIds) ||
+          decision.pushMessageIds.some((id) => typeof id !== "string" || id.length === 0) ||
+          new Set(decision.pushMessageIds).size !== decision.pushMessageIds.length ||
+          !Array.isArray(pushDeletedMessages) ||
+          pushDeletedMessages.some(
+            (item) =>
+              !isRecord(item) ||
+              typeof item.msgId !== "string" ||
+              item.msgId.length === 0 ||
+              !Number.isSafeInteger(item.deletedAt) ||
+              item.deletedAt < 0,
+          ) ||
+          new Set(pushDeletedIds).size !== pushDeletedIds.length ||
           !Array.isArray(deleteMessages) ||
           deleteMessages.some(
             (item) =>
@@ -634,6 +679,11 @@ class CentralSyncAdapter {
           ) ||
           new Set(deleteIds).size !== deleteIds.length ||
           deleteIds.some((msgId) => decision.pullMessageIds.includes(msgId)) ||
+          pushDeletedIds.some((msgId) => decision.pushMessageIds.includes(msgId)) ||
+          (decision.pullAll && (
+            decision.pullMessageIds.length > 0 || decision.pushMessageIds.length > 0 ||
+            pushDeletedMessages.length > 0 || deleteMessages.length > 0
+          )) ||
           decision.error !== undefined
         ) {
           throw cdsProtocolError(
@@ -645,8 +695,13 @@ class CentralSyncAdapter {
         results.push({
           ...resultIdentity,
           ok: true,
+          pullAll: decision.pullAll,
           pullMessageIds: decision.pullMessageIds,
-          pushTopic: decision.pushTopic,
+          pushMessageIds: decision.pushMessageIds,
+          pushDeletedMessages: pushDeletedMessages.map((item) => ({
+            msgId: item.msgId,
+            deletedAt: item.deletedAt,
+          })),
           deleteMessages: deleteMessages.map((item) => ({
             msgId: item.msgId,
             deletedAt: item.deletedAt,
@@ -659,8 +714,7 @@ class CentralSyncAdapter {
         code: "MESSAGE_DIFF_FAILED",
         origin: "desktop_cds",
         stage: "messages",
-        failedTopicIds:
-          topics.map((topic) => topic.topicId).slice(0, 8),
+        failedTopicIds: topics.map((topic) => topic.topicId),
       });
     }
   }
@@ -670,15 +724,14 @@ class CentralSyncAdapter {
     res.setHeader("Transfer-Encoding", "chunked");
     res.flushHeaders();
 
-    if (!Array.isArray(topics) || topics.length > MAX_NDJSON_TOPICS) {
+    if (!Array.isArray(topics)) {
       throw createSyncError(
         "SYNC_REQUEST_INVALID",
-        "Central pull requires at most 10000 topic selectors",
+        "Central pull requires a topic selector array",
         { stage: "messages" },
       );
     }
     const expected = new Map();
-    let requestedMessages = 0;
     const normalizedTopics = topics.map((topic) => {
       if (
         !topic ||
@@ -714,17 +767,6 @@ class CentralSyncAdapter {
           { stage: "messages", failedTopicIds: [topic.topicId] },
         );
       }
-      requestedMessages += topic.messageIds.length;
-      if (
-        topic.messageIds.length > 10_000 ||
-        requestedMessages > MAX_NDJSON_MESSAGES
-      ) {
-        throw createSyncError(
-          "SYNC_BUDGET_EXCEEDED",
-          "Central pull exceeds the message count budget",
-          { stage: "messages", failedTopicIds: [topic.topicId] },
-        );
-      }
       expected.set(requestKey, topic);
       return {
         topicId: topic.topicId,
@@ -736,11 +778,22 @@ class CentralSyncAdapter {
 
     const writer = new NdjsonWriter(res);
     const seen = new Set();
+    const upstreamController = new AbortController();
+    const releaseUpstreamListeners = () => {
+      res.removeListener("close", abortUpstream);
+      res.removeListener("finish", releaseUpstreamListeners);
+    };
+    const abortUpstream = () => {
+      releaseUpstreamListeners();
+      upstreamController.abort();
+    };
+    res.once("close", abortUpstream);
+    res.once("finish", releaseUpstreamListeners);
     for await (const rawFrame of this.requireClient().requestNdjson(
       "POST",
       "/v3/sync/messages/pull",
       { topics: normalizedTopics },
-      { timeoutMs: 270_000 },
+      { signal: upstreamController.signal, maxLineBytes: Infinity },
     )) {
       if (rawFrame?.kind === "streamError") {
         if (!isCdsItemError(rawFrame.error) || Object.keys(rawFrame).length !== 2) {
@@ -799,14 +852,17 @@ class CentralSyncAdapter {
             [topicId],
           );
         }
+        const wireCode = rawFrame.error.code === "BUDGET_EXCEEDED"
+          ? "SYNC_BUDGET_EXCEEDED"
+          : "SYNC_MESSAGE_READ_FAILED";
         await writer.write({
           kind: "topic",
           topicId,
           ownerType: rawFrame.ownerType,
           ownerId: rawFrame.ownerId,
           ok: false,
-          error: mapCdsItemError(rawFrame.error, "SYNC_MESSAGE_READ_FAILED", {
-            code: "SYNC_MESSAGE_READ_FAILED",
+          error: mapCdsItemError(rawFrame.error, wireCode, {
+            code: wireCode,
             origin: "desktop_cds",
             stage: "messages",
             failedTopicIds: [topicId],
@@ -821,29 +877,18 @@ class CentralSyncAdapter {
           [topicId],
         );
       }
-      const canonical = canonicalizeTopicFrame(rawFrame, {
-        includeContentHash: false,
-      });
-      if (canonical.topicIdRewrites > 0) {
-        getLogger().logInfo(
-          "central",
-          `topicId 归一化：${topicId} 有 ${canonical.topicIdRewrites} 条消息重写为 frame topic（${canonical.topicIdRewriteSamples.join("; ")}）`,
-          "warn",
-        );
-      }
       await writer.write({
         kind: "topic",
         topicId,
-        ownerType: canonical.frame.ownerType,
-        ownerId: canonical.frame.ownerId,
+        ownerType: rawFrame.ownerType,
+        ownerId: rawFrame.ownerId,
         ok: true,
-        messages: canonical.frame.messages,
-        ...(canonical.frame.legacyAttachmentWarnings === undefined
+        messages: rawFrame.messages,
+        ...(rawFrame.legacyAttachmentWarnings === undefined
           ? {}
           : {
-              legacyAttachmentWarnings:
-                canonical.frame.legacyAttachmentWarnings,
-              warningSamples: canonical.frame.warningSamples,
+              legacyAttachmentWarnings: rawFrame.legacyAttachmentWarnings,
+              warningSamples: rawFrame.warningSamples,
             }),
       });
     }
@@ -853,7 +898,7 @@ class CentralSyncAdapter {
         .map(([, request]) => request.topicId);
       throw createSyncError(
         "SYNC_MESSAGE_READ_FAILED",
-        `CDS pull omitted topics: ${missing.slice(0, 8).join(", ")}`,
+        `CDS pull omitted topics: ${missing.join(", ")}`,
         { origin: "desktop_cds", stage: "messages", failedTopicIds: missing },
       );
     }
@@ -871,9 +916,9 @@ class CentralSyncAdapter {
     const db = this.compatibilityDb || getDb();
     if (!db) throw new Error("Central compatibility index is unavailable");
 
-    const client = this.requireClient();
     const writer = new NdjsonWriter(res);
     const seen = new Set();
+    const topics = [];
     const avatarPaths = new Map();
     const resolveAgentAvatarPath = (agentId) => {
       if (!avatarPaths.has(agentId)) {
@@ -886,8 +931,6 @@ class CentralSyncAdapter {
       }
       return avatarPaths.get(agentId);
     };
-    let topicCount = 0;
-    let messageCount = 0;
     for await (const line of readNdjsonLines(req)) {
       let topicId = null;
       let ownerType = null;
@@ -922,7 +965,6 @@ class CentralSyncAdapter {
             "Central message push requires exact topic owner identity and messages",
           );
         }
-        topicCount += 1;
         const liveIds = new Set();
         for (const message of frame.messages) {
           if (
@@ -954,19 +996,6 @@ class CentralSyncAdapter {
             );
           }
           deletedIds.add(tombstone.msgId);
-        }
-        const topicMessageCount =
-          frame.messages.length + frame.deletedMessages.length;
-        messageCount += topicMessageCount;
-        if (
-          topicCount > MAX_NDJSON_TOPICS ||
-          topicMessageCount > 10_000 ||
-          messageCount > MAX_NDJSON_MESSAGES
-        ) {
-          throw new SyncProtocolError(
-            "Central message push exceeds its count budget",
-            "SYNC_BUDGET_EXCEEDED",
-          );
         }
         const requestKey = topicIdentityKey(frame);
         if (seen.has(requestKey)) {
@@ -1003,59 +1032,15 @@ class CentralSyncAdapter {
           });
           continue;
         }
-        const result = await client.request(
-          "POST",
-          "/v3/sync/messages/push",
-          {
-            topicId,
-            ownerType: frame.ownerType,
-            ownerId: frame.ownerId,
-            messages: projected.messages,
-            deletedMessages: frame.deletedMessages,
-          },
-          { timeoutMs: 270_000 },
-        );
-        if (
-          result?.topicId !== topicId ||
-          result?.ownerType !== ownerType ||
-          result?.ownerId !== ownerId ||
-          typeof result?.ok !== "boolean" ||
-          Object.keys(result).length !== (result.ok ? 4 : 5) ||
-          (result.ok ? result.error !== undefined : !isCdsItemError(result.error))
-        ) {
-          throw createSyncError(
-            "SYNC_PROTOCOL_INVALID",
-            `CDS returned an invalid push result for ${topicId}`,
-            { origin: "desktop_cds", stage: "messages", failedTopicIds: [topicId] },
-          );
-        }
-        if (!result.ok) {
-          throw withCdsErrorContext(
-            mapCdsItemError(
-              result.error,
-              result.error.code === "SNAPSHOT_STALE"
-                ? "SYNC_SNAPSHOT_STALE"
-                : "SYNC_MESSAGE_WRITE_FAILED",
-              {
-                origin: "desktop_cds",
-                stage: "messages",
-                failedTopicIds: [topicId],
-              },
-            ),
-            {
-              code: "SYNC_MESSAGE_WRITE_FAILED",
-              origin: "desktop_cds",
-              stage: "messages",
-              failedTopicIds: [topicId],
-            },
-          );
-        }
-        await writer.write({
-          kind: "topic",
+        topics.push({
           topicId,
           ownerType,
           ownerId,
-          ok: true,
+          messages: projected.messages.map((message) => ({
+            ...message,
+            contentHash: projected.messageHashes.get(message.id),
+          })),
+          deletedMessages: frame.deletedMessages,
         });
       } catch (error) {
         if (
@@ -1078,6 +1063,63 @@ class CentralSyncAdapter {
             origin: "desktop_cds",
             stage: "messages",
             failedTopicIds: [topicId],
+          }),
+        });
+      }
+    }
+    if (topics.length > 0) {
+      let response;
+      try {
+        response = await this.requestCds(
+          "POST",
+          "/v3/sync/messages/push-batch",
+          { topics },
+        );
+      } catch (error) {
+        throw withCdsErrorContext(error, {
+          code: "SYNC_MESSAGE_WRITE_FAILED",
+          stage: "messages",
+          failedTopicIds: topics.map((topic) => topic.topicId),
+        });
+      }
+      const pending = new Set(topics.map(topicIdentityKey));
+      if (!Array.isArray(response?.results) || response.results.length !== topics.length) {
+        throw cdsProtocolError("CDS push batch omitted topic results", "messages");
+      }
+      for (const result of response.results) {
+        const key = topicIdentityKey(result);
+        if (
+          !pending.delete(key) ||
+          typeof result.ok !== "boolean" ||
+          Object.keys(result).length !== (result.ok ? 4 : 5) ||
+          (result.ok ? result.error !== undefined : !isCdsItemError(result.error))
+        ) {
+          throw cdsProtocolError("CDS push batch returned an invalid topic result", "messages");
+        }
+      }
+      // CDS returns only after this request's Owner roots and search index are committed.
+      for (const result of response.results) {
+        const identity = {
+          topicId: result.topicId,
+          ownerType: result.ownerType,
+          ownerId: result.ownerId,
+        };
+        await writer.write({
+          kind: "topic",
+          ...identity,
+          ok: result.ok,
+          ...(result.ok ? {} : {
+            error: mapCdsItemError(
+              result.error,
+              result.error.code === "SNAPSHOT_STALE"
+                ? "SYNC_SNAPSHOT_STALE"
+                : "SYNC_MESSAGE_WRITE_FAILED",
+              {
+                origin: "desktop_cds",
+                stage: "messages",
+                failedTopicIds: [result.topicId],
+              },
+            ),
           }),
         });
       }
@@ -1131,7 +1173,7 @@ class CentralSyncAdapter {
     }
 
     try {
-      const result = await this.requireClient().request(
+      const result = await this.requestCds(
         "POST",
         "/v3/sync/entities/delete",
         target,
@@ -1174,8 +1216,7 @@ class CentralSyncAdapter {
         "Central message deletion requires valid owner, topicId, msgId, and deletedAt",
       );
     }
-    const client = this.requireClient();
-    const result = await client.request(
+    const result = await this.requestCds(
       "POST",
       "/v3/sync/messages/push",
       {
@@ -1185,7 +1226,6 @@ class CentralSyncAdapter {
         messages: [],
         deletedMessages: [{ msgId, deletedAt }],
       },
-      { timeoutMs: 270_000 },
     );
     if (
       result?.topicId !== topicId ||

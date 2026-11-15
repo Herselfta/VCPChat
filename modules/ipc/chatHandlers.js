@@ -5,10 +5,42 @@ const path = require('path');
 const crypto = require('crypto');
 const contextSanitizer = require('../contextSanitizer');
 const { SenderTaskRegistry } = require('../services/senderTaskRegistry');
+const { createToolLoopHandoff } = require('../services/toolLoopHandoff');
 const {
     resolveRememberedAttachmentDirectory,
     rememberAttachmentDirectory
 } = require('../services/attachmentDialogState');
+const topicTitleManager = require('../../Groupmodules/topicTitleManager');
+const { beginTrajectoryCall, clearTrajectoryOf, sessionKeyFromContext, sourceFromContext } = require('../modelTrajectory');
+const { observeAgentMood, teeCall } = require('../agentMood');
+const { HistoryMutationQueue } = require('../services/historyMutationQueue');
+const workspaceHandlers = require('./workspaceHandlers');
+const { removeSideChatChildrenOfParent } = require('./sideChatHandlers');
+const { hostHooks } = require('../hostHooks');
+
+/**
+ * 若 filePath 属于已登记工作区且是文本/代码文件，创建真实路径实时引用；否则返回 null，
+ * 调用方继续走复制附件逻辑。超出大小上限等失败同样回退复制，不阻断附件添加。
+ */
+async function tryCreateWorkspaceLiveReference(filePath, displayName, fileTypeHint) {
+    if (typeof filePath !== 'string' || !filePath) return null;
+    const fileManager = require('../fileManager');
+    const owner = workspaceHandlers.resolveWorkspaceFile(filePath);
+    if (!owner || !fileManager.isLiveReferenceCandidate(owner.absolutePath, { workspace: true })) return null;
+    try {
+        const liveRef = await fileManager.createLiveFileReference(
+            owner.absolutePath,
+            displayName || path.basename(owner.absolutePath),
+            fileTypeHint || 'text/plain',
+            { workspace: { workspaceId: owner.workspaceId, alias: owner.alias, relPath: owner.relPath } }
+        );
+        console.log(`[ChatHandlers] Attached workspace live reference ${owner.alias}:${owner.relPath}`);
+        return liveRef;
+    } catch (error) {
+        console.warn(`[ChatHandlers] Workspace live reference failed for ${filePath}, falling back to copy:`, error.message);
+        return null;
+    }
+}
 
 function stableStringify(value) {
     if (value === null || typeof value !== 'object') {
@@ -85,7 +117,7 @@ function buildRequestContext(context, requestId) {
         topicId: topicId || undefined,
         ownerType: context.isGroupMessage === true ? 'group' : 'agent',
         isGroupMessage: context.isGroupMessage === true,
-        // 批7-A：主动话题标记透传（服务端回复闭环）。注意：vcpClient.js 有同构副本，改动需同步。
+        // 批7-A：主动话题标记透传（服务端回复闭环）。同构副本 vcpClient.js 已随上游重构退役。
         isProactiveTopic: context.isProactiveTopic === true
     };
 }
@@ -93,7 +125,7 @@ function buildRequestContext(context, requestId) {
 function stripInternalMessageMetadata(messages) {
     return messages.map(message => {
         if (!message || typeof message !== 'object') return message;
-        const { __vcpchatTimestampMeta, ...cleanMessage } = message;
+        const { __vcpchatTimestampMeta, __vcpContextCheckpoint, ...cleanMessage } = message;
         return cleanMessage;
     });
 }
@@ -138,6 +170,7 @@ function omitUnsetOptionalModelParams(modelConfig = {}) {
 let ipcHandlersRegistered = false;
 const flowlockClaimLocks = new Map();
 const vcpStreamTasks = new SenderTaskRegistry({ label: 'vcp-stream-tasks' });
+const INTERRUPT_TIMEOUT_MS = 5000;
 
 function getVcpStreamTaskSnapshot() {
     return vcpStreamTasks.snapshot();
@@ -181,8 +214,26 @@ function initialize(mainWindow, context) {
         getMusicState,
         fileWatcher,
         agentConfigManager,
-        settingsManager
+        settingsManager,
+        historyMutationQueue = new HistoryMutationQueue({ userDataDir: USER_DATA_DIR, fileWatcher })
     } = context;
+
+    const activeHandoffs = new Map();
+    const handoffs = createToolLoopHandoff({
+        async sendControl(payload, transport) {
+            const url = new URL('/v1/interrupt', transport.url);
+            const response = await fetch(url.toString(), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${transport.apiKey}` },
+                body: JSON.stringify(payload),
+                signal: AbortSignal.timeout(5000),
+            });
+            const receipt = await response.json();
+            return response.ok && receipt.success === true
+                ? receipt : { success: false, error: receipt.error || receipt.message || `HTTP ${response.status}` };
+        },
+    });
+    context.topicAdmission?.subscribe?.(entries => handoffs.updateEntries(entries));
 
     // Ensure the watcher is in a clean state on initialization
     if (fileWatcher) {
@@ -204,9 +255,33 @@ function initialize(mainWindow, context) {
                     return { success: false, code: 'MANAGER_UNAVAILABLE', error: 'AgentConfigManager 未初始化。' };
                 }
 
+                const completingMessageId = typeof constraints.completingMessageId === 'string' && constraints.completingMessageId.trim()
+                    ? constraints.completingMessageId.trim()
+                    : null;
+                const activeSnapshot = vcpStreamTasks.snapshot();
+                const hasOtherActiveStreamForAgent = Array.isArray(activeSnapshot?.tasks)
+                    && activeSnapshot.tasks.some(task =>
+                        task?.agentId === agentId
+                        && !task?.isGroupMessage
+                        && (!completingMessageId || task.messageId !== completingMessageId)
+                    );
+                if (hasOtherActiveStreamForAgent) {
+                    return {
+                        success: false,
+                        code: 'AGENT_STREAM_ACTIVE',
+                        error: '目标 Agent 当前仍有正在执行的单聊流或工具循环，延后认领。'
+                    };
+                }
+
                 const config = await agentConfigManager.readAgentConfig(agentId);
                 const topics = Array.isArray(config.topics) ? config.topics : [];
-                const requestId = typeof constraints.requestId === 'string' ? constraints.requestId : null;
+                const requestId = typeof constraints.requestId === 'string' && constraints.requestId.trim()
+                    ? constraints.requestId.trim()
+                    : null;
+                const topicId = typeof constraints.topicId === 'string' && constraints.topicId.trim()
+                    ? constraints.topicId.trim()
+                    : null;
+                const strictConflict = constraints.strictConflict === true;
                 const createdAfter = Number.isFinite(constraints.createdAfter) ? constraints.createdAfter : null;
                 const candidates = [];
 
@@ -215,6 +290,7 @@ function initialize(mainWindow, context) {
                     if (!request || request.status !== 'pending') continue;
                     if (request.requestedByAgentId !== agentId) continue;
                     if (requestId && request.requestId !== requestId) continue;
+                    if (topicId && topic.id !== topicId) continue;
                     if (createdAfter !== null && request.createdAt < createdAfter) continue;
 
                     const historyPath = path.join(USER_DATA_DIR, agentId, 'topics', topic.id, 'history.json');
@@ -241,7 +317,7 @@ function initialize(mainWindow, context) {
                 if (candidates.length === 0) {
                     return { success: false, code: 'NOT_FOUND', error: '没有符合约束的 pending Flowlock 请求。' };
                 }
-                if (candidates.length > 1) {
+                if (candidates.length > 1 && strictConflict && !requestId && !topicId) {
                     return {
                         success: false,
                         code: 'CONFLICT',
@@ -254,25 +330,48 @@ function initialize(mainWindow, context) {
                     };
                 }
 
-                const [{ topic, request }] = candidates;
+                candidates.sort((left, right) => {
+                    const leftTime = Number(left.request.createdAt || left.topic.createdAt || 0);
+                    const rightTime = Number(right.request.createdAt || right.topic.createdAt || 0);
+                    return rightTime - leftTime;
+                });
+
+                const [{ topic, request }, ...staleCandidates] = candidates;
+                const staleRequestIds = new Set(staleCandidates.map(entry => entry.request.requestId));
+                const now = Date.now();
                 let claimed = false;
                 await agentConfigManager.updateAgentConfig(agentId, existing => ({
                     ...existing,
                     topics: (existing.topics || []).map(item => {
-                        if (item.id !== topic.id) return item;
-                        const current = item.flowlockRequest;
-                        if (!current || current.requestId !== request.requestId || current.status !== 'pending') {
-                            return item;
-                        }
-                        claimed = true;
-                        return {
-                            ...item,
-                            flowlockRequest: {
-                                ...current,
-                                status: 'consumed',
-                                consumedAt: Date.now()
+                        if (item.id === topic.id) {
+                            const current = item.flowlockRequest;
+                            if (!current || current.requestId !== request.requestId || current.status !== 'pending') {
+                                return item;
                             }
-                        };
+                            claimed = true;
+                            return {
+                                ...item,
+                                flowlockRequest: {
+                                    ...current,
+                                    status: 'consumed',
+                                    consumedAt: now
+                                }
+                            };
+                        }
+                        if (!requestId && !topicId
+                            && item.flowlockRequest?.status === 'pending'
+                            && staleRequestIds.has(item.flowlockRequest.requestId)) {
+                            return {
+                                ...item,
+                                flowlockRequest: {
+                                    ...item.flowlockRequest,
+                                    status: 'superseded',
+                                    supersededByRequestId: request.requestId,
+                                    supersededAt: now
+                                }
+                            };
+                        }
+                        return item;
                     })
                 }));
 
@@ -335,8 +434,10 @@ function initialize(mainWindow, context) {
     ipcMain.handle('list-pending-flowlock-topics', async () => {
         const result = [];
         try {
-            const agentIds = await fs.readdir(AGENT_DIR);
-            for (const agentId of agentIds) {
+            const entries = await fs.readdir(AGENT_DIR, { withFileTypes: true });
+            for (const entry of entries) {
+                if (!entry.isDirectory()) continue;
+                const agentId = entry.name;
                 try {
                     const config = agentConfigManager
                         ? await agentConfigManager.readAgentConfig(agentId)
@@ -498,13 +599,94 @@ function initialize(mainWindow, context) {
         }
     });
 
+    ipcMain.handle('regenerate-agent-topic-title', async (event, agentId, topicId) => {
+        if (!agentId || !topicId) {
+            return { success: false, error: 'Agent ID 或话题 ID 不能为空。' };
+        }
+        try {
+            const agentConfig = agentConfigManager
+                ? await agentConfigManager.readAgentConfig(agentId)
+                : await fs.readJson(path.join(AGENT_DIR, agentId, 'config.json'));
+            const topic = agentConfig?.topics?.find(candidate => candidate.id === topicId);
+            if (!topic) {
+                return { success: false, error: `未找到 Agent 话题 ${topicId}。` };
+            }
+
+            const historyFile = path.join(USER_DATA_DIR, agentId, 'topics', topicId, 'history.json');
+            let history = [];
+            if (await fs.pathExists(historyFile)) {
+                history = await fs.readJson(historyFile);
+            }
+            const effectiveMessageCount = Array.isArray(history)
+                ? history.filter(message => message && message.role !== 'system' && message.isThinking !== true).length
+                : 0;
+            if (effectiveMessageCount === 0) {
+                return { success: false, error: '该话题还没有可用于生成标题的对话。' };
+            }
+
+            const settingsPath = path.join(APP_DATA_ROOT_IN_PROJECT, 'settings.json');
+            let settings = {};
+            if (await fs.pathExists(settingsPath)) {
+                settings = await fs.readJson(settingsPath);
+            }
+            const globalVcpSettings = {
+                vcpUrl: settings.vcpServerUrl,
+                vcpApiKey: settings.vcpApiKey,
+                userName: settings.userName || '用户',
+                topicSummaryModel: settings.topicSummaryModel
+            };
+            if (!globalVcpSettings.vcpUrl) {
+                return { success: false, error: '请先在全局设置中配置 VCP 服务器 URL。' };
+            }
+
+            const newTitle = await topicTitleManager.generateTitleForHistory(history, globalVcpSettings, { agentId, topicId });
+            if (!newTitle) {
+                return { success: false, error: 'AI 未能生成有效的话题标题。' };
+            }
+
+            let savedTopics = null;
+            if (agentConfigManager) {
+                await agentConfigManager.updateAgentConfig(agentId, existingConfig => {
+                    if (!existingConfig.topics || !Array.isArray(existingConfig.topics)) {
+                        return existingConfig;
+                    }
+                    const updatedConfig = { ...existingConfig, topics: [...existingConfig.topics] };
+                    const topicIndex = updatedConfig.topics.findIndex(t => t.id === topicId);
+                    if (topicIndex !== -1) {
+                        updatedConfig.topics[topicIndex] = { ...updatedConfig.topics[topicIndex], name: newTitle };
+                    }
+                    return updatedConfig;
+                });
+                const updatedConfig = await agentConfigManager.readAgentConfig(agentId);
+                savedTopics = updatedConfig.topics;
+            } else {
+                const configPath = path.join(AGENT_DIR, agentId, 'config.json');
+                const config = await fs.readJson(configPath);
+                const topicIndex = (config.topics || []).findIndex(t => t.id === topicId);
+                if (topicIndex !== -1) {
+                    config.topics[topicIndex].name = newTitle;
+                    await fs.writeJson(configPath, config, { spaces: 2 });
+                    savedTopics = config.topics;
+                }
+            }
+
+            return {
+                success: true,
+                newTitle,
+                topics: savedTopics,
+                sourceMessageCount: Math.min(effectiveMessageCount, topicTitleManager.MIN_MESSAGES_FOR_SUMMARY)
+            };
+        } catch (error) {
+            console.error(`[ChatHandlers] 重新生成 Agent ${agentId} 话题 ${topicId} 标题失败:`, error);
+            return { success: false, error: error.message };
+        }
+    });
+
     ipcMain.handle('get-chat-history', async (event, agentId, topicId) => {
         if (!topicId) return { error: `获取Agent ${agentId} 聊天历史失败: topicId 未提供。` };
         try {
             const historyFile = path.join(USER_DATA_DIR, agentId, 'topics', topicId, 'history.json');
-            await fs.ensureDir(path.dirname(historyFile));
-
-
+            // 只读获取历史绝不创建目录，防止已删除的话题被并发的列表未读统计或懒加载重新创建出空文件夹
             if (await fs.pathExists(historyFile)) {
                 return await fs.readJson(historyFile);
             }
@@ -515,20 +697,18 @@ function initialize(mainWindow, context) {
         }
     });
 
-    ipcMain.handle('save-chat-history', async (event, agentId, topicId, history) => {
-        if (!topicId) return { error: `保存Agent ${agentId} 聊天历史失败: topicId 未提供。` };
+    ipcMain.handle('save-chat-history', async (event, agentId, topicId, history, options) => {
+        if (!agentId || !topicId || !Array.isArray(history)) {
+            return { success: false, error: `保存Agent ${agentId} 聊天历史失败: 参数无效。` };
+        }
         try {
-            if (fileWatcher) {
-                fileWatcher.signalInternalSave();
-            }
-            const historyDir = path.join(USER_DATA_DIR, agentId, 'topics', topicId);
-            await fs.ensureDir(historyDir);
-            const historyFile = path.join(historyDir, 'history.json');
-            await fs.writeJson(historyFile, history, { spaces: 2 });
+            await historyMutationQueue.replace(
+                { itemId: agentId, itemType: 'agent', topicId }, history,
+                { requireExisting: true, expectedHistory: options?.expectedHistory });
             return { success: true };
         } catch (error) {
             console.error(`保存Agent ${agentId} 话题 ${topicId} 聊天历史失败:`, error);
-            return { error: error.message };
+            return { success: false, error: error.message }; // 同群组：调用方都按 success === false 判失败
         }
     });
 
@@ -593,15 +773,15 @@ function initialize(mainWindow, context) {
                     creatorSource: "ui"
                 };
 
-                await agentConfigManager.updateAgentConfig(agentId, existingConfig => ({
+                const update = await agentConfigManager.updateAgentConfig(agentId, existingConfig => ({
                     ...existingConfig,
                     topics: [newTopic, ...(existingConfig.topics || [])]
-                }));
-                const updatedConfig = await agentConfigManager.readAgentConfig(agentId);
-
-                const topicHistoryDir = path.join(USER_DATA_DIR, agentId, 'topics', newTopicId);
-                await fs.ensureDir(topicHistoryDir);
-                await fs.writeJson(path.join(topicHistoryDir, 'history.json'), [], { spaces: 2 });
+                }), { afterWrite: async () => {
+                    const topicHistoryDir = path.join(USER_DATA_DIR, agentId, 'topics', newTopicId);
+                    await fs.ensureDir(topicHistoryDir);
+                    await fs.writeJson(path.join(topicHistoryDir, 'history.json'), [], { spaces: 2 });
+                } });
+                const updatedConfig = update.config;
 
                 return { success: true, topicId: newTopicId, topicName: newTopic.name, topics: updatedConfig.topics };
             } else {
@@ -642,19 +822,37 @@ function initialize(mainWindow, context) {
                     }
                     remainingTopics = filtered;
                     return { ...existingConfig, topics: filtered };
-                });
-
-                if (replacementCreated) {
-                    const replacementTopicHistoryDir = path.join(USER_DATA_DIR, agentId, 'topics', replacementTopicId);
-                    await fs.ensureDir(replacementTopicHistoryDir);
-                    const historyPath = path.join(replacementTopicHistoryDir, 'history.json');
-                    if (!await fs.pathExists(historyPath)) {
-                        await fs.writeJson(historyPath, [], { spaces: 2 });
+                }, { afterWrite: async () => {
+                    if (replacementCreated) {
+                        const replacementTopicHistoryDir = path.join(USER_DATA_DIR, agentId, 'topics', replacementTopicId);
+                        await fs.ensureDir(replacementTopicHistoryDir);
+                        const historyPath = path.join(replacementTopicHistoryDir, 'history.json');
+                        if (!await fs.pathExists(historyPath)) await fs.writeJson(historyPath, [], { spaces: 2 });
+                    }
+                    const topicDataDir = path.join(USER_DATA_DIR, agentId, 'topics', topicIdToDelete);
+                    await historyMutationQueue.run(
+                        { itemId: agentId, itemType: 'agent', topicId: topicIdToDelete },
+                        () => fs.remove(topicDataDir)
+                    );
+                } });
+                const topicBackupPath = path.join(AGENT_DIR, agentId, 'config.topic.backup.json');
+                if (await fs.pathExists(topicBackupPath)) {
+                    try {
+                        const topicBackup = await fs.readJson(topicBackupPath);
+                        if (topicBackup && Array.isArray(topicBackup.topics)) {
+                            const nextTopics = topicBackup.topics.filter(topic => topic && topic.id !== topicIdToDelete);
+                            if (nextTopics.length !== topicBackup.topics.length) {
+                                topicBackup.topics = nextTopics;
+                                await fs.writeJson(topicBackupPath, topicBackup, { spaces: 2 });
+                            }
+                        }
+                    } catch (backupErr) {
+                        console.warn('[delete-topic] Failed to prune config.topic.backup.json:', backupErr);
                     }
                 }
-
-                const topicDataDir = path.join(USER_DATA_DIR, agentId, 'topics', topicIdToDelete);
-                if (await fs.pathExists(topicDataDir)) await fs.remove(topicDataDir);
+                await clearTrajectoryOf({ agentId, topicId: topicIdToDelete });
+                await removeSideChatChildrenOfParent({ USER_DATA_DIR, agentId, parentTopicId: topicIdToDelete })
+                    .catch(err => console.warn('[delete-topic] Failed to remove side chats:', err));
 
                 return { success: true, remainingTopics };
             } else {
@@ -687,7 +885,8 @@ function initialize(mainWindow, context) {
                 }
 
                 const fileManager = require('../fileManager');
-                storedFileObject = await fileManager.storeFile(fileData.path, originalFileName, agentId, topicId, fileTypeHint);
+                storedFileObject = await tryCreateWorkspaceLiveReference(fileData.path, originalFileName, fileTypeHint)
+                    || await fileManager.storeFile(fileData.path, originalFileName, agentId, topicId, fileTypeHint);
             } else if (fileData.type === 'base64') {
                 const fileManager = require('../fileManager');
                 const originalFileName = `pasted_image_${Date.now()}.${fileData.extension || 'png'}`;
@@ -765,7 +964,8 @@ function initialize(mainWindow, context) {
                     }
 
                     const fileManager = require('../fileManager');
-                    const storedFile = await fileManager.storeFile(filePath, originalName, agentId, topicId, fileTypeHint);
+                    const storedFile = await tryCreateWorkspaceLiveReference(filePath, originalName, fileTypeHint)
+                        || await fileManager.storeFile(filePath, originalName, agentId, topicId, fileTypeHint);
                     storedFilesInfo.push(storedFile);
                 } catch (error) {
                     console.error(`[Main - select-files-to-send] Error storing file ${filePath}:`, error);
@@ -833,9 +1033,34 @@ function initialize(mainWindow, context) {
                     }
                 }
 
+                const fileManager = require('../fileManager');
+
+                // 工作区文件（@工作区 / 拖拽 / 分享）：识别为真实路径实时引用。
+                if (typeof fileData.path === 'string') {
+                    const workspaceRef = await tryCreateWorkspaceLiveReference(fileData.path, fileData.name, fileTypeHint);
+                    if (workspaceRef) {
+                        storedFilesInfo.push({ success: true, attachment: workspaceRef, name: fileData.name });
+                        continue;
+                    }
+                }
+
+                // @笔记：以实时引用方式附加真实笔记文件，不复制到 attachments 目录。
+                // AI 拿到的是笔记区真实路径，可直接修改；用户更新笔记后上下文也会同步。
+                if (fileData.liveReference === true
+                    && typeof fileData.path === 'string'
+                    && fileManager.isLiveReferenceCandidate(fileData.path)) {
+                    try {
+                        const liveRef = await fileManager.createLiveFileReference(fileData.path, fileData.name, fileTypeHint || 'text/plain');
+                        console.log(`[Main - handle-file-drop] Attached live note reference: ${liveRef.internalPath}`);
+                        storedFilesInfo.push({ success: true, attachment: liveRef, name: fileData.name });
+                        continue;
+                    } catch (liveError) {
+                        console.warn(`[Main - handle-file-drop] Live reference failed for ${fileData.path}, falling back to copy:`, liveError.message);
+                    }
+                }
+
                 console.log(`[Main - handle-file-drop] Attempting to store dropped file: ${fileData.name} (Type: ${fileTypeHint}) for Agent: ${agentId}, Topic: ${topicId}`);
 
-                const fileManager = require('../fileManager');
                 const storedFile = await fileManager.storeFile(fileSource, fileData.name, agentId, topicId, fileTypeHint);
                 storedFilesInfo.push({ success: true, attachment: storedFile, name: fileData.name });
 
@@ -905,15 +1130,24 @@ function initialize(mainWindow, context) {
         const streamChannel = 'vcp-stream-event'; // Use a single, unified channel for all stream events.
         const streamOperationId = `${messageId}:${Date.now().toString(36)}:${Math.random().toString(36).slice(2, 10)}`;
 
+        let handoff = null;
         let streamTask = null;
         let streamTaskDetached = false;
+        let trajectoryCall = null; // 侧栏「调用轨迹」的记录句柄；记录器自己吞掉一切异常
         const finishStreamTask = () => {
+            handoff?.finish();
+            if (activeHandoffs.get(messageId)?.handle === handoff) activeHandoffs.delete(messageId);
             if (!streamTask) return;
             vcpStreamTasks.finish(event.sender, messageId);
             streamTask = null;
         };
         const sendStreamPayload = payload => {
-            if (streamTask?.controller.signal.aborted || event.sender.isDestroyed()) return false;
+            const aborted = streamTask?.controller.signal.aborted === true;
+            // 挂钩的功能只看事件不看窗口；用户中止时把收尾当作正常结束。
+            if (!isGroupCall && !(aborted && payload.type === 'data')) {
+                hostHooks.emit('chat:stream-payload', aborted ? { ...payload, type: 'end', aborted: true } : payload);
+            }
+            if (aborted || event.sender.isDestroyed()) return false;
             try {
                 event.sender.send(streamChannel, { ...payload, streamOperationId });
                 return true;
@@ -975,11 +1209,19 @@ function initialize(mainWindow, context) {
                 // 内部元数据仅用于最终请求体生成 vcpchatExtensions，不会进入 messages[]。
                 if (msg.__vcpchatTimestampMeta) sanitizedMsg.__vcpchatTimestampMeta = msg.__vcpchatTimestampMeta;
 
+                if (msg.role === 'user' && msg.__vcpContextCheckpoint === true) sanitizedMsg.__vcpContextCheckpoint = true;
+
                 return sanitizedMsg;
             });
         } catch (validationError) {
             console.error('[Main - sendToVCP] Error validating messages:', validationError);
             return { error: `消息格式验证失败: ${validationError.message}` };
+        }
+
+        // 单聊请求：挂钩的功能可以追加系统提示（例如情绪标记协议），并得知请求开始。
+        if (!isGroupCall && context?.agentId) {
+            messages = hostHooks.pipe('chat:request-messages', messages, context);
+            hostHooks.emit('chat:request-start', messageId, context);
         }
 
         let finalVcpUrl = vcpUrl;
@@ -1011,8 +1253,8 @@ function initialize(mainWindow, context) {
                     const topParts = [];
                     const bottomParts = [];
 
-                    // 1. 始终注入当前播放的歌曲信息（如果存在）
-                    if (currentSongInfo) {
+                    // 1. 音乐标签右键可关闭当前曲目信息，不影响 Agent 点歌权限。
+                    if (settings.musicInfoInjectionEnabled !== false && currentSongInfo) {
                         bottomParts.push(`[当前播放音乐：${currentSongInfo.title} - ${currentSongInfo.artist} (${currentSongInfo.album || '未知专辑'})]`);
                     }
 
@@ -1063,6 +1305,7 @@ function initialize(mainWindow, context) {
                 // 默认不注入元思考链，除非明确开启
                 if (settings.enableThoughtChainInjection !== true) {
                     messages = messages.map(msg => {
+                        if (msg.__vcpContextCheckpoint === true) return msg;
                         if (typeof msg.content === 'string') {
                             return { ...msg, content: contextSanitizer.stripThoughtChains(msg.content) };
                         } else if (Array.isArray(msg.content)) {
@@ -1083,6 +1326,28 @@ function initialize(mainWindow, context) {
             } catch (e) {
                 console.error('[ThoughtChain] Failed to strip thought chains:', e);
             }
+            // --- VCP Hidden Tool Results Stripping ---
+            try {
+                messages = messages.map(msg => {
+                    if (msg.__vcpContextCheckpoint === true) return msg;
+                    if (typeof msg.content === 'string') {
+                        return { ...msg, content: contextSanitizer.stripHiddenToolResults(msg.content) };
+                    } else if (Array.isArray(msg.content)) {
+                        return {
+                            ...msg,
+                            content: msg.content.map(part => {
+                                if (part.type === 'text' && typeof part.text === 'string') {
+                                    return { ...part, text: contextSanitizer.stripHiddenToolResults(part.text) };
+                                }
+                                return part;
+                            })
+                        };
+                    }
+                    return msg;
+                });
+            } catch (e) {
+                console.error('[HiddenToolResult] Failed to strip hidden tool results:', e);
+            }
 
             // --- Context Sanitizer Integration ---
             try {
@@ -1102,7 +1367,11 @@ function initialize(mainWindow, context) {
                     );
 
                     // 重新组合消息数组（保持系统消息在最前面）
-                    messages = [...systemMessages, ...sanitizedNonSystemMessages];
+                    messages = [...systemMessages, ...sanitizedNonSystemMessages.map((message, index) =>
+                        nonSystemMessages[index]?.__vcpContextCheckpoint === true
+                            ? nonSystemMessages[index]
+                            : message
+                    )];
 
                     console.log(`[Context Sanitizer] Messages processed successfully`);
                 }
@@ -1132,6 +1401,15 @@ function initialize(mainWindow, context) {
             if (vcpchatExtensions) {
                 requestBody.vcpchatExtensions = vcpchatExtensions;
             }
+            // 同一个句柄也喂给助手的长期心情（modules/agentMood.js）：用户这句话现在算，回复结束时再算一次
+            trajectoryCall = teeCall(beginTrajectoryCall({
+                sessionKey: sessionKeyFromContext(context),
+                requestId: messageId,
+                source: sourceFromContext(context),
+                model: modelConfig.model,
+                params: modelConfig,
+                messages
+            }), observeAgentMood({ context, messages, messageId }));
 
             // 🔥 记录模型使用频率
             try {
@@ -1152,7 +1430,19 @@ function initialize(mainWindow, context) {
             } catch (serializeError) {
                 console.error('[Main - sendToVCP] Failed to serialize request body:', serializeError);
                 console.error('[Main - sendToVCP] Problematic request body:', requestBody);
+                trajectoryCall.finish({ error: serializeError });
                 return { error: `请求体序列化失败: ${serializeError.message}` };
+            }
+
+            if (modelConfig.stream === true && !isGroupCall && context?.admissionToken
+                && context.agentId && context.topicId
+                && !/^sidechat_[0-9]+_[0-9a-f]+$/.test(context.topicId)) {
+                handoff = handoffs.register({
+                    requestId: messageId,
+                    scope: { itemType: 'agent', itemId: context.agentId, topicId: context.topicId },
+                    transport: { url: finalVcpUrl, apiKey: vcpApiKey },
+                });
+                activeHandoffs.set(messageId, { handle: handoff, sender: event.sender });
             }
 
             const headers = {
@@ -1160,7 +1450,7 @@ function initialize(mainWindow, context) {
                 'Authorization': `Bearer ${vcpApiKey}`
             };
 
-            // 如果激活了自定义上游服务商，将对应的 URL 和 Key 作为请求头传递给 VCPToolBox
+            // fork 特性：如果激活了自定义上游服务商，将对应的 URL 和 Key 作为请求头传递给 VCPToolBox
             if (settings.activeUpstreamProvider && settings.activeUpstreamProvider !== 'default' && Array.isArray(settings.upstreamProviders)) {
                 const activeProv = settings.upstreamProviders.find(p => p.name === settings.activeUpstreamProvider);
                 if (activeProv) {
@@ -1213,6 +1503,7 @@ function initialize(mainWindow, context) {
                 }
 
                 const errorMessageToPropagate = `VCP请求失败: ${response.status} - ${errorMessage}`;
+                trajectoryCall.finish({ error: { name: 'HTTPError', message: errorMessageToPropagate } });
 
                 if (modelConfig.stream === true && event && event.sender && !event.sender.isDestroyed()) {
                     // 构造更详细的错误信息
@@ -1241,18 +1532,19 @@ function initialize(mainWindow, context) {
             }
 
             if (modelConfig.stream === true) {
+                handoff?.setSupported(response.headers?.get?.('x-vcp-tool-loop-handoff') === '1');
                 console.log(`VCP响应: 开始流式处理 for ${messageId} on channel ${streamChannel}`);
                 const reader = response.body.getReader();
                 const decoder = new TextDecoder();
 
-                // 【全新的、修正后的 processStream 函数】
-                // 它现在接收 reader 和 decoder 作为参数
                 async function processStream(reader, decoder) {
                     let buffer = '';
+                    let bodyReachedEOF = false;
 
                     try {
                         while (true) {
                             const { done, value } = await reader.read();
+                            bodyReachedEOF = done;
                             if (value) {
                                 buffer += decoder.decode(value, { stream: true });
                             }
@@ -1269,6 +1561,7 @@ function initialize(mainWindow, context) {
                                     const jsonData = line.substring(5).trim();
                                     if (jsonData === '[DONE]') {
                                         console.log(`VCP流明确[DONE] for messageId: ${messageId}`);
+                                        trajectoryCall.finish();
                                         const donePayload = { type: 'end', messageId: messageId, context };
                                         sendStreamPayload(donePayload);
                                         return; // [DONE] 是明确的结束信号，退出函数
@@ -1279,6 +1572,7 @@ function initialize(mainWindow, context) {
                                     }
                                     try {
                                         const parsedChunk = JSON.parse(jsonData);
+                                        trajectoryCall.chunk(parsedChunk);
                                         const dataPayload = { type: 'data', chunk: parsedChunk, messageId: messageId, context };
                                         sendStreamPayload(dataPayload);
                                     } catch (e) {
@@ -1293,6 +1587,7 @@ function initialize(mainWindow, context) {
                                 // 流因连接关闭而结束，而不是[DONE]消息。
                                 // 缓冲区已被处理，现在发送最终的 'end' 信号。
                                 console.log(`VCP流结束 for messageId: ${messageId}`);
+                                trajectoryCall.finish();
                                 const endPayload = { type: 'end', messageId: messageId, context };
                                 sendStreamPayload(endPayload);
                                 break; // 退出 while 循环
@@ -1300,22 +1595,36 @@ function initialize(mainWindow, context) {
                         }
                     } catch (streamError) {
                         console.error(`VCP流读取错误 for messageId: ${messageId}:`, streamError);
+                        trajectoryCall.finish({ error: streamError, aborted: streamError?.name === 'AbortError' || streamTask?.controller.signal.aborted === true });
                         const streamErrPayload = { type: 'error', error: `VCP流读取错误: ${streamError.message}`, messageId: messageId };
                         if (context) streamErrPayload.context = context;
                         sendStreamPayload(streamErrPayload);
                     } finally {
                         finishStreamTask();
+                        if (!bodyReachedEOF) {
+                            const reportCancelError = error => console.warn(
+                                `[Main - sendToVCP] Failed to cancel stream reader for ${messageId}:`, error?.message || String(error)
+                            );
+                            try {
+                                // Cancel closes the local body immediately. A pending
+                                // remote cleanup must not retain the reader or block
+                                // another task using this message ID.
+                                void Promise.resolve(reader.cancel()).catch(reportCancelError);
+                            } catch (cancelError) {
+                                reportCancelError(cancelError);
+                            }
+                        }
                         try {
                             reader.releaseLock();
+                            console.log(`ReadableStream's lock released for messageId: ${messageId}`);
                         } catch (releaseError) {
                             console.warn(`[Main - sendToVCP] Failed to release stream reader for ${messageId}:`, releaseError.message);
                         }
-                        console.log(`ReadableStream's lock released for messageId: ${messageId}`);
                     }
                 }
 
-                // 将 reader 和 decoder 作为参数传递给 processStream
-                // 并且我们依然需要 await 来等待流处理完成
+                // IPC returns when streaming starts; the detached reader owns
+                // terminal delivery and response cleanup.
                 streamTaskDetached = true;
                 processStream(reader, decoder).then(() => {
                     console.log(`[Main - sendToVCP] 流处理函数 processStream 已正常结束 for ${messageId}`);
@@ -1327,6 +1636,8 @@ function initialize(mainWindow, context) {
             } else { // Non-streaming
                 console.log('VCP响应: 非流式处理');
                 const vcpResponse = await response.json();
+                trajectoryCall.finish({ response: vcpResponse });
+                if (!isGroupCall) hostHooks.emit('chat:full-response', messageId, context, vcpResponse);
                 // For non-streaming, wrap the response with the original context
                 // so the renderer knows where to save the history.
                 return { response: vcpResponse, context };
@@ -1334,6 +1645,11 @@ function initialize(mainWindow, context) {
 
         } catch (error) {
             console.error('VCP请求错误 (catch block):', error);
+            trajectoryCall?.finish({ error, aborted: error?.name === 'AbortError' || streamTask?.controller.signal.aborted === true });
+            if (!isGroupCall && modelConfig.stream !== true) {
+                const aborted = error?.name === 'AbortError' || streamTask?.controller.signal.aborted === true;
+                hostHooks.emit('chat:stream-payload', { type: aborted ? 'end' : 'error', messageId, context, aborted });
+            }
             if (modelConfig.stream === true && event && event.sender && !event.sender.isDestroyed()) {
                 const catchErrorPayload = { type: 'error', error: `VCP请求错误: ${error.message}`, messageId: messageId, context };
                 sendStreamPayload(catchErrorPayload);
@@ -1346,7 +1662,20 @@ function initialize(mainWindow, context) {
     });
 
 
+    ipcMain.handle('tool-loop:compression-ready', (event, messageId, needed) => {
+        const reservation = activeHandoffs.get(messageId);
+        if (!reservation || reservation.sender !== event.sender) {
+            return { success: false, code: 'STALE_REQUEST' };
+        }
+        if (typeof needed !== 'boolean') return { success: false, code: 'INVALID_DEMAND' };
+        void reservation.handle.setCompression(needed);
+        return { success: true };
+    });
+
     ipcMain.handle('interrupt-vcp-request', async (event, { messageId }) => {
+        const reservation = activeHandoffs.get(messageId);
+        if (reservation?.sender === event.sender) reservation.handle.seal();
+        let upstreamAccepted = false;
         try {
             const settingsPath = path.join(APP_DATA_ROOT_IN_PROJECT, 'settings.json');
             if (!await fs.pathExists(settingsPath)) {
@@ -1374,7 +1703,9 @@ function initialize(mainWindow, context) {
                 },
                 body: JSON.stringify({
                     requestId: messageId // Corrected to requestId to match user's edit
-                })
+                }),
+                // 服务卡住时中止请求本身也会挂住，停止按钮跟着卡几分钟；超时就走下面的本地收尾
+                signal: AbortSignal.timeout(INTERRUPT_TIMEOUT_MS)
             });
 
             const result = await response.json();
@@ -1385,11 +1716,16 @@ function initialize(mainWindow, context) {
             }
 
             console.log(`[Main - interrupt] Interrupt signal sent successfully for ${messageId}. Response:`, result.message);
+            upstreamAccepted = true;
             return { success: true, message: result.message };
 
         } catch (error) {
             console.error(`[Main - interrupt] Error sending interrupt request for messageId ${messageId}:`, error);
             return { success: false, error: error.message };
+        } finally {
+            // 上游拒绝中止时，侧栏走本地流收尾；同时关闭本 IPC 调用者自己的
+            // HTTP 读取。成功中止仍由上游发送终态，保留已接收内容的正常收尾路径。
+            if (!upstreamAccepted) vcpStreamTasks.cancel(event.sender, messageId, 'interrupt-local-fallback');
         }
     });
 
@@ -1416,14 +1752,18 @@ function initialize(mainWindow, context) {
     }
 
     /**
-     function hasUserParticipation(history) {
-         return Array.isArray(history) && history.some(message =>
-             message &&
-             message.role === 'user' &&
-             message.isThinking !== true
-         );
-     }
- 
+     * 判断话题历史中是否出现过用户参与（用户真实消息）。
+     * @param {Array} history - 消息历史
+     * @returns {boolean}
+     */
+    function hasUserParticipation(history) {
+        return Array.isArray(history) && history.some(message =>
+            message &&
+            message.role === 'user' &&
+            message.isThinking !== true
+        );
+    }
+
      /**
       * Part C: 计算单个话题的未读消息数
       * @param {Object} topic - 话题对象
@@ -1497,49 +1837,40 @@ function initialize(mainWindow, context) {
     // Part A: 切换话题锁定状态
     ipcMain.handle('toggle-topic-lock', async (event, agentId, topicId) => {
         try {
-            const agentConfigPath = path.join(AGENT_DIR, agentId, 'config.json');
-            if (!await fs.pathExists(agentConfigPath)) {
-                return { success: false, error: `Agent ${agentId} 的配置文件不存在` };
+            if (!agentId || !topicId) {
+                return { success: false, error: '缺少 agentId 或 topicId。' };
             }
 
-            let config;
-            try {
-                config = await fs.readJson(agentConfigPath);
-            } catch (e) {
-                console.error(`读取Agent ${agentId} 配置文件失败 (toggle-topic-lock):`, e);
-                return { success: false, error: `读取配置文件失败: ${e.message}` };
+            if (!agentConfigManager) {
+                return { success: false, error: 'AgentConfigManager 未初始化，无法安全更新话题锁定状态。' };
             }
 
-            if (!config.topics || !Array.isArray(config.topics)) {
-                return { success: false, error: '配置文件损坏或缺少话题列表' };
-            }
+            let locked;
+            await agentConfigManager.updateAgentConfig(agentId, existingConfig => {
+                if (!Array.isArray(existingConfig.topics)) {
+                    throw new Error('配置文件损坏或缺少话题列表');
+                }
 
-            const topic = config.topics.find(t => t.id === topicId);
-            if (!topic) {
-                return { success: false, error: `未找到话题 ${topicId}` };
-            }
+                let found = false;
+                const topics = existingConfig.topics.map(topic => {
+                    if (topic.id !== topicId) return topic;
 
-            // Part A: 历史数据兼容 - 如果话题没有 locked 字段，默认设置为 true
-            if (topic.locked === undefined) {
-                topic.locked = true;
-            }
+                    found = true;
+                    locked = topic.locked === undefined ? false : !topic.locked;
+                    return { ...topic, locked };
+                });
 
-            // 切换锁定状态
-            topic.locked = !topic.locked;
+                if (!found) {
+                    throw new Error(`未找到话题 ${topicId}`);
+                }
 
-            if (agentConfigManager) {
-                await agentConfigManager.updateAgentConfig(agentId, existingConfig => ({
-                    ...existingConfig,
-                    topics: config.topics
-                }));
-            } else {
-                await fs.writeJson(agentConfigPath, config, { spaces: 2 });
-            }
+                return { ...existingConfig, topics };
+            });
 
             return {
                 success: true,
-                locked: topic.locked,
-                message: topic.locked ? '话题已锁定' : '话题已解锁'
+                locked,
+                message: locked ? '话题已锁定' : '话题已解锁'
             };
         } catch (error) {
             console.error('[toggleTopicLock] Error:', error);
@@ -1550,54 +1881,47 @@ function initialize(mainWindow, context) {
     // Part A: 设置话题未读状态
     ipcMain.handle('set-topic-unread', async (event, agentId, topicId, unread) => {
         try {
-            const agentConfigPath = path.join(AGENT_DIR, agentId, 'config.json');
-            if (!await fs.pathExists(agentConfigPath)) {
-                return { success: false, error: `Agent ${agentId} 的配置文件不存在` };
+            if (!agentId || !topicId || typeof unread !== 'boolean') {
+                return { success: false, error: '缺少有效的 agentId、topicId 或 unread 参数。' };
             }
 
-            let config;
-            try {
-                config = await fs.readJson(agentConfigPath);
-            } catch (e) {
-                console.error(`读取Agent ${agentId} 配置文件失败 (set-topic-unread):`, e);
-                return { success: false, error: `读取配置文件失败: ${e.message}` };
+            if (!agentConfigManager) {
+                return { success: false, error: 'AgentConfigManager 未初始化，无法安全更新话题未读状态。' };
             }
 
-            if (!config.topics || !Array.isArray(config.topics)) {
-                return { success: false, error: '配置文件损坏或缺少话题列表' };
-            }
+            let unreadSource = null;
+            await agentConfigManager.updateAgentConfig(agentId, existingConfig => {
+                if (!Array.isArray(existingConfig.topics)) {
+                    throw new Error('配置文件损坏或缺少话题列表');
+                }
 
-            const topic = config.topics.find(t => t.id === topicId);
-            if (!topic) {
-                return { success: false, error: `未找到话题 ${topicId}` };
-            }
+                let found = false;
+                const topics = existingConfig.topics.map(topic => {
+                    if (topic.id !== topicId) return topic;
 
-            // Part A: 历史数据兼容 - 如果话题没有 unread 字段，默认设置为 false
-            if (topic.unread === undefined) {
-                topic.unread = false;
-            }
+                    found = true;
+                    const updatedTopic = { ...topic, unread };
+                    if (unread) {
+                        // 该 IPC 入口用于用户右键手动标记；Agent 自动未读由创建方直接写入配置。
+                        updatedTopic.unreadSource = 'manual';
+                        unreadSource = 'manual';
+                    } else {
+                        delete updatedTopic.unreadSource;
+                    }
+                    return updatedTopic;
+                });
 
-            topic.unread = unread;
-            if (unread) {
-                // 该 IPC 入口用于用户右键手动标记；Agent 自动未读由创建方直接写入配置。
-                topic.unreadSource = 'manual';
-            } else {
-                delete topic.unreadSource;
-            }
+                if (!found) {
+                    throw new Error(`未找到话题 ${topicId}`);
+                }
 
-            if (agentConfigManager) {
-                await agentConfigManager.updateAgentConfig(agentId, existingConfig => ({
-                    ...existingConfig,
-                    topics: config.topics
-                }));
-            } else {
-                await fs.writeJson(agentConfigPath, config, { spaces: 2 });
-            }
+                return { ...existingConfig, topics };
+            });
 
             return {
                 success: true,
-                unread: topic.unread,
-                unreadSource: topic.unreadSource || null
+                unread,
+                unreadSource
             };
         } catch (error) {
             console.error('[setTopicUnread] Error:', error);

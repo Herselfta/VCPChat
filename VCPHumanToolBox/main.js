@@ -1,7 +1,7 @@
 // VCPHumanToolBox/main.js
 // 这是一个独立的Electron入口，用于启动人类工具箱。
 
-const { app, BrowserWindow, ipcMain, Menu, dialog, clipboard, nativeImage, globalShortcut } = require('electron');
+const { app, BrowserWindow, ipcMain, Menu, dialog, clipboard, nativeImage, globalShortcut, shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
@@ -12,6 +12,25 @@ const sharp = require('sharp');
 const { registerComfyUIIpcHandlers } = require('./ComfyUImodules/comfyui-ipc');
 
 let mainWindow = null;
+
+function openExternalHttpUrl(rawUrl) {
+    if (typeof rawUrl !== 'string') return false;
+
+    try {
+        const url = new URL(rawUrl);
+        if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+            return false;
+        }
+
+        shell.openExternal(url.href).catch(error => {
+            console.error('[Main] Failed to open external URL:', error);
+        });
+        return true;
+    } catch (error) {
+        console.warn('[Main] Ignored invalid external URL:', rawUrl);
+        return false;
+    }
+}
 
 function createWindow() {
     // 创建浏览器窗口。
@@ -31,7 +50,7 @@ function createWindow() {
         }
     });
 
-    // 当窗口具有焦点时，快捷键 F12 与 Ctrl+Shift+I 切换开发者工具（避免全局强占）
+    // fork 特性：当窗口具有焦点时，快捷键 F12 与 Ctrl+Shift+I 切换开发者工具（避免全局强占）
     mainWindow.webContents.on('before-input-event', (event, input) => {
         if (input.type === 'keyDown') {
             const isF12 = input.key === 'F12';
@@ -41,6 +60,20 @@ function createWindow() {
                 event.preventDefault();
             }
         }
+    });
+
+    // 所有网页链接交给系统默认浏览器，禁止在工具箱窗口内部导航。
+    mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+        openExternalHttpUrl(url);
+        return { action: 'deny' };
+    });
+
+    mainWindow.webContents.on('will-navigate', (event, url) => {
+        const currentUrl = mainWindow?.webContents.getURL();
+        if (!currentUrl || url === currentUrl) return;
+
+        event.preventDefault();
+        openExternalHttpUrl(url);
     });
 
     // 加载应用的 index.html
@@ -174,6 +207,11 @@ ipcMain.on('show-image-context-menu', (event, imageUrl) => {
     ];
     const menu = Menu.buildFromTemplate(template);
     menu.popup({ window: BrowserWindow.fromWebContents(event.sender) });
+});
+
+// --- External Link Handler ---
+ipcMain.on('open-external-link', (event, url) => {
+    openExternalHttpUrl(url);
 });
 
 // --- Window Control Handlers ---

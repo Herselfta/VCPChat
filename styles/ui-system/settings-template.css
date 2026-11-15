@@ -134,6 +134,246 @@
     color: #b3402f;
 }
 
+/* Workspace management panel styles (aligned with NextUI global settings standards) */
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-workspace-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    width: 100%;
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-workspace-intro {
+    font-size: var(--vcp-ui-font-caption, 12px) !important;
+    line-height: 18px !important;
+    color: var(--dsw-alias-label-tertiary, var(--vcp-ui-text-3)) !important;
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-workspace-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-workspace-item {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 6px 12px;
+    padding: 12px 14px;
+    border: 1px solid var(--vcp-ui-border-subtle, var(--vcp-ui-border, rgba(0, 0, 0, 0.08)));
+    border-radius: 10px;
+    background: var(--vcp-ui-fill-0, rgba(0, 0, 0, 0.02));
+    box-sizing: border-box;
+    transition: background-color var(--vcp-ui-transition-fast, 120ms ease), border-color var(--vcp-ui-transition-fast, 120ms ease);
+}
+
+:is(html, html.vcp-global-settings-host) body[data-vcp-theme="dark"] .vcp-ui-scope#globalSettingsModal .vcp-workspace-item {
+    border: 1px solid rgba(255, 255, 255, 0.08) !important;
+    background: rgba(255, 255, 255, 0.02) !important;
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-workspace-item-head {
+    grid-column: 1 / -1;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-workspace-alias-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-weight: 500;
+    color: var(--vcp-ui-text-0);
+    font-size: var(--vcp-ui-font-helper, 13px);
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-workspace-alias {
+    width: 160px;
+    min-height: 28px;
+    height: 28px;
+    padding: 0 8px;
+    border: 1px solid var(--vcp-ui-control-border, var(--vcp-ui-border, rgba(0, 0, 0, 0.12)));
+    border-radius: 6px;
+    background: var(--vcp-ui-bg-1, #FFFFFF);
+    color: var(--vcp-ui-text-0);
+    font-size: var(--vcp-ui-font-helper, 13px);
+    box-sizing: border-box;
+    outline: none;
+    transition: border-color 150ms ease;
+}
+
+:is(html, html.vcp-global-settings-host) body[data-vcp-theme="dark"] .vcp-ui-scope#globalSettingsModal .vcp-workspace-alias {
+    background: rgba(255, 255, 255, 0.06);
+    border-color: rgba(255, 255, 255, 0.12);
+    color: #FFFFFF;
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-workspace-alias:focus {
+    border-color: var(--vcp-ui-control-focus, #1677ff);
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-workspace-enable {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--vcp-ui-font-caption, 12px);
+    color: var(--vcp-ui-text-2);
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-workspace-path {
+    grid-column: 1;
+    font-size: var(--vcp-ui-font-caption, 12px);
+    color: var(--vcp-ui-text-1);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-workspace-meta {
+    grid-column: 1;
+    font-size: var(--vcp-ui-font-caption, 12px);
+    color: var(--dsw-alias-label-tertiary, var(--vcp-ui-text-3));
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-workspace-item-actions {
+    grid-column: 2;
+    grid-row: 2 / span 2;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-workspace-item-actions > button {
+    flex: 0 0 auto;
+    width: auto;
+    min-width: 0;
+    min-height: 0;
+    height: 28px;
+    padding: 0 var(--vcp-ui-space-3, 12px);
+    border: 1px solid var(--vcp-ui-border-subtle, var(--vcp-ui-border, rgba(0, 0, 0, 0.12)));
+    border-radius: 8px;
+    background: transparent;
+    box-shadow: none;
+    font-family: var(--vcp-ui-font-family, inherit);
+    font-size: var(--vcp-ui-font-helper, 12px);
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color var(--vcp-ui-transition-fast, 120ms ease), border-color var(--vcp-ui-transition-fast, 120ms ease), color var(--vcp-ui-transition-fast, 120ms ease);
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-workspace-item-actions > button.danger-button {
+    color: #b3402f;
+    border-color: var(--vcp-ui-border-subtle, var(--vcp-ui-border, rgba(0, 0, 0, 0.12)));
+    background: transparent;
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-workspace-item-actions > button.danger-button:hover:not(:disabled) {
+    border-color: #b3402f;
+    background: rgba(179, 64, 47, 0.08);
+    color: #b3402f;
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-workspace-item-actions > button:not(.danger-button) {
+    color: var(--vcp-ui-text-1, #666666);
+    border-color: var(--vcp-ui-border-subtle, var(--vcp-ui-border, rgba(0, 0, 0, 0.12)));
+    background: transparent;
+}
+
+:is(html, html.vcp-global-settings-host) body[data-vcp-theme="dark"] .vcp-ui-scope#globalSettingsModal .vcp-workspace-item-actions > button:not(.danger-button) {
+    border-color: rgba(255, 255, 255, 0.12);
+    color: rgba(255, 255, 255, 0.7);
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-workspace-item-actions > button:not(.danger-button):hover:not(:disabled) {
+    border-color: var(--vcp-ui-border-strong, rgba(0, 0, 0, 0.24));
+    background: var(--vcp-ui-fill-1, rgba(0, 0, 0, 0.04));
+    color: var(--vcp-ui-text-0, #111111);
+}
+
+:is(html, html.vcp-global-settings-host) body[data-vcp-theme="dark"] .vcp-ui-scope#globalSettingsModal .vcp-workspace-item-actions > button:not(.danger-button):hover:not(:disabled) {
+    border-color: rgba(255, 255, 255, 0.28);
+    background: rgba(255, 255, 255, 0.08);
+    color: #FFFFFF;
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-workspace-item-actions > button:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-workspace-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    margin-top: 4px;
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-workspace-actions .vcp-settings-card-add-row {
+    flex: 1 1 auto;
+    width: auto;
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-workspace-actions #rebuildWorkspacesBtn {
+    flex: 0 0 auto;
+    width: auto;
+    min-width: 0;
+    min-height: 0;
+    height: var(--vcp-ui-control-md, 32px);
+    padding: 0 var(--vcp-ui-space-3, 14px);
+    border: 1px solid var(--vcp-ui-border-subtle, var(--vcp-ui-border, rgba(0, 0, 0, 0.12)));
+    border-radius: 8px;
+    color: var(--vcp-ui-text-1, #666666);
+    background: transparent;
+    box-shadow: none;
+    font-family: var(--vcp-ui-font-family, inherit);
+    font-size: var(--vcp-ui-font-helper, 13px);
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color var(--vcp-ui-transition-fast, 120ms ease), border-color var(--vcp-ui-transition-fast, 120ms ease), color var(--vcp-ui-transition-fast, 120ms ease);
+}
+
+:is(html, html.vcp-global-settings-host) body[data-vcp-theme="dark"] .vcp-ui-scope#globalSettingsModal .vcp-workspace-actions #rebuildWorkspacesBtn {
+    border-color: rgba(255, 255, 255, 0.12);
+    color: rgba(255, 255, 255, 0.7);
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-workspace-actions #rebuildWorkspacesBtn:hover:not(:disabled) {
+    border-color: var(--vcp-ui-border-strong, rgba(0, 0, 0, 0.24));
+    background: var(--vcp-ui-fill-1, rgba(0, 0, 0, 0.04));
+    color: var(--vcp-ui-text-0, #111111);
+}
+
+:is(html, html.vcp-global-settings-host) body[data-vcp-theme="dark"] .vcp-ui-scope#globalSettingsModal .vcp-workspace-actions #rebuildWorkspacesBtn:hover:not(:disabled) {
+    border-color: rgba(255, 255, 255, 0.28);
+    background: rgba(255, 255, 255, 0.08);
+    color: #FFFFFF;
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-workspace-actions #rebuildWorkspacesBtn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-workspace-status {
+    min-height: 1.2em;
+    font-size: var(--vcp-ui-font-caption, 12px);
+    color: var(--dsw-alias-label-tertiary, var(--vcp-ui-text-3));
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-workspace-status.is-error {
+    color: var(--dsw-state-error-primary, #d92d20);
+}
+
 /* Settings card: groups related rows behind a titled frame (e.g. the
    server-connection VCP fields). The wrapper is presentation-only — the
    canonical row projection and form serialization are untouched. */
@@ -212,7 +452,7 @@
 
 /* Card footer strip for row-level actions (e.g. the network-notes add
    button): right-aligned under a hairline, like the card action bars. */
-:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-settings-card[data-vcp-settings-card="network-notes"] .vcp-settings-card-body {
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-settings-card:is([data-vcp-settings-card="network-notes"], [data-vcp-settings-card="workspace-manager"]) .vcp-settings-card-body {
     display: flex;
     flex-direction: column;
     padding: 16px 0 !important;
@@ -351,11 +591,26 @@
 }
 
 /* Switch rows wrap their title + helper in a bare <div> beside the switch. */
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-general-row > div:not([class]) {
+    display: flex;
+    min-width: 0;
+    flex-direction: column;
+    gap: 4px;
+}
+
 :is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-general-row > div:not([class]) > :is(label, span, strong):first-child {
     color: var(--dsw-alias-label-primary, var(--vcp-ui-text-0)) !important;
     font-size: var(--vcp-ui-font-body) !important;
     font-weight: 400 !important;
     line-height: 22px !important;
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-language-row-text {
+    display: flex;
+    min-width: 0;
+    flex-direction: column;
+    gap: 4px;
+    padding-right: 48px;
 }
 
 :is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-general-row :is(small, [class*='-description'], [class*='-hint']) {
@@ -771,7 +1026,7 @@
     margin-top: 0 !important;
 }
 
-:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .settings-section > .vcp-uiux-general-row:first-of-type:not(.vcp-uiux-user-profile-card):not(.vcp-settings-card) {
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .settings-section > .settings-section-title + .vcp-uiux-general-row:not(.vcp-uiux-user-profile-card):not(.vcp-settings-card) {
     padding-top: 4px !important;
 }
 
@@ -989,18 +1244,68 @@
 :is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-user-profile-card .agent-avatar-wrapper {
     grid-column: 1;
     grid-row: 1;
+    position: relative;
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
     display: flex;
     align-items: center;
     justify-content: center;
+    overflow: hidden;
 }
 :is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-user-profile-card .agent-avatar-display {
     width: 36px !important;
     height: 36px !important;
+    border-radius: 50% !important;
     border: 1px solid rgba(0, 0, 0, 0.1) !important;
     box-shadow: none !important;
+    object-fit: cover;
+    cursor: pointer;
 }
 :is(html, html.vcp-global-settings-host) body[data-vcp-theme="dark"] .vcp-ui-scope#globalSettingsModal .vcp-uiux-user-profile-card .agent-avatar-display {
     border: 1px solid rgba(255, 255, 255, 0.12) !important;
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-user-profile-card .avatar-upload-overlay {
+    position: absolute !important;
+    inset: 0 !important;
+    width: 100% !important;
+    height: 100% !important;
+    border-radius: 50% !important;
+    background-color: rgba(0, 0, 0, 0.45);
+    display: flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    cursor: pointer;
+    opacity: 0;
+    margin: 0 !important;
+    padding: 0 !important;
+    transition: opacity 0.15s ease;
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-user-profile-card .agent-avatar-wrapper:hover .avatar-upload-overlay {
+    opacity: 1;
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-user-profile-card .agent-avatar-wrapper.no-avatar .avatar-upload-overlay {
+    opacity: 1;
+    background-color: transparent;
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-user-profile-card .avatar-upload-overlay :is(svg, .vcp-ui-icon) {
+    width: 18px !important;
+    height: 18px !important;
+    color: #ffffff !important;
+    filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.5));
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-user-profile-card .agent-avatar-wrapper.no-avatar .avatar-upload-overlay :is(svg, .vcp-ui-icon) {
+    color: var(--vcp-ui-text-2) !important;
+    filter: none;
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-user-profile-card .agent-avatar-wrapper > input[type="file"] {
+    display: none !important;
 }
 :is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-user-profile-card .agent-name-wrapper {
     grid-column: 2;
@@ -1055,7 +1360,7 @@
 :is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-user-profile-card .vcp-uiux-identity-name-edit svg {
     width: 13px !important;
     height: 13px !important;
-    stroke-width: 1.75 !important;
+    stroke-width: 2 !important;
 }
 :is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-user-profile-card .vcp-uiux-identity-name-edit { grid-column: 2; }
 :is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-user-profile-card .vcp-uiux-identity-name-cancel { grid-column: 3; }
@@ -1084,6 +1389,7 @@
     min-height: 36px;
     width: auto;
     max-width: none;
+    overflow: hidden;
 }
 
 :is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-user-profile-card .agent-name-wrapper:not(.is-editing) #userName {
@@ -1138,8 +1444,14 @@
     pointer-events: auto;
 }
 
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .agent-style-collapsible-container.collapsed .agent-style-controls,
 :is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-user-profile-card .agent-style-collapsible-container.collapsed .agent-style-controls {
-    padding: 0 14px;
+    display: none !important;
+    max-height: 0 !important;
+    opacity: 0 !important;
+    overflow: hidden !important;
+    padding: 0 14px !important;
+    pointer-events: none !important;
 }
 
 :is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-user-profile-card .agent-style-controls .style-control-item {
@@ -1793,31 +2105,6 @@
     box-shadow: none !important;
 }
 
-/* Compact Agent Settings uses a two-row disclosure header.  The older shell
-   grid placed the summary in the same narrow column as the title, which made
-   long summaries overlap and appear vertically clipped. */
-:is(html, html.vcp-global-settings-host) .vcp-ui-scope #tabContentSettings #agentSettingsContainer .agent-settings-section-header {
-    display: grid !important;
-    grid-template-columns: minmax(0, 1fr) auto !important;
-    grid-template-areas: "title toggle" "summary summary" !important;
-    align-items: start !important;
-    align-content: start !important;
-    row-gap: 4px !important;
-    min-height: max-content !important;
-    height: auto !important;
-    padding: 4px 0 6px !important;
-}
-
-:is(html, html.vcp-global-settings-host) .vcp-ui-scope #tabContentSettings #agentSettingsContainer .agent-settings-section-title {
-    align-self: start !important;
-}
-
-:is(html, html.vcp-global-settings-host) .vcp-ui-scope #tabContentSettings #agentSettingsContainer .agent-settings-section-summary {
-    grid-column: 1 / -1 !important;
-    align-self: start !important;
-    margin-top: 0 !important;
-}
-
 /* The sidebar-radius setting reuses the existing Uiux LanguageRow
    primitive. Keep its presentation local to Global Settings. */
 :is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .appearance-radius-choice-control {
@@ -2146,11 +2433,13 @@
     }
 }
 
-/* Bubble-only options are appearance-owned rows, but their switch belongs in
-   the trailing control column like every other setting row.  The appearance
-   feature's vertical stack remains unchanged for its other rows. */
+/* Bubble-only options and the turn navigator toggle are appearance-owned
+   rows, but their switch belongs in the trailing control column like every
+   other setting row.  The appearance feature's vertical stack remains
+   unchanged for its other rows. */
 :is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-appearance-row:has(#enableUserChatBubbleUi),
-:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-appearance-row:has(#showUserMetaInChatBubbleUi) {
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-appearance-row:has(#showUserMetaInChatBubbleUi),
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-appearance-row:has(#enableTurnNavigator) {
     display: grid !important;
     grid-template-columns: minmax(0, 1fr) auto !important;
     align-items: center !important;
@@ -2159,14 +2448,16 @@
 }
 
 :is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-appearance-row:has(#enableUserChatBubbleUi) > div,
-:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-appearance-row:has(#showUserMetaInChatBubbleUi) > div {
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-appearance-row:has(#showUserMetaInChatBubbleUi) > div,
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-appearance-row:has(#enableTurnNavigator) > div {
     grid-column: 1;
     grid-row: 1;
     min-width: 0;
 }
 
 :is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-appearance-row:has(#enableUserChatBubbleUi) > .switch,
-:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-appearance-row:has(#showUserMetaInChatBubbleUi) > .switch {
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-appearance-row:has(#showUserMetaInChatBubbleUi) > .switch,
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-appearance-row:has(#enableTurnNavigator) > .switch {
     grid-column: 2;
     grid-row: 1;
     justify-self: end;

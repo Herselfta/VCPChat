@@ -60,6 +60,7 @@ class FakeResponse extends EventEmitter {
 
   end() {
     this.ended = true;
+    this.emit("finish");
   }
 
   frames() {
@@ -78,96 +79,45 @@ function assertWriterListenersClean(response) {
   assert.equal(response.listenerCount("error"), 0);
 }
 
-test("中央 pull 逐帧 canonicalize 并遵守响应背压", async () => {
-  const response = new FakeResponse({ blockFirstWrite: true });
-  let advancedBeforeDrain = null;
-  const hash = "a".repeat(64);
-  const client = {
-    async *requestNdjson(method, route, body, options) {
-      assert.deepEqual(
-        { method, route, body, options },
-        {
-          method: "POST",
-          route: "/v3/sync/messages/pull",
-          body: {
-            topics: [
-              { topicId: "topic-a", ownerType: "agent", ownerId: "agent-a", messageIds: [] },
-              { topicId: "topic-b", ownerType: "group", ownerId: "group-b", messageIds: [] },
-            ],
-          },
-          options: { timeoutMs: 270_000 },
-        },
-      );
-      yield {
-        kind: "topic",
-        topicId: "topic-a",
-        ownerType: "agent",
-        ownerId: "agent-a",
-        ok: true,
-        messages: [
-          {
-            id: "m-a",
-            role: "user",
-            content: "hello",
-            timestamp: "1",
-            attachments: [
-              {
-                type: "text/plain",
-                name: "legacy.txt",
-                size: 5,
-                _fileManagerData: {
-                  hash: hash.toUpperCase(),
-                  internalPath: "desktop-internal-path-must-not-cross-wire",
-                },
-              },
-            ],
-          },
-        ],
-      };
-      advancedBeforeDrain = response.blocked;
-      yield {
-        kind: "topic",
-        topicId: "topic-b",
-        ownerType: "group",
-        ownerId: "group-b",
-        ok: true,
-        messages: [],
-      };
-    },
-  };
-  const adapter = createClientAdapter(client);
+test("中央 pull 在 Mobile 断开时取消真实 CDS client 流", { timeout: 1_000 }, async (t) => {
+  const originalFetch = global.fetch;
+  t.after(() => {
+    global.fetch = originalFetch;
+  });
+  const response = new FakeResponse();
+  let startUpstream;
+  const upstreamStarted = new Promise((resolve) => {
+    startUpstream = resolve;
+  });
+  global.fetch = async (_url, options) => ({
+    ok: true,
+    status: 200,
+    body: Readable.from((async function* hangingBody() {
+      startUpstream();
+      await new Promise((_resolve, reject) => {
+        options.signal.addEventListener("abort", () => {
+          const error = new Error("cancelled");
+          error.name = "AbortError";
+          reject(error);
+        }, { once: true });
+      });
+      if (false) yield null;
+    })()),
+  });
+  const client = new ChatDataServiceClient({ port: 1, authToken: "test" });
+  const pending = createClientAdapter(client).pullMessagesStreamRaw([
+    { topicId: "topic-a", ownerType: "agent", ownerId: "agent-a", messageIds: [] },
+  ], response);
 
-  await adapter.pullMessagesStreamRaw(
-    [
-      {
-        topicId: "topic-a",
-        ownerType: "agent",
-        ownerId: "agent-a",
-        messageIds: [],
-      },
-      {
-        topicId: "topic-b",
-        ownerType: "group",
-        ownerId: "group-b",
-        messageIds: [],
-      },
-    ],
-    response,
-  );
+  await upstreamStarted;
+  response.emit("close");
 
-  assert.equal(advancedBeforeDrain, false);
-  assert.equal(response.ended, true);
-  const frames = response.frames();
-  assert.equal(frames.length, 2);
-  assert.equal(frames[0].kind, "topic");
-  assert.equal(frames[0].ok, true);
-  assert.equal(frames[0].messages[0].attachments[0].hash, hash);
-  assert.equal(frames[0].messages[0].attachments[0]._fileManagerData, undefined);
-  assert.equal(frames[0].messages[0].contentHash, undefined);
-  assert.deepEqual(
-    [frames[0].ownerType, frames[0].ownerId, frames[1].ownerType, frames[1].ownerId],
-    ["agent", "agent-a", "group", "group-b"],
+  await assert.rejects(
+    pending,
+    (error) => error?.code === "CANCELLED" && error.retryable === false,
   );
+  assert.equal(response.listenerCount("close"), 0);
+  assert.equal(response.listenerCount("finish"), 0);
 });
 
 test("中央 pull 拒绝 CDS 返回的 Owner 身份漂移", async () => {
@@ -244,22 +194,54 @@ test("中央 pull 将 CDS item error 补全为 WireSyncError", async () => {
   }]);
 });
 
-test("中央 push 逐 topic 投影附件元数据且不传输二进制", async (t) => {
+test("中央 pull 逐话题转发并取消 CDS 客户端的单帧限额", async () => {
+  const adapter = createClientAdapter({
+    async *requestNdjson(_method, _route, _body, options) {
+      assert.equal(options.maxLineBytes, Infinity);
+      yield {
+        kind: "topic",
+        topicId: "topic-a",
+        ownerType: "agent",
+        ownerId: "agent-a",
+        ok: true,
+        messages: [],
+      };
+    },
+  });
+  const response = new FakeResponse();
+
+  await adapter.pullMessagesStreamRaw(
+    [{
+      topicId: "topic-a",
+      ownerType: "agent",
+      ownerId: "agent-a",
+      messageIds: [],
+    }],
+    response,
+  );
+
+  assert.equal(response.frames()[0].ok, true);
+  assert.deepEqual(response.frames()[0].messages, []);
+});
+
+test("中央 push 在一次 CDS 批调用中投影消息与墓碑，附件只传元数据", async (t) => {
   const appDataPath = fs.mkdtempSync(path.join(os.tmpdir(), "vcp-sync-central-"));
   t.after(() => fs.rmSync(appDataPath, { recursive: true, force: true }));
   const hash = "b".repeat(64);
-  let pushedTopic = null;
+  let pushedTopics = null;
   const client = {
-    async request(method, route, topic, options) {
+    async request(method, route, { topics }) {
       assert.equal(method, "POST");
-      assert.equal(route, "/v3/sync/messages/push");
-      assert.deepEqual(options, { timeoutMs: 270_000 });
-      pushedTopic = topic;
+      assert.equal(route, "/v3/sync/messages/push-batch");
+      assert.equal(topics.length, 2);
+      pushedTopics = topics;
       return {
-        topicId: topic.topicId,
-        ownerType: topic.ownerType,
-        ownerId: topic.ownerId,
-        ok: true,
+        results: topics.map((topic) => ({
+          topicId: topic.topicId,
+          ownerType: topic.ownerType,
+          ownerId: topic.ownerId,
+          ok: true,
+        })),
       };
     },
   };
@@ -286,6 +268,7 @@ test("中央 push 逐 topic 投影附件元数据且不传输二进制", async (
           content: "mobile",
           timestamp: 2,
           updatedAt: 3,
+          contentHash: "c".repeat(64),
           attachments: [
             {
               type: "text/plain",
@@ -297,6 +280,14 @@ test("中央 push 逐 topic 投影附件元数据且不传输二进制", async (
         },
       ],
       deletedMessages: [],
+    })}\n`,
+    `${JSON.stringify({
+      kind: "topic",
+      topicId: "topic-b",
+      ownerType: "agent",
+      ownerId: "agent-a",
+      messages: [],
+      deletedMessages: [{ msgId: "deleted-message", deletedAt: 42 }],
     })}\n`,
   ]);
   const response = new FakeResponse();
@@ -312,10 +303,21 @@ test("中央 push 逐 topic 投影附件元数据且不传输二进制", async (
       ownerId: "agent-a",
       ok: true,
     },
+    {
+      kind: "topic",
+      topicId: "topic-b",
+      ownerType: "agent",
+      ownerId: "agent-a",
+      ok: true,
+    },
   ]);
+  const pushedTopic = pushedTopics[0];
+  assert.deepEqual(pushedTopics[1].deletedMessages, [{ msgId: "deleted-message", deletedAt: 42 }]);
+  assert.deepEqual(pushedTopics[1].messages, []);
   assert.equal(pushedTopic.ownerType, "agent");
   assert.equal(pushedTopic.ownerId, "agent-a");
   assert.equal(pushedTopic.messages[0].updatedAt, 3);
+  assert.equal(pushedTopic.messages[0].contentHash, "c".repeat(64));
   const desktopAttachment = pushedTopic.messages[0].attachments[0];
   assert.equal(desktopAttachment.hash, undefined);
   assert.equal(desktopAttachment._fileManagerData.hash, hash);
@@ -327,17 +329,21 @@ test("中央 push 将 CDS 快照过期映射为可重新比对的统一错误", 
   const appDataPath = fs.mkdtempSync(path.join(os.tmpdir(), "vcp-sync-error-"));
   t.after(() => fs.rmSync(appDataPath, { recursive: true, force: true }));
   const client = {
-    async request(_method, _route, { topicId, ownerType, ownerId }) {
+    async request(_method, route, { topics }) {
+      assert.equal(route, "/v3/sync/messages/push-batch");
+      const [{ topicId, ownerType, ownerId }] = topics;
       return {
-        topicId,
-        ownerType,
-        ownerId,
-        ok: false,
-        error: {
-          code: "SNAPSHOT_STALE",
-          message: "history changed concurrently",
-          retryable: false,
-        },
+        results: [{
+          topicId,
+          ownerType,
+          ownerId,
+          ok: false,
+          error: {
+            code: "SNAPSHOT_STALE",
+            message: "history changed concurrently",
+            retryable: false,
+          },
+        }],
       };
     },
   };
@@ -381,10 +387,9 @@ test("中央 push 将 CDS 快照过期映射为可重新比对的统一错误", 
 test("中央消息删除把稳定 deletedAt 作为逐消息墓碑交给 CDS", async () => {
   let pushedTopic = null;
   const client = {
-    async request(method, route, topic, options) {
+    async request(method, route, topic) {
       assert.equal(method, "POST");
       assert.equal(route, "/v3/sync/messages/push");
-      assert.deepEqual(options, { timeoutMs: 270_000 });
       pushedTopic = topic;
       return {
         topicId: topic.topicId,
@@ -415,16 +420,12 @@ test("中央消息删除把稳定 deletedAt 作为逐消息墓碑交给 CDS", as
   });
 });
 
-test("NDJSON reader 在 JSON parse 前拒绝 32 MiB 以上单帧", async () => {
-  const oversized = Buffer.alloc(32 * 1024 * 1024 + 1, 0x61);
-  await assert.rejects(
-    async () => {
-      for await (const _line of readNdjsonLines(Readable.from([oversized]))) {
-        assert.fail("oversized line must not be yielded");
-      }
-    },
-    /32 MiB/,
-  );
+test("NDJSON reader 按换行逐帧组合分散的网络块", async () => {
+  const lines = [];
+  for await (const line of readNdjsonLines(Readable.from(["ab", "cd\nef", "gh\nlast"]))) {
+    lines.push(line.toString());
+  }
+  assert.deepEqual(lines, ["abcd", "efgh", "last"]);
 });
 
 test("NDJSON writer 在已关闭或 write 内同步关闭时立即失败并清理监听", { timeout: 1000 }, async () => {
@@ -514,17 +515,26 @@ test("WebSocket 启动等待 listening，并把端口绑定错误返回调用链
   );
 });
 
-test("CDS Node client 以字节边界消费拆分 Unicode NDJSON", async (t) => {
+test("CDS Node client 用非零偏移字节视图消费拆分 Unicode NDJSON", async (t) => {
   const originalFetch = global.fetch;
   t.after(() => {
     global.fetch = originalFetch;
   });
   const bytes = Buffer.from(`${JSON.stringify({ topicId: "主题", messages: [] })}\n`);
   const split = bytes.indexOf(Buffer.from("题")) + 1;
+  const offsetView = (part) => {
+    const backing = new Uint8Array(part.length + 4);
+    backing.fill(0xff);
+    backing.set(part, 2);
+    return backing.subarray(2, 2 + part.length);
+  };
   global.fetch = async () => ({
     ok: true,
     status: 200,
-    body: Readable.from([bytes.subarray(0, split), bytes.subarray(split)]),
+    body: (async function* body() {
+      yield offsetView(bytes.subarray(0, split));
+      yield offsetView(bytes.subarray(split));
+    })(),
   });
   const client = new ChatDataServiceClient({ port: 1, authToken: "test" });
   const frames = [];

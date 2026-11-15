@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import { webcrypto } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { JSDOM } from 'jsdom';
+import { assertSharedComposerIcons } from './helpers/shared-composer-icons.mjs';
 
 await import('./test-ask-nova-service.mjs');
 
@@ -22,12 +23,7 @@ if (activeThemeSource.includes(':focus-visible')) {
     assert.match(activeThemeSource, composerSafeFocusSelector, 'the active theme must preserve the composer focus contract');
 }
 const mainHtmlSource = fs.readFileSync('main.html', 'utf8');
-const mainDomForComposer = new JSDOM(mainHtmlSource);
-['quickNewTopicBtn', 'attachFileBtn', 'emoticonTriggerBtn'].forEach(id => {
-    const button = mainDomForComposer.window.document.getElementById(id);
-    assert.ok(button?.querySelector('svg'), `${id} must use an inline SVG icon in both UI modes`);
-    assert.equal(button?.querySelector('.material-symbols-outlined'), null, `${id} must not depend on a mode-specific icon font`);
-});
+await assertSharedComposerIcons(mainHtmlSource, 'next');
 assert.match(
     componentStyles,
     /\.vcp-ui-toast > :is\(button, wa-button\)\s*\{\s*pointer-events:\s*auto/s,
@@ -460,16 +456,17 @@ legacySection.remove();
 const settingsHost = document.createElement('div');
 settingsHost.id = 'tabContentSettings';
 settingsHost.innerHTML = `
-    <form id="agentSettingsForm">
-        <section class="agent-settings-section collapsed">
-            <div class="agent-settings-section-header"><button type="button" class="agent-settings-toggle-btn"></button></div>
-            <div class="agent-settings-section-content"></div>
-        </section>
-        <div class="group-settings-field-shell"><label for="bridgeInput">Name</label><input id="bridgeInput" type="text" required><small>Required</small></div>
-        <select id="bridgeSelect"><option>One</option></select>
-        <label class="switch"><input type="checkbox"><span class="slider"></span></label>
-        <div class="form-actions"><button type="submit">Save</button><button type="button" class="danger-button">Delete</button></div>
-    </form>`;
+    <div id="agentSettingsContainer">
+        <form id="agentSettingsForm">
+            <section class="agent-settings-section collapsed">
+                <div class="agent-settings-section-header"><button type="button" class="agent-settings-toggle-btn"></button></div>
+                <div class="agent-settings-section-content"></div>
+            </section>
+            <div class="group-settings-field-shell"><label for="bridgeInput">Name</label><input id="bridgeInput" type="text" required><small>Required</small></div>
+            <select id="bridgeSelect"><option>One</option></select>
+            <label class="switch"><input type="checkbox"><span class="slider"></span></label>
+        </form>
+    </div>`;
 scope.append(settingsHost);
 // The canonical settings pipeline drives the real Uiux kernel. Boot it the
 // same way main.html does (generated browser bundle) before the bridge import
@@ -479,36 +476,20 @@ const uiuxContractKernel = await import(`${pathToFileURL(`${process.cwd()}/modul
 Object.defineProperty(window, 'VCPUIUX', { value: uiuxContractKernel, configurable: true });
 await import(`${pathToFileURL(`${process.cwd()}/modules/ui-system/settings-bridge.js`).href}?contract-test=1`);
 await new Promise(resolve => setTimeout(resolve, 0));
-assert.ok(document.getElementById('bridgeInput').classList.contains('vcp-ui-native-input'));
-assert.ok(document.getElementById('bridgeSelect').classList.contains('vcp-ui-native-select'));
-assert.equal(settingsHost.querySelector('.switch input').dataset.vcpUiuxToggleMounted, 'true',
-    'sidebar switch uses the Uiux toggle primitive when the kernel is loaded');
-assert.ok(settingsHost.querySelector('.switch .vcp-uiux-toggle'), 'sidebar switch exposes the toggle primitive wrap');
-assert.ok(settingsHost.querySelector('.agent-settings-section').classList.contains('vcp-ui-settings-section'));
-assert.ok(settingsHost.querySelector('.group-settings-field-shell').classList.contains('vcp-ui-settings-field'));
-const bridgedActionBar = settingsHost.querySelector('.form-actions');
-assert.ok(bridgedActionBar.classList.contains('vcp-ui-settings-action-bar'));
-document.getElementById('bridgeInput').value = 'Changed';
-document.getElementById('bridgeInput').dispatchEvent(new Event('input', { bubbles: true }));
-assert.equal(bridgedActionBar.dataset.state, 'dirty');
-document.getElementById('agentSettingsForm').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-assert.equal(bridgedActionBar.dataset.state, 'saving');
-document.getElementById('agentSettingsForm').dispatchEvent(new CustomEvent('vcp-settings-save-result', { detail: { success: true } }));
-assert.equal(bridgedActionBar.dataset.state, 'clean');
-bridgedActionBar.querySelector('.danger-button').click();
-assert.equal(bridgedActionBar.dataset.state, 'deleting');
-document.getElementById('agentSettingsForm').dispatchEvent(new CustomEvent('vcp-settings-delete-result', { detail: { success: false, cancelled: true } }));
-assert.equal(bridgedActionBar.dataset.state, 'clean');
+// Sidebar settings: agent-settings-bridge is retired. Sidebar surfaces are
+// owned by schema-driven renderers and runtime slots, without injecting
+// legacy vcp-ui-native-* classes or action bars.
+assert.ok(window.VCPSettingsSidebar, 'sidebar surface manager is available');
+assert.ok(window.VCPSettingsSidebar.has('agent'), 'agent schema surface is registered');
+assert.ok(window.VCPSettingsSlots?.mimoDirector, 'mimo director slot is mounted for agent form');
 
 const dynamicGroupForm = document.createElement('form');
 dynamicGroupForm.id = 'groupSettingsForm';
-dynamicGroupForm.innerHTML = '<textarea id="dynamicGroupPrompt"></textarea>';
 settingsHost.append(dynamicGroupForm);
 document.dispatchEvent(new CustomEvent('vcp-settings-surface-updated', {
     detail: { kind: 'group', root: dynamicGroupForm }
 }));
 await new Promise(resolve => setTimeout(resolve, 0));
-assert.ok(document.getElementById('dynamicGroupPrompt').classList.contains('vcp-ui-native-textarea'));
 
 // Global settings modal is enhanced independently of the sidebar presentation
 // gate: controls, save bar and injected search use the canonical presentation.
@@ -564,7 +545,7 @@ assert.ok(document.getElementById('globalUserName').closest('.vcp-uiux-input-wra
 await window.VCPUISettingsBridge.destroy();
 modalContainer.remove();
 
-assert.ok(!document.getElementById('bridgeInput').classList.contains('vcp-ui-native-input'));
+assert.ok(!document.getElementById('bridgeInput')?.classList?.contains('vcp-ui-native-input'));
 settingsHost.remove();
 document.documentElement.dataset.uiMode = 'next';
 
@@ -621,6 +602,25 @@ const behaviorWindowControls = VCPUI.create('WindowControls', {
 });
 assert.equal(behaviorWindowControls.element.querySelectorAll('.vcp-ui-window-control-button').length, 3,
     'WindowControls must mark every clickable host as a no-drag control');
+
+// 验证同步 canPin 门禁契约与零 CLS 抖动行为：
+// 1. 当 canPin() 为 true 时，构造即具备 4 个按钮，0 延迟、0 抖动
+window.utilityAPI.canPin = () => true;
+window.utilityAPI.togglePinWindow = async () => true;
+const pinCapableControls = VCPUI.create('WindowControls');
+assert.equal(pinCapableControls.element.querySelectorAll('.vcp-ui-window-control-button').length, 4,
+    'Windows pin-capable WindowControls must mount pin button synchronously on first frame (0 CLS)');
+assert.ok(pinCapableControls.element.querySelector('.vcp-ui-window-control-pin'),
+    'pin button must be present when canPin is true');
+
+// 2. 当 canPin() 为 false（非 Win32 或嵌入式标签页）时，首帧同步仅挂载 3 个按钮，绝对不出现置顶
+window.utilityAPI.canPin = () => false;
+const nonPinControls = VCPUI.create('WindowControls');
+assert.equal(nonPinControls.element.querySelectorAll('.vcp-ui-window-control-button').length, 3,
+    'Non-pin WindowControls must mount exactly 3 buttons with 0 DOM residue');
+assert.equal(nonPinControls.element.querySelector('.vcp-ui-window-control-pin'), null,
+    'pin button must be absent when canPin is false');
+delete window.utilityAPI.canPin;
 const uiComponentsCss = fs.readFileSync(new URL('../styles/ui-system/components.css', import.meta.url), 'utf8');
 const nextUiCss = fs.readFileSync(new URL('../styles/ui-next.css', import.meta.url), 'utf8');
 const notificationSystemCss = fs.readFileSync(new URL('../styles/ui-system/notifications.css', import.meta.url), 'utf8');
@@ -672,7 +672,7 @@ assert.doesNotMatch(appearanceStyles, /(?:^|\n)\s*body\s*\{[^}]*font-(?:family|s
     'appearance must not leak an unscoped body typography rule');
 assert.match(messageRendererStyles, /\.maid-diary-bubble\s*\{[^}]*background:[^;]+!important;[^}]*border-radius:[^;]+!important;/s,
     'upstream diary component declarations must retain their cascade authority');
-assert.match(messageRendererStyles, /\.vcp-tool-result-bubble\s*\{[^}]*background:[^;]+!important;[^}]*border-radius:[^;]+!important;/s,
+assert.match(messageRendererStyles, /(?:\.vcp-tool-result-bubble|:is\([^)]*\.vcp-tool-result-bubble[^)]*\)(?::not\([^)]*\))?)\s*\{(?=[^}]*background:[^;]+!important;)(?=[^}]*border-radius:[^;]+!important;)/s,
     'upstream tool result declarations must retain their cascade authority');
 assert.doesNotMatch(mainChatCommandsSource, /function createAgentConfig/,
     'renderer commands must not duplicate the canonical Agent defaults');
@@ -694,8 +694,8 @@ assert.doesNotMatch(topTabManagerSource, /nextUiAccountThemeLabel[\s\S]*setAttri
     'topTabManager must delegate account and theme presentation state');
 assert.match(eventListenersSource, /const runMenuAction = async[\s\S]*catch \(error\)[\s\S]*finally \{[\s\S]*closeNotificationMenu/,
     'notification menu actions must close and restore focus even after rejection');
-assert.match(mainHtml, /id="nextUiNotificationForum"[\s\S]*id="nextUiNotificationMemo"[\s\S]*id="nextUiNotificationFilterToggle"[\s\S]*id="nextUiNotificationClear"/,
-    'the Next notification menu must contain separate Forum and Memo entries plus filter and clear commands');
+assert.match(mainHtml, /id="notificationToolbar"[\s\S]*id="nextUiNotificationClear"[\s\S]*id="nextUiNotificationFilterToggle"[\s\S]*id="nextUiNotificationSettings"[\s\S]*id="nextUiNotificationForum"[\s\S]*id="nextUiNotificationMemo"/,
+    'the toolbar owns clear and the options menu (filter/settings), and the dock owns separate Forum and Memo entries');
 assert.doesNotMatch(eventListenersSource, /(?:doNotDisturbBtn|clearNotificationsBtn)\.click\(\)/,
     'Next notification actions must not proxy hidden Classic controls');
 assert.match(eventListenersSource, /nextUiNotificationMemo\.addEventListener\('click'[\s\S]*openMemo/,
@@ -774,7 +774,7 @@ assert.match(mainHtml,
     /id="nextUiMainPanel"[^>]*>[\s\S]*<main class="main-content">[\s\S]*id="resizerRight"[\s\S]*id="notificationsSidebar"[\s\S]*<\/section>/s,
     'main chat, notification resizer, and notification sidebar must share one clipping host');
 assert.match(nextUiCss,
-    /html \.next-ui-main-panel\s*\{[^}]*overflow:\s*hidden;[^}]*isolation:\s*isolate;[^}]*border-radius:\s*var\(--vcp-ui-shell-radius\) 0 0 0;[^}]*var\(--next-wallpaper\);/s,
+    /html \.next-ui-main-panel\s*\{[^}]*overflow:\s*hidden;[^}]*isolation:\s*isolate;[^}]*border-radius:\s*var\(--vcp-ui-shell-radius\);[^}]*var\(--next-wallpaper\);/s,
     'the shared host must own both the panel radius and the theme wallpaper clip');
 assert.match(nextUiCss,
     /html \.main-content\s*\{[^}]*background:\s*transparent;/s,

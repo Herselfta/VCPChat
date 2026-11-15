@@ -59,6 +59,11 @@ export function formatMessageTimestamp(timestamp) {
     return `${year}-${month}-${day} ${hours}:${minutes}`;
 }
 
+// lucide circle-alert / info：系统消息是一行提示，错误用前者
+const SYSTEM_ICON_ATTRS = 'xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"';
+const SYSTEM_ERROR_ICON = `<svg ${SYSTEM_ICON_ATTRS}><circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/></svg>`;
+const SYSTEM_INFO_ICON = `<svg ${SYSTEM_ICON_ATTRS}><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>`;
+
 const USER_MESSAGE_LAYOUT_CLASSES = [
     'user-bubble-ui-enabled',
     'user-bubble-ui-disabled',
@@ -117,8 +122,26 @@ export function createMessageSkeleton(message, globalSettings, currentSelectedIt
         senderNameToUse = message.name || globalSettings.userName || '你';
     } else if (message.role === 'assistant') {
         if (message.isGroupMessage) {
-            avatarUrlToUse = message.avatarUrl || 'assets/default_avatar.png';
-            senderNameToUse = message.name || '群成员';
+            let resolvedGroupAvatar = message.avatarUrl || null;
+            let resolvedGroupName = message.name || null;
+            if ((!resolvedGroupAvatar || !resolvedGroupName) && (message.agentId || resolvedGroupName)) {
+                const loadedItems = typeof ownerWindow?.itemListManager?.getLoadedItems === 'function'
+                    ? ownerWindow.itemListManager.getLoadedItems()
+                    : [];
+                const senderLower = resolvedGroupName ? String(resolvedGroupName).toLowerCase() : '';
+                const matchedAgent = loadedItems.find(it => (
+                    it?.type === 'agent' && (
+                        (message.agentId && it.id === message.agentId)
+                        || (!message.agentId && senderLower && String(it.name || '').toLowerCase() === senderLower)
+                    )
+                ));
+                if (matchedAgent) {
+                    resolvedGroupAvatar ||= matchedAgent.avatarUrl || null;
+                    resolvedGroupName ||= matchedAgent.name || null;
+                }
+            }
+            avatarUrlToUse = resolvedGroupAvatar || 'assets/default_avatar.png';
+            senderNameToUse = resolvedGroupName || message.agentId || '群成员';
         } else if (message.avatarUrl || currentSelectedItem?.avatarUrl) {
             avatarUrlToUse = message.avatarUrl || currentSelectedItem.avatarUrl;
             senderNameToUse = message.name || currentSelectedItem?.name || 'AI';
@@ -154,7 +177,7 @@ export function createMessageSkeleton(message, globalSettings, currentSelectedIt
             nameTimeDiv.appendChild(timestampDiv);
         }
 
-        // 批6-A：主动消息场景徽标（「悄悄话/牵挂/想起你…」），挂在名称时间行
+        // 批6-A fork 特性：主动消息场景徽标（「悄悄话/牵挂/想起你…」），挂在名称时间行
         if (message.proactive === true && message.role === 'assistant') {
             const badge = ownerDocument.createElement('div');
             badge.classList.add('proactive-badge');
@@ -171,8 +194,16 @@ export function createMessageSkeleton(message, globalSettings, currentSelectedIt
         messageItem.appendChild(avatarImg);
         messageItem.appendChild(detailsAndBubbleWrapper);
     } else { // system messages
-        messageItem.appendChild(contentDiv);
         messageItem.classList.add('system-message-layout');
+        if (message.notice === 'error') messageItem.classList.add('system-notice-error');
+        if (!message.isThinking) {
+            const icon = ownerDocument.createElement('span');
+            icon.className = 'system-message-icon';
+            icon.setAttribute('aria-hidden', 'true');
+            icon.innerHTML = message.notice === 'error' ? SYSTEM_ERROR_ICON : SYSTEM_INFO_ICON;
+            messageItem.appendChild(icon);
+        }
+        messageItem.appendChild(contentDiv);
     }
 
     return { messageItem, contentDiv, avatarImg, senderNameDiv, nameTimeDiv, detailsAndBubbleWrapper };

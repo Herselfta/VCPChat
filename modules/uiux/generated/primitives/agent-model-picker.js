@@ -205,6 +205,7 @@ export function mountAgentModelPicker(host, props, scope) {
     let paneCell = null;
     let cancelDeferredPlacement = () => { };
     pickerScope.own(() => cancelDeferredPlacement(), 'agent-model-picker-deferred-placement', 'animation-frame');
+    let favoriteQueue = Promise.resolve();
     const view = mountPopupSelectView(root, {
         popup,
         anchor: trigger,
@@ -228,19 +229,27 @@ export function mountAgentModelPicker(host, props, scope) {
             return true;
         },
         onFavoriteToggle: props.directory?.toggleFavorite ? option => {
-            if (directoryBusy)
-                return;
             const selected = lastOptions.find(candidate => candidate.id === option.id);
             if (!selected)
                 return;
-            void runDirectoryAction('favorite', signal => props.directory.toggleFavorite(selected.id, signal)).then(applied => {
-                if (applied && popup.getSnapshot().open)
+            favoriteQueue = favoriteQueue.then(async () => {
+                if (!pickerScope.active) return;
+                const applied = await runDirectoryAction('favorite', signal => props.directory.toggleFavorite(selected.id, signal));
+                if (applied && popup.getSnapshot().open) {
                     popup.openWhenReady('agent-model', {}, { via: 'menu', span: { source: 'agent-model-picker-favorite' } });
+                }
+            }).catch(err => {
+                console.warn('[AgentModelPicker] Favorite toggle queue caught error:', err);
             });
         } : undefined,
     }, pickerScope);
     const menuId = `vcp-uiux-agent-model-picker-menu-${++pickerSequence}`;
     view.card.id = menuId;
+    // External-trigger pickers portal this card to document.body. Consumers
+    // hosted inside an overlay may opt into a higher portal layer without
+    // changing the ordinary Agent/Group picker stacking contract.
+    if (props.portalZIndex !== undefined && props.portalZIndex !== null)
+        view.card.style.zIndex = String(props.portalZIndex);
     trigger.setAttribute('aria-controls', menuId);
     paneCell = document.createElement('button');
     paneCell.type = 'button';
@@ -335,15 +344,26 @@ export function mountAgentModelPicker(host, props, scope) {
         // so directory actions remain genuinely hittable, not merely inside
         // the viewport rectangle.
         const topSafeArea = 48;
-        const maxLeft = Math.max(margin, window.innerWidth - cardRect.width - margin);
+        const viewportHeight = window.innerHeight || document.documentElement?.clientHeight || 800;
+        const viewportWidth = window.innerWidth || document.documentElement?.clientWidth || 1200;
+
+        // If trigger is completely scrolled out of the visible viewport, gracefully dismiss
+        if (anchorRect.bottom <= topSafeArea || anchorRect.top >= viewportHeight) {
+            popup.dismiss();
+            return;
+        }
+
+        const maxLeft = Math.max(margin, viewportWidth - cardRect.width - margin);
         const left = Math.min(maxLeft, Math.max(margin, anchorRect.right - cardRect.width));
         const above = anchorRect.top - cardRect.height - margin;
-        const top = above >= margin ? above : Math.min(window.innerHeight - cardRect.height - margin, anchorRect.bottom + margin);
+        const top = above >= margin ? above : Math.min(viewportHeight - cardRect.height - margin, anchorRect.bottom + margin);
         view.card.style.position = 'fixed';
         view.card.style.left = `${left}px`;
         view.card.style.right = 'auto';
         view.card.style.top = `${Math.max(topSafeArea, top)}px`;
         view.card.style.bottom = 'auto';
+        const availableHeight = Math.max(120, viewportHeight - topSafeArea - margin * 2);
+        view.card.style.maxHeight = `min(360px, ${availableHeight}px)`;
     };
     const syncPane = () => {
         const open = popup.getSnapshot().open;
@@ -427,8 +447,7 @@ export function mountAgentModelPicker(host, props, scope) {
         else {
             invalidateEffortSelection();
             pane = initialPane;
-            const openPicker = popup.open;
-            openPicker('agent-model', {}, { via: 'menu', span: { source: 'agent-model-picker' } });
+            popup.open('agent-model', {}, { via: 'menu', span: { source: 'agent-model-picker' } });
         }
     }, { capture: true });
     const syncTrigger = () => trigger.setAttribute('aria-expanded', String(popup.getSnapshot().open));
@@ -474,8 +493,7 @@ export function mountAgentModelPicker(host, props, scope) {
         pickerScope.own(() => cardResizeObserver.disconnect(), 'agent-model-picker-card-resize', 'observer');
     }
     if (props.open === true && !trigger.disabled) {
-        const openPicker = popup.open;
-        openPicker('agent-model', {}, { via: 'menu', span: { source: 'agent-model-picker' } });
+        popup.open('agent-model', {}, { via: 'menu', span: { source: 'agent-model-picker' } });
     }
     pickerScope.own(async () => {
         unsubscribe();
@@ -514,8 +532,7 @@ export function mountAgentModelPicker(host, props, scope) {
                 return;
             invalidateEffortSelection();
             pane = initialPane;
-            const openPicker = popup.open;
-            openPicker('agent-model', {}, { via: 'menu', span: { source: 'agent-model-picker' } });
+            popup.open('agent-model', {}, { via: 'menu', span: { source: 'agent-model-picker' } });
         },
         // Closing from the trigger/picker surface must return focus to the
         // trigger, matching the Uiux menu focus contract.
@@ -527,8 +544,7 @@ export function mountAgentModelPicker(host, props, scope) {
             if (popup.getSnapshot().open)
                 popup.dismiss();
             pane = initialPane;
-            const openPicker = popup.open;
-            openPicker('agent-model', {}, { via: 'menu', span: { source: 'agent-model-picker-refresh' } });
+            popup.open('agent-model', {}, { via: 'menu', span: { source: 'agent-model-picker-refresh' } });
         },
         setSelected: id => {
             selectedId = id;
