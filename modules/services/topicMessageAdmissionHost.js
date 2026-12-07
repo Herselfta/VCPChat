@@ -89,7 +89,7 @@ async function createTopicMessageAdmissionHost({
         channels.push(channel);
     };
     register('topic-admission:list', (_event, scope) => ({
-        success: true, entries: service.snapshot(scope),
+        success: true, entries: service.queuePreview(scope),
     }));
     register('topic-admission:submit', (_event, request) => service.submit(request));
     register('topic-admission:persist-assistant', async (_event, scope, message) => {
@@ -109,6 +109,7 @@ async function createTopicMessageAdmissionHost({
             if (index >= 0) {
                 if (history[index].role !== 'assistant') throw new Error('终稿 ID 与非 assistant 消息冲突');
                 history[index] = { ...history[index], ...terminal };
+                if (!Array.isArray(terminal.assistantSegments)) delete history[index].assistantSegments;
             } else {
                 history.push(terminal);
             }

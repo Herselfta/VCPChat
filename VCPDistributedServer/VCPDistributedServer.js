@@ -56,8 +56,10 @@ class DistributedServer {
         this.handleFlowlockControl = config.handleFlowlockControl; // Inject the flowlock control handler
         this.handleDesktopRemoteControl = config.handleDesktopRemoteControl; // Inject the desktop remote control handler
         this.chatDataService = config.chatDataService || null; // Shared VCP-CDS facade owned by Electron.
+        this.appDataRoot = config.appDataRoot || null;
         this.loomManager = config.loomManager || null; // Shared VCP Loom manager owned by Electron.
         this.scriptoriumAgentControl = config.scriptoriumAgentControl || null;
+        this.scholarAgent = config.scholarAgent || null;
         this.pluginAgentOperationService = config.pluginAgentOperationService || null;
         this.chartService = config.chartService || null;
         this.gameService = config.gameService || null;
@@ -158,8 +160,10 @@ class DistributedServer {
         // 初始化服务类插件，并将主进程持有的共享服务依赖注入 direct 模块。
         await pluginManager.initializeServices(this.app, null, basePath, {
             chatDataService: this.chatDataService,
+            appDataRoot: this.appDataRoot,
             loomManager: this.loomManager,
             scriptoriumAgentControl: this.scriptoriumAgentControl,
+            scholarAgent: this.scholarAgent,
             pluginAgentOperationService: this.pluginAgentOperationService,
             chartService: this.chartService,
             gameService: this.gameService,
@@ -291,8 +295,12 @@ class DistributedServer {
         const connectionUrl = `${this.mainServerUrl.replace(/^http/, 'ws')}/vcp-distributed-server/VCP_Key=${this.vcpKey}`;
         console.log(`[${this.serverName}] Attempting to connect to main server at ${connectionUrl}`);
 
-        // this.ws 现在是一个纯粹的客户端实例
-        this.ws = new WebSocket(connectionUrl);
+        // this.ws 现在是一个纯粹的客户端实例（对齐主服务端 256MB maxPayload 上限）
+        const configuredMaxPayloadMB = Number(process.env.WEBSOCKET_MAX_PAYLOAD_MB);
+        const maxPayloadBytes = (Number.isFinite(configuredMaxPayloadMB) && configuredMaxPayloadMB > 0
+            ? configuredMaxPayloadMB
+            : 256) * 1024 * 1024;
+        this.ws = new WebSocket(connectionUrl, { maxPayload: maxPayloadBytes });
 
         this.ws.on('open', async () => {
             console.log(`[${this.serverName}] Successfully connected to main server.`);

@@ -1,11 +1,14 @@
 // modules/ipc/fileDialogHandlers.js
-const { ipcMain, dialog, shell, clipboard, net, nativeImage, BrowserWindow, Menu, app } = require('electron');
+const { ipcMain, dialog, shell, clipboard, net, nativeImage, BrowserWindow, Menu, app, screen } = require('electron');
 const { spawn } = require('child_process');
 const { fileURLToPath } = require('url');
 const fs = require('fs-extra');
 const path = require('path');
 const fileManager = require('../fileManager');
 const { PRELOAD_ROLES, resolveAppPreload } = require('../services/preloadPaths');
+const { readSavedBounds, writeSavedBounds, restoreBounds } = require('../musicWindowBounds');
+const { AttachmentEditSessionManager } = require('../services/attachmentEditSessionManager');
+const attachmentReferenceIndex = require('../services/attachmentReferenceIndex');
 // sharp is now lazy-loaded
 
 /**
@@ -18,12 +21,53 @@ const { PRELOAD_ROLES, resolveAppPreload } = require('../services/preloadPaths')
  * @param {Array<BrowserWindow>} context.openChildWindows - Array of open child windows.
  */
 let ipcHandlersRegistered = false;
+let attachmentEditSessionManager = null;
+
+function disposeAttachmentEditSessions() {
+    if (attachmentEditSessionManager) {
+        return attachmentEditSessionManager.disposeAllSessions();
+    }
+    return Promise.resolve();
+}
+
+function disposeAttachmentEditSessionsSync() {
+    if (attachmentEditSessionManager) {
+        attachmentEditSessionManager.disposeAllSessionsSync();
+    } else {
+        attachmentReferenceIndex.closeAllIndexStores();
+    }
+}
 
 function initialize(mainWindow, context) {
     let { openChildWindows } = context;
 
     if (ipcHandlersRegistered) {
         return;
+    }
+
+    attachmentEditSessionManager = new AttachmentEditSessionManager({
+        userDataDir: context.USER_DATA_DIR,
+        appDataDir: context.APP_DATA_ROOT_IN_PROJECT,
+        agentDir: context.AGENT_DIR || null,
+        groupDir: context.GROUP_DIR || null,
+        historyMutationQueue: context.historyMutationQueue || null,
+        topicAdmission: context.topicAdmission || null,
+        shell,
+        onCommitted: (commitPayload) => {
+            if (mainWindow && !mainWindow.isDestroyed()) {
+                mainWindow.webContents.send('attachment-edit-committed', commitPayload);
+            }
+        },
+    });
+    // 启动后延迟 1.5s 在后台分片预热纯内存附件引用倒排索引（无额外磁盘数据库，清理旧测试数据库）
+    if (context.USER_DATA_DIR) {
+        attachmentReferenceIndex.scheduleBackgroundIndexWarmup({
+            userDataDir: context.USER_DATA_DIR,
+            appDataDir: context.APP_DATA_ROOT_IN_PROJECT,
+            agentDir: context.AGENT_DIR || null,
+            groupDir: context.GROUP_DIR || null,
+            delayMs: 1500,
+        });
     }
 
     ipcMain.handle('select-avatar', async () => {
@@ -96,6 +140,15 @@ function initialize(mainWindow, context) {
         } catch (error) {
             console.error(`[Main Process] Error reading text content for ${filePath}:`, error);
             throw error;
+        }
+    });
+
+    ipcMain.handle('read-live-reference', async (_event, attachmentData) => {
+        try {
+            return await fileManager.readLiveReferenceSnapshot(attachmentData);
+        } catch (error) {
+            console.error('[Main Process] Error reading live reference snapshot:', error);
+            return { status: 'missing', text: null, resolvedPath: null, error: error.message };
         }
     });
 
@@ -284,6 +337,42 @@ function initialize(mainWindow, context) {
         }
     });
 
+    ipcMain.handle('query-attachment-references', async (_event, payload = {}) => {
+        try {
+            if (!attachmentEditSessionManager) {
+                return { success: false, error: '附件编辑服务尚未初始化' };
+            }
+            return await attachmentEditSessionManager.queryReferencesAndState(payload);
+        } catch (error) {
+            console.error('[Main Process] query-attachment-references error:', error);
+            return { success: false, error: error.message };
+        }
+    });
+
+    ipcMain.handle('open-attachment-for-edit', async (_event, payload = {}) => {
+        try {
+            if (!attachmentEditSessionManager) {
+                return { success: false, error: '附件编辑服务尚未初始化' };
+            }
+            return await attachmentEditSessionManager.openAttachmentForEdit(payload);
+        } catch (error) {
+            console.error('[Main Process] open-attachment-for-edit error:', error);
+            return { success: false, error: error.message };
+        }
+    });
+
+    ipcMain.handle('commit-image-viewer-attachment-edit', async (_event, payload = {}) => {
+        try {
+            if (!attachmentEditSessionManager) {
+                return { success: false, error: '附件编辑服务尚未初始化' };
+            }
+            return await attachmentEditSessionManager.commitEditedBuffer(payload);
+        } catch (error) {
+            console.error('[Main Process] commit-image-viewer-attachment-edit error:', error);
+            return { success: false, error: error.message };
+        }
+    });
+
     ipcMain.on('show-image-context-menu', (event, imageUrl) => {
         console.log(`[Main Process] Received show-image-context-menu for URL: ${imageUrl}`);
         const template = [
@@ -353,9 +442,11 @@ function initialize(mainWindow, context) {
 
     ipcMain.on('open-image-in-new-window', async (event, imageUrl, imageTitle) => {
         const imageViewerWindow = new BrowserWindow({
-            width: 800, height: 600, minWidth: 400, minHeight: 300,
+            width: 1000, height: 800, minWidth: 600, minHeight: 500,
             title: imageTitle || '图片预览',
-            parent: mainWindow, modal: false, show: false,
+            modal: false, show: false,
+            frame: false,
+            ...(process.platform === 'darwin' ? {} : { titleBarStyle: 'hidden' }),
             backgroundColor: '#28282c', // Default to dark, will be updated by JS
             icon: path.join(__dirname, '..', 'assets', 'icon.png'),
             webPreferences: {
@@ -379,10 +470,33 @@ function initialize(mainWindow, context) {
         });
     });
 
-    ipcMain.handle('display-text-content-in-viewer', async (event, textContent, windowTitle, theme) => {
+    const textViewerPayloads = new Map();
+    ipcMain.handle('text-viewer:consume-payload', (event) => {
+        const sender = event.sender;
+        const payload = textViewerPayloads.get(sender);
+        if (!payload || event.senderFrame !== sender.mainFrame) return null;
+        textViewerPayloads.delete(sender);
+        return payload;
+    });
+
+    const getTextViewerBoundsFile = () => {
+        const baseDir = context?.APP_DATA_ROOT_IN_PROJECT || app.getPath('userData');
+        return path.join(baseDir, 'text-viewer-window-bounds.json');
+    };
+
+    ipcMain.handle('display-text-content-in-viewer', async (event, textContent, windowTitle, theme, assistantSegments) => {
+        if (typeof textContent !== 'string') throw new TypeError('Text viewer requires a string body');
+        const openerWindow = BrowserWindow.fromWebContents(event.sender);
+        const boundsFile = getTextViewerBoundsFile();
+        const workAreas = screen.getAllDisplays().map((display) => display.workArea);
+        const restoredBounds = restoreBounds(readSavedBounds(boundsFile), workAreas, { minWidth: 500, minHeight: 400 });
+
         const textViewerWindow = new BrowserWindow({
-            width: 800, height: 700, minWidth: 500, minHeight: 400,
-            title: decodeURIComponent(windowTitle) || '阅读模式',
+            width: restoredBounds?.width || 800,
+            height: restoredBounds?.height || 700,
+            ...(restoredBounds ? { x: restoredBounds.x, y: restoredBounds.y } : {}),
+            minWidth: 500, minHeight: 400,
+            title: windowTitle || '阅读模式',
             modal: false, show: false,
             frame: false, // 移除原生窗口框架
             ...(process.platform === 'darwin' ? {} : { titleBarStyle: 'hidden' }), // 隐藏标题栏
@@ -395,20 +509,87 @@ function initialize(mainWindow, context) {
             }
         });
 
-        const base64Text = Buffer.from(textContent).toString('base64');
-        const viewerUrl = `file://${path.join(__dirname, '..', 'text-viewer.html')}?text=${encodeURIComponent(base64Text)}&title=${encodeURIComponent(windowTitle || '阅读模式')}&encoding=base64&theme=${encodeURIComponent(theme || 'dark')}`;
-        
-        textViewerWindow.loadURL(viewerUrl).catch(err => console.error(`[Main Process] textViewerWindow FAILED to initiate URL loading`, err));
+        let boundsSaveTimer = null;
+        let boundsTrackingTimer = null;
+        let boundsTrackingReady = false;
+        const saveViewerBounds = () => {
+            if (textViewerWindow.isDestroyed()) return;
+            writeSavedBounds(boundsFile, textViewerWindow, 'TextViewer');
+        };
+        const scheduleBoundsSave = () => {
+            if (!boundsTrackingReady || textViewerWindow.isDestroyed()) return;
+            if (boundsSaveTimer) clearTimeout(boundsSaveTimer);
+            boundsSaveTimer = setTimeout(() => {
+                boundsSaveTimer = null;
+                saveViewerBounds();
+            }, 250);
+        };
+
+        const zoomSource = (mainWindow && !mainWindow.isDestroyed()) ? mainWindow : openerWindow;
+        const getTargetZoomFactor = () => {
+            if (!zoomSource || zoomSource.isDestroyed()) return null;
+            const z = zoomSource.webContents?.getZoomFactor?.();
+            return Number.isFinite(z) && z >= 0.25 && z <= 5 ? z : null;
+        };
+        const syncViewerZoom = () => {
+            if (textViewerWindow.isDestroyed()) return;
+            const targetZoom = getTargetZoomFactor();
+            if (targetZoom !== null) {
+                textViewerWindow.webContents.setZoomFactor(targetZoom);
+            }
+        };
+
+        const viewerContents = textViewerWindow.webContents;
+        textViewerPayloads.set(viewerContents, {
+            text: textContent,
+            ...(Array.isArray(assistantSegments) ? { assistantSegments } : {}),
+        });
+        viewerContents.once('destroyed', () => textViewerPayloads.delete(viewerContents));
+        viewerContents.on('did-finish-load', syncViewerZoom);
+        textViewerWindow.loadFile(path.join(__dirname, '..', 'text-viewer.html'), {
+            query: { payload: 'ipc', title: windowTitle || '阅读模式', theme: theme || 'dark' },
+        }).catch(err => {
+            textViewerPayloads.delete(viewerContents);
+            if (!textViewerWindow.isDestroyed()) textViewerWindow.close();
+            console.error('[Main Process] Failed to load text viewer', err);
+        });
         
         openChildWindows.push(textViewerWindow);
         
         textViewerWindow.setMenu(null);
 
-        textViewerWindow.once('ready-to-show', () => textViewerWindow.show());
+        textViewerWindow.once('ready-to-show', () => {
+            syncViewerZoom();
+            if (restoredBounds?.maximized) textViewerWindow.maximize();
+            textViewerWindow.show();
+            boundsTrackingTimer = setTimeout(() => {
+                boundsTrackingTimer = null;
+                boundsTrackingReady = true;
+            }, 250);
+        });
+
+        textViewerWindow.on('resize', scheduleBoundsSave);
+        textViewerWindow.on('move', scheduleBoundsSave);
+        textViewerWindow.on('close', () => {
+            if (boundsSaveTimer) {
+                clearTimeout(boundsSaveTimer);
+                boundsSaveTimer = null;
+            }
+            if (boundsTrackingReady) saveViewerBounds();
+        });
 
         textViewerWindow.on('closed', () => {
+            if (boundsSaveTimer) {
+                clearTimeout(boundsSaveTimer);
+                boundsSaveTimer = null;
+            }
+            if (boundsTrackingTimer) {
+                clearTimeout(boundsTrackingTimer);
+                boundsTrackingTimer = null;
+            }
             context.openChildWindows = openChildWindows.filter(win => win !== textViewerWindow);
-            if (mainWindow && !mainWindow.isDestroyed()) mainWindow.focus();
+            const focusTarget = (openerWindow && !openerWindow.isDestroyed()) ? openerWindow : mainWindow;
+            if (focusTarget && !focusTarget.isDestroyed()) focusTarget.focus();
         });
     });
 
@@ -416,5 +597,7 @@ function initialize(mainWindow, context) {
 }
 
 module.exports = {
-    initialize
+    initialize,
+    disposeAttachmentEditSessions,
+    disposeAttachmentEditSessionsSync,
 };

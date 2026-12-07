@@ -1,3 +1,4 @@
+/* global dismissAssociationConfig */
 /**
  * Memomodules/memo.js
  * VCP Agent 记忆管理中心逻辑
@@ -8,7 +9,7 @@ const api = window.utilityAPI || window.electronAPI;
 
 let apiAuthHeader = null;
 let serverBaseUrl = '';
-let forumConfig = null;
+let memoUserName = '';
 let currentFolder = '';
 let allMemos = [];
 let currentMemo = null; // 当前正在编辑的日记 { folder, file, content }
@@ -19,6 +20,7 @@ let selectedMemos = new Set(); // Set of "folder:::name" strings
 let hiddenFolders = new Set(); // Set of hidden folder names
 let collapsedCategories = new Set(); // Set of collapsed category IDs
 let folderOrder = []; // Array of folder names for UI sorting
+
 let draggedFolder = null; // Currently dragged folder name
 let memoStartupBlocked = false;
 
@@ -61,13 +63,21 @@ function blockStartup(message) {
     `;
 }
 
-window.alert = (message) => {
-    console.warn('[Memo] Replaced blocking alert:', message);
-    if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', () => blockStartup(message), { once: true });
-        return;
+let memoNoticeTimer;
+window.alert = message => {
+    let notice = document.getElementById('memo-notice');
+    if (!notice) {
+        notice = document.createElement('div');
+        notice.id = 'memo-notice';
+        notice.className = 'glass';
+        notice.setAttribute('role', 'status');
+        notice.style.cssText = 'position:fixed;bottom:24px;left:50%;transform:translateX(-50%);z-index:99999;padding:12px 20px;border-radius:12px;pointer-events:none;white-space:pre-wrap;box-shadow:0 12px 32px rgba(0,0,0,0.35);';
+        document.body.append(notice);
     }
-    blockStartup(message);
+    notice.hidden = false;
+    notice.textContent = String(message);
+    clearTimeout(memoNoticeTimer);
+    memoNoticeTimer = setTimeout(() => { notice.hidden = true; }, 5000);
 };
 
 // ========== 初始化 ==========
@@ -87,6 +97,23 @@ document.addEventListener('DOMContentLoaded', async () => {
     api?.onThemeUpdated((theme) => {
         document.body.classList.toggle('light-theme', theme === 'light');
     });
+
+    // 挂载新建日记与整合工作台的长文本放大编辑
+    if (window.VCPTextZoom) {
+        if (newMemoContentInput) {
+            window.VCPTextZoom.attach(newMemoContentInput, {
+                title: '新建日记 · 内容',
+                badge: () => newMemoFilenameInput?.value || newMemoMaidInput?.value || ''
+            });
+        }
+        const workbenchContentInput = document.getElementById('workbench-new-content');
+        if (workbenchContentInput) {
+            window.VCPTextZoom.attach(workbenchContentInput, {
+                title: '整合工作台 · 整合内容',
+                badge: () => document.getElementById('workbench-new-filename')?.value || ''
+            });
+        }
+    }
 
     // 加载配置并初始化数据
     await initApp();
@@ -111,21 +138,23 @@ document.addEventListener('DOMContentLoaded', async () => {
 
 async function initApp() {
     try {
-        // 1. 获取服务器地址
+        // 用户署名来自主设置，与论坛鉴权无关。
         const settings = await api.loadSettings();
+        memoUserName = settings?.userName?.trim() || '';
         if (!settings?.vcpServerUrl) {
-            alert('请先在主设置中配置 VCP 服务器 URL');
+            blockStartup('请先在主设置中配置 VCP 服务器 URL');
             return;
         }
-        serverBaseUrl = settings.vcpServerUrl.replace(/\/v1\/chat\/completions\/?$/, '');
+        serverBaseUrl = globalThis.vcpServerRoutes.normalizeVcpServerUrl(settings.vcpServerUrl);
+        if (!serverBaseUrl) throw new Error('Invalid VCP server address');
         if (!serverBaseUrl.endsWith('/')) serverBaseUrl += '/';
 
         // 2. 读取论坛配置获取 Auth
-        forumConfig = await api.loadForumConfig();
+        const forumConfig = await api.loadForumConfig();
         if (forumConfig && forumConfig.username && forumConfig.password) {
             apiAuthHeader = `Basic ${btoa(`${forumConfig.username}:${forumConfig.password}`)}`;
         } else {
-            alert('未找到论坛模块的登录配置，请先在论坛模块登录。');
+            blockStartup('未找到论坛模块的登录配置，请先在论坛模块登录。');
             return;
         }
 
@@ -148,6 +177,7 @@ async function initApp() {
 
     } catch (error) {
         console.error('初始化失败:', error);
+        blockStartup('初始化失败：' + error.message);
     }
 }
 
@@ -170,8 +200,7 @@ function setupEventListeners() {
         try {
             await loadFolders();
             if (currentFolder) await loadMemos(currentFolder);
-            // 确保动画至少持续一秒，增加交互感
-            await new Promise(resolve => setTimeout(resolve, 800));
+            await new Promise(resolve => setTimeout(resolve, 600));
         } finally {
             refreshBtn.classList.remove('spinning');
         }
@@ -187,11 +216,9 @@ function setupEventListeners() {
         } else {
             searchScope = 'folder';
         }
-        
-        // 更新按钮 UI
+
         searchScopeBtn.classList.toggle('active', searchScope !== 'folder');
-        
-        // 切换图标和标题
+
         if (searchScope === 'global') {
             searchScopeBtn.title = '当前范围：全局搜索';
             searchScopeBtn.innerHTML = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><line x1="2" y1="12" x2="22" y2="12"></line><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path></svg>`;
@@ -231,12 +258,12 @@ function setupEventListeners() {
         batchActions.style.display = 'flex';
         selectedMemos.clear();
         updateBatchUI();
-        renderMemos(allMemos); // 重新渲染以显示选择状态
+        renderMemos(allMemos);
     };
 
     cancelBatchBtn.onclick = () => {
         isBatchMode = false;
-        batchEditBtn.style.display = 'flex';
+        batchEditBtn.style.display = 'inline-flex';
         batchActions.style.display = 'none';
         selectedMemos.clear();
         updateBatchUI();
@@ -266,7 +293,7 @@ function setupEventListeners() {
     document.getElementById('create-memo-btn').onclick = () => {
         const now = new Date();
         newMemoDateInput.value = now.toISOString().split('T')[0];
-        newMemoMaidInput.value = forumConfig.replyUsername || forumConfig.username || '';
+        newMemoMaidInput.value = memoUserName || '用户';
         createModal.style.display = 'flex';
     };
 
@@ -291,10 +318,7 @@ function setupEventListeners() {
 
     if (kInput) kInput.oninput = () => kValueLabel.textContent = kInput.value;
 
-    document.getElementById('close-assoc-config-btn').onclick = () => {
-        document.getElementById('assoc-config-modal').style.display = 'none';
-    };
-
+    document.getElementById('close-assoc-config-btn').onclick = dismissAssociationConfig;
     document.getElementById('start-assoc-btn').onclick = startAssociation;
 
     // 联想视图事件
@@ -305,25 +329,27 @@ function setupEventListeners() {
     };
 
     document.getElementById('reset-graph-btn').onclick = () => {
-        graphState.transform = { x: 0, y: 0, scale: 1 };
+        graphState.transform = { ...(graphState.homeTransform ?? { x: 0, y: 0, scale: 1 }) };
+        if (typeof updateGraphZoomLabel === 'function') updateGraphZoomLabel();
     };
 
     document.getElementById('zoom-in-btn').onclick = () => {
-        graphState.transform.scale *= 1.2;
+        graphState.transform.scale = Math.min(5, graphState.transform.scale * 1.2);
+        if (typeof updateGraphZoomLabel === 'function') updateGraphZoomLabel();
     };
 
     document.getElementById('zoom-out-btn').onclick = () => {
-        graphState.transform.scale /= 1.2;
+        graphState.transform.scale = Math.max(0.1, graphState.transform.scale / 1.2);
+        if (typeof updateGraphZoomLabel === 'function') updateGraphZoomLabel();
     };
 
     document.getElementById('node-edit-btn').onclick = () => {
         if (graphState.selectedNode) {
             const node = graphState.selectedNode;
-            // 不再关闭图谱，直接打开编辑器（编辑器将通过 z-index 覆盖在上方）
             openMemo({ name: node.name, folderName: node.folder });
         }
     };
-    
+
     document.getElementById('node-relink-btn').onclick = () => {
         if (graphState.selectedNode) {
             const node = graphState.selectedNode;
@@ -331,7 +357,7 @@ function setupEventListeners() {
                 name: node.name,
                 folderName: node.folder,
                 path: node.path,
-                id: node.id // 传递 ID 以便追加
+                id: node.id
             }, true);
         }
     };
@@ -339,7 +365,7 @@ function setupEventListeners() {
     document.getElementById('node-delete-btn').onclick = async () => {
         if (graphState.selectedNode) {
             const node = graphState.selectedNode;
-            const confirmed = await customConfirm(`确定要删除日记 "${node.name}" 吗？`, '⚠️ 删除确认');
+            const confirmed = await customConfirm(`确定要删除日记 "${node.name}" 吗？`, '删除确认');
             if (confirmed) {
                 try {
                     await apiFetch('/delete-batch', {
@@ -348,14 +374,13 @@ function setupEventListeners() {
                             notesToDelete: [{ folder: node.folder, file: node.name }]
                         })
                     });
-                    // 从图谱中移除节点及其连接
                     graphState.nodes = graphState.nodes.filter(n => n.id !== node.id);
                     graphState.links = graphState.links.filter(l => l.source.id !== node.id && l.target.id !== node.id);
-                    
-                    // 清除状态并关闭详情面板
+
                     graphState.selectedNode = null;
                     graphState.hoveredNode = null;
                     document.getElementById('node-detail-panel').classList.add('hidden');
+                    if (typeof updateGraphStats === 'function') updateGraphStats();
                 } catch (e) {
                     alert('删除失败: ' + e.message);
                 }
@@ -416,11 +441,9 @@ function setupEventListeners() {
                         const val = editorTextarea.value;
                         editorTextarea.value = val.substring(0, start) + text + val.substring(end);
                         editorTextarea.selectionStart = editorTextarea.selectionEnd = start + text.length;
-                        // 触发 input 事件以更新预览
                         editorTextarea.dispatchEvent(new Event('input'));
                     } catch (err) {
                         console.error('无法粘贴: ', err);
-                        // 回退到 execCommand
                         document.execCommand('paste');
                     }
                 }
@@ -430,28 +453,36 @@ function setupEventListeners() {
 
     // 全局 Esc 键监听
     document.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape') {
-            // 优先级：确认弹窗 > 编辑器 > 新建弹窗
-            const confirmModal = document.getElementById('custom-confirm-modal');
-            const alertModal = document.getElementById('custom-alert-modal');
+        if (e.key !== 'Escape') return;
 
-            if (confirmModal && confirmModal.style.display === 'flex') {
-                document.getElementById('confirm-cancel-btn').click();
-            } else if (alertModal && alertModal.style.display === 'flex') {
-                document.getElementById('alert-ok-btn').click();
-            } else if (document.getElementById('hidden-folders-modal').style.display === 'flex') {
-                document.getElementById('close-hidden-modal-btn').click();
-            } else if (document.getElementById('assoc-config-modal').style.display === 'flex') {
-                document.getElementById('close-assoc-config-btn').click();
-            } else if (document.getElementById('neural-graph-overlay').style.display === 'flex') {
-                document.getElementById('close-graph-btn').click();
-            } else if (editorOverlay.classList.contains('active')) {
-                document.getElementById('close-editor-btn').click();
-            } else if (createModal.style.display === 'flex') {
-                document.getElementById('close-create-modal-btn').click();
-            } else if (isBatchMode) {
-                document.getElementById('cancel-batch-btn').click();
-            }
+        const confirmModal = document.getElementById('custom-confirm-modal');
+        const alertModal = document.getElementById('custom-alert-modal');
+        const postPublishModal = document.getElementById('post-publish-modal');
+        const workbenchOverlay = document.getElementById('workbench-overlay');
+        const threadOverlay = document.getElementById('thread-overlay');
+
+        if (confirmModal && confirmModal.style.display === 'flex') {
+            document.getElementById('confirm-cancel-btn').click();
+        } else if (alertModal && alertModal.style.display === 'flex') {
+            document.getElementById('alert-ok-btn').click();
+        } else if (postPublishModal && postPublishModal.style.display === 'flex') {
+            document.getElementById('post-publish-keep-btn').click();
+        } else if (editorOverlay.classList.contains('active')) {
+            document.getElementById('close-editor-btn').click();
+        } else if (workbenchOverlay && workbenchOverlay.style.display === 'flex') {
+            document.getElementById('close-workbench-btn').click();
+        } else if (document.getElementById('hidden-folders-modal').style.display === 'flex') {
+            document.getElementById('close-hidden-modal-btn').click();
+        } else if (document.getElementById('assoc-config-modal').style.display === 'flex') {
+            document.getElementById('close-assoc-config-btn').click();
+        } else if (threadOverlay && !threadOverlay.hidden) {
+            document.getElementById('thread-back').click();
+        } else if (document.getElementById('neural-graph-overlay').style.display === 'flex') {
+            document.getElementById('close-graph-btn').click();
+        } else if (createModal.style.display === 'flex') {
+            document.getElementById('close-create-modal-btn').click();
+        } else if (isBatchMode) {
+            document.getElementById('cancel-batch-btn').click();
         }
     });
 
@@ -483,7 +514,6 @@ function showContextMenu(e, items) {
 
     contextMenuEl.style.display = 'block';
 
-    // 调整位置防止溢出
     let x = e.clientX;
     let y = e.clientY;
 
@@ -524,13 +554,12 @@ async function apiFetch(endpoint, options = {}) {
 async function loadFolders() {
     try {
         const data = await apiFetch('/folders');
+        globalThis.memoFolderCatalog = Object.freeze([...new Set(data.folders)]);
         renderFolders(data.folders);
         if (!currentFolder) {
             if (folderOrder.length > 0) {
-                // 找到排序后的第一个文件夹
                 selectFolder(folderOrder[0]);
             } else {
-                // 如果所有文件夹都被隐藏了或暂无文件夹
                 currentFolder = '';
                 currentFolderNameEl.textContent = '暂无可用文件夹';
                 memoGridEl.innerHTML = '<div style="padding: 20px; color: var(--text-secondary);">所有文件夹均已隐藏或暂无文件夹</div>';
@@ -546,10 +575,8 @@ function renderFolders(folders) {
     const moveSelect = document.getElementById('batch-move-select');
     moveSelect.innerHTML = '<option value="">-- 移动到文件夹 --</option>';
 
-    // 过滤掉 MusicDiary 和隐藏文件夹
     const visibleFolders = folders.filter(f => f !== 'MusicDiary' && !hiddenFolders.has(f));
 
-    // 根据 folderOrder 排序
     visibleFolders.sort((a, b) => {
         const indexA = folderOrder.indexOf(a);
         const indexB = folderOrder.indexOf(b);
@@ -559,10 +586,8 @@ function renderFolders(folders) {
         return indexA - indexB;
     });
 
-    // 更新 folderOrder 以包含新发现的文件夹
     folderOrder = visibleFolders;
 
-    // 分类逻辑
     const clusters = visibleFolders.filter(f => f.endsWith('簇'));
     const diaries = visibleFolders.filter(f => !f.endsWith('簇'));
 
@@ -599,7 +624,6 @@ function renderFolders(folders) {
             `;
             item.onclick = () => selectFolder(folder);
 
-            // 拖拽事件
             item.ondragstart = (e) => {
                 draggedFolder = folder;
                 item.classList.add('dragging');
@@ -637,7 +661,6 @@ function renderFolders(folders) {
                 draggedFolder = null;
             };
 
-            // 文件夹右键菜单
             item.oncontextmenu = (e) => {
                 showContextMenu(e, [
                     {
@@ -656,7 +679,6 @@ function renderFolders(folders) {
 
             content.appendChild(item);
 
-            // 批量移动下拉框
             if (folder !== currentFolder) {
                 const opt = document.createElement('option');
                 opt.value = folder;
@@ -689,7 +711,6 @@ async function selectFolder(folderName) {
     currentFolder = folderName;
     currentFolderNameEl.textContent = folderName;
 
-    // 更新 UI 选中状态
     document.querySelectorAll('.folder-item').forEach(el => {
         el.classList.toggle('active', el.querySelector('span').textContent === folderName);
     });
@@ -699,14 +720,13 @@ async function selectFolder(folderName) {
 
 async function loadMemos(folderName) {
     try {
-        memoGridEl.innerHTML = '<div style="padding: 20px;">加载中...</div>';
+        memoGridEl.innerHTML = '<div style="padding: 20px; color: var(--text-secondary);">加载中...</div>';
         const data = await apiFetch(`/folder/${encodeURIComponent(folderName)}`);
         const memos = data.memos || data.notes || [];
-        console.log('[MemoCenter] Raw data from folder API:', memos);
-        allMemos = memos; // 更新全局变量，修复批量管理模式显示为空的问题
+        allMemos = memos;
         renderMemos(memos);
     } catch (error) {
-        memoGridEl.innerHTML = `<div style="padding: 20px; color: var(--danger-color);">加载失败: ${error.message}</div>`;
+        memoGridEl.innerHTML = `<div style="padding: 20px; color: var(--danger-color);">加载失败: ${escapeHtml(error.message)}</div>`;
     }
 }
 
@@ -729,7 +749,6 @@ function renderMemos(memos) {
         card.className = `memo-card glass glass-hover ${isBatchMode ? 'selectable' : ''} ${isSelected ? 'selected' : ''}`;
 
         const dateStr = new Date(memo.lastModified).toLocaleString();
-
         const previewText = memo.preview || '无预览内容';
 
         card.dataset.memoId = memoId;
@@ -752,13 +771,13 @@ function renderMemos(memos) {
                 <p class="preview">${escapeHtml(previewText)}</p>
             </div>
             <div class="meta">
-                <span>📅 ${dateStr}</span>
+                <span>${dateStr}</span>
                 <div style="display: flex; align-items: center; gap: 8px;">
-                    ${memo.folderName && memo.folderName !== currentFolder ? `<span style="opacity:0.6; font-size:0.7rem;">📁 ${escapeHtml(memo.folderName)}</span>` : ''}
-                    <button class="association-btn" title="记忆联想">
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .52 8.125A5.002 5.002 0 0 0 14 18a5 5 0 0 0 5-5A3 3 0 0 0 12 5Z"/><path d="M12 18v-2a2 2 0 0 0-2-2H8"/><path d="M16 8a2 2 0 0 0-2 2v2"/></svg>
-                    联想
-                </button>
+                    ${memo.folderName && memo.folderName !== currentFolder ? `<span style="opacity:0.7; font-size:0.72rem;">${escapeHtml(memo.folderName)}</span>` : ''}
+                    <button class="association-btn" title="以此日记开启记忆联想">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .52 8.125A5.002 5.002 0 0 0 14 18a5 5 0 0 0 5-5A3 3 0 0 0 12 5Z"/><path d="M12 18v-2a2 2 0 0 0-2-2H8"/><path d="M16 8a2 2 0 0 0-2 2v2"/></svg>
+                        联想
+                    </button>
                 </div>
             </div>
         `;
@@ -830,7 +849,6 @@ function updateBatchUI() {
         floatingBar.style.display = 'flex';
         barCount.textContent = `已选择 ${count} 项`;
 
-        // 渲染选中项列表
         barItems.innerHTML = '';
         selectedMemos.forEach(memoId => {
             const [folder, name] = memoId.split(':::');
@@ -838,7 +856,7 @@ function updateBatchUI() {
             item.className = 'batch-item-tag';
             item.innerHTML = `
                 <div class="item-name" title="${escapeHtml(name)}">${escapeHtml(name)}</div>
-                <div class="item-folder">📁 ${escapeHtml(folder)}</div>
+                <div class="item-folder">${escapeHtml(folder)}</div>
                 <div class="batch-item-remove" title="移除">×</div>
             `;
             item.querySelector('.batch-item-remove').onclick = (e) => {
@@ -858,10 +876,8 @@ async function openMemo(memo) {
     try {
         const memoFolder = memo.folderName || currentFolder;
 
-        // 跳转逻辑：如果点击的是非当前文件夹的日记，更新当前文件夹状态
         if (memoFolder !== currentFolder) {
             currentFolder = memoFolder;
-            // 更新侧边栏 UI 选中状态
             document.querySelectorAll('.folder-item').forEach(el => {
                 const span = el.querySelector('span');
                 if (span && span.textContent === memoFolder) {
@@ -888,7 +904,7 @@ async function openMemo(memo) {
 
         editorTextarea.value = data.content;
         renderPreview(data.content);
-        editorStatus.textContent = `最后修改: ${new Date(memo.lastModified).toLocaleString()}`;
+        editorStatus.textContent = `最后修改: ${new Date(memo.lastModified || Date.now()).toLocaleString()}`;
     } catch (error) {
         alert('读取日记失败: ' + error.message);
         editorOverlay.classList.remove('active');
@@ -904,11 +920,167 @@ function updateEditorPreviewToggle(isCollapsed = editorContainer.classList.conta
     togglePreviewBtn.setAttribute('aria-expanded', String(!isCollapsed));
 }
 
+const MEMO_IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|svg|bmp|ico|avif)(?:[?#].*)?$/i;
+const MEMO_IMAGE_PATH_RE = /\/(?:images|image|comfyuigen|attachments)\//i;
+
+function isMemoImageUrl(rawUrl) {
+    if (typeof rawUrl !== 'string') return false;
+    const trimmed = rawUrl.trim();
+    if (!trimmed) return false;
+    if (/^data:image\//i.test(trimmed)) return true;
+    try {
+        const parsed = new URL(trimmed, window.location.href);
+        const fullPath = `${parsed.pathname}${parsed.search}${parsed.hash}`;
+        return MEMO_IMAGE_EXT_RE.test(parsed.pathname) || MEMO_IMAGE_EXT_RE.test(fullPath) || MEMO_IMAGE_PATH_RE.test(parsed.pathname);
+    } catch {
+        return MEMO_IMAGE_EXT_RE.test(trimmed) || MEMO_IMAGE_PATH_RE.test(trimmed);
+    }
+}
+
+function extractImageTitleFromUrl(rawUrl, fallback = '画室图片预览') {
+    if (typeof rawUrl !== 'string' || !rawUrl.trim()) return fallback;
+    try {
+        const parsed = new URL(rawUrl, window.location.href);
+        const seg = parsed.pathname.split('/').filter(Boolean).pop();
+        return seg ? decodeURIComponent(seg) : fallback;
+    } catch {
+        return fallback;
+    }
+}
+
+function collectPreviewImageGallery(container) {
+    if (!container) return [];
+    const seen = new Set();
+    const gallery = [];
+    const memoBaseTitle = (editorTitleInput?.value || currentMemo?.file || '画室图片预览').trim();
+
+    container.querySelectorAll('img, a[href]').forEach((node) => {
+        let src = '';
+        let title = '';
+        if (node.tagName === 'IMG') {
+            src = (node.getAttribute('src') || node.src || '').trim();
+            title = (node.getAttribute('alt') || node.getAttribute('title') || '').trim();
+        } else if (node.tagName === 'A') {
+            const href = (node.getAttribute('href') || '').trim();
+            if (isMemoImageUrl(href)) {
+                src = node.href || href;
+                const linkText = (node.textContent || '').trim();
+                title = (linkText && linkText !== href && !/^https?:\/\//i.test(linkText))
+                    ? linkText
+                    : '';
+            }
+        }
+        if (!src || seen.has(src)) return;
+        seen.add(src);
+        gallery.push({
+            src,
+            title: title || `${memoBaseTitle} · ${extractImageTitleFromUrl(src, `图片 ${gallery.length + 1}`)}`
+        });
+    });
+
+    return gallery;
+}
+
+function openMemoImageInViewer(targetSrc, preferredTitle = '') {
+    if (!targetSrc) return;
+    const currentTheme = document.body.classList.contains('light-theme') ? 'light' : 'dark';
+    const gallery = collectPreviewImageGallery(editorPreview);
+    let index = gallery.findIndex(item => item.src === targetSrc);
+    const title = preferredTitle || (index >= 0 ? gallery[index].title : extractImageTitleFromUrl(targetSrc, editorTitleInput?.value || '图片预览'));
+
+    if (index < 0) {
+        gallery.push({ src: targetSrc, title });
+        index = gallery.length - 1;
+    }
+
+    if (api?.openImageViewer) {
+        api.openImageViewer({
+            src: targetSrc,
+            title,
+            theme: currentTheme,
+            ...(gallery.length > 1 ? { gallery, index } : {})
+        });
+    } else if (api?.openImageInNewWindow) {
+        api.openImageInNewWindow(targetSrc, title);
+    }
+}
+
+function decorateMemoPreviewMedia(container) {
+    if (!container) return;
+    container.querySelectorAll('img').forEach((img) => {
+        if (img.src && img.src.includes('\\')) {
+            img.src = img.src.replace(/\\/g, '/');
+        }
+        img.classList.add('memo-preview-image');
+        if (!img.title) {
+            img.title = '点击在独立图片视窗中查看';
+        }
+    });
+
+    container.querySelectorAll('a[href]').forEach((anchor) => {
+        const rawHref = (anchor.getAttribute('href') || '').trim();
+        if (!rawHref) return;
+        if (isMemoImageUrl(rawHref)) {
+            anchor.classList.add('memo-image-link');
+            anchor.dataset.memoImageUrl = anchor.href || rawHref;
+            if (!anchor.title) {
+                anchor.title = '点击在独立图片视窗中查看（支持缩放、标注与多图切换）';
+            }
+        } else if (/^(?:https?:|file:|magnet:)/i.test(rawHref)) {
+            anchor.classList.add('memo-external-link');
+            if (!anchor.title) {
+                anchor.title = '点击在外部浏览器中打开';
+            }
+        }
+    });
+}
+
+function bindEditorPreviewNavigationGuard() {
+    if (!editorPreview || editorPreview.dataset.navGuardBound === 'true') return;
+    editorPreview.dataset.navGuardBound = 'true';
+
+    editorPreview.addEventListener('click', (e) => {
+        const img = e.target.closest('img');
+        if (img && editorPreview.contains(img)) {
+            e.preventDefault();
+            e.stopPropagation();
+            const src = img.src || img.getAttribute('src');
+            const title = (img.getAttribute('alt') || img.getAttribute('title') || '').trim();
+            openMemoImageInViewer(src, title);
+            return;
+        }
+
+        const anchor = e.target.closest('a[href]');
+        if (anchor && editorPreview.contains(anchor)) {
+            const rawHref = (anchor.getAttribute('href') || '').trim();
+            if (!rawHref || rawHref.startsWith('#')) return;
+
+            e.preventDefault();
+            e.stopPropagation();
+
+            const resolvedHref = anchor.href || rawHref;
+            if (isMemoImageUrl(rawHref) || isMemoImageUrl(resolvedHref)) {
+                const linkText = (anchor.textContent || '').trim();
+                const customTitle = (linkText && linkText !== rawHref && !/^https?:\/\//i.test(linkText)) ? linkText : '';
+                openMemoImageInViewer(resolvedHref, customTitle);
+                return;
+            }
+
+            if (api?.sendOpenExternalLink) {
+                api.sendOpenExternalLink(resolvedHref);
+            } else {
+                window.open(resolvedHref, '_blank', 'noopener,noreferrer');
+            }
+        }
+    });
+}
+
 function renderPreview(content) {
+    bindEditorPreviewNavigationGuard();
     if (window.marked) {
         editorPreview.innerHTML = marked.parse(content);
+        decorateMemoPreviewMedia(editorPreview);
 
-        // Pretext 高度测算
         if (window.pretextBridge && window.pretextBridge.isReady() && currentMemo) {
             const previewWidth = editorPreview.offsetWidth || 600;
             const estimatePreviewHeight = () => {
@@ -922,14 +1094,13 @@ function renderPreview(content) {
             }
         }
 
-        // KaTeX 渲染
         if (window.renderMathInElement) {
             renderMathInElement(editorPreview, {
                 delimiters: [
-                    {left: "$$", right: "$$", display: true},
-                    {left: "$", right: "$", display: false},
-                    {left: "\\(", right: "\\)", display: false},
-                    {left: "\\[", right: "\\]", display: true}
+                    { left: "$$", right: "$$", display: true },
+                    { left: "$", right: "$", display: false },
+                    { left: "\\(", right: "\\)", display: false },
+                    { left: "\\[", right: "\\]", display: true }
                 ]
             });
         }
@@ -971,7 +1142,6 @@ async function handleSaveMemo() {
 
         editorStatus.textContent = '保存成功 ' + new Date().toLocaleTimeString();
 
-        // 刷新列表预览
         await refreshMemoList();
     } catch (error) {
         await customAlert(error.message, '保存失败');
@@ -982,7 +1152,7 @@ async function handleSaveMemo() {
 }
 
 async function handleDeleteFolder(folderName) {
-    const confirmed = await customConfirm(`确定要删除文件夹 "${folderName}" 吗？\n注意：仅限空文件夹可以被删除。`, '⚠️ 删除文件夹');
+    const confirmed = await customConfirm(`确定要删除文件夹 "${folderName}" 吗？\n注意：仅限空文件夹可以被删除。`, '删除文件夹');
     if (!confirmed) return;
 
     try {
@@ -1012,7 +1182,7 @@ async function handleDeleteFolder(folderName) {
 
 async function handleDeleteMemo() {
     if (!currentMemo) return;
-    const confirmed = await customConfirm(`确定要删除日记 "${currentMemo.file}" 吗？\n此操作不可撤销。`, '⚠️ 删除确认');
+    const confirmed = await customConfirm(`确定要删除日记 "${currentMemo.file}" 吗？\n此操作不可撤销。`, '删除确认');
     if (!confirmed) return;
 
     try {
@@ -1044,51 +1214,29 @@ async function handleCreateMemo() {
     }
 
     const submitBtn = document.getElementById('submit-new-memo-btn');
+    const originalText = submitBtn.textContent;
     submitBtn.disabled = true;
     submitBtn.textContent = '正在发布...';
 
     try {
         const settings = await api.loadSettings();
-        if (!settings?.vcpApiKey) throw new Error('API Key 未配置');
-
-        // 构造 TOOL_REQUEST（可选字段仅在有值时加入）
-        let toolFields = `maid:「始」${maid}「末」,
-tool_name:「始」DailyNote「末」,
-command:「始」create「末」,
-Date:「始」${date}「末」,`;
-
-        if (folder) {
-            toolFields += `\nfolder:「始」${folder}「末」,`;
-        }
-        if (fileName) {
-            toolFields += `\nfileName:「始」${fileName}「末」,`;
-        }
-        if (tags) {
-            toolFields += `\nTag:「始」${tags}「末」,`;
-        }
-
-        toolFields += `\nContent:「始」${content}「末」`;
-
-        const toolRequest = `<<<[TOOL_REQUEST]>>>\n${toolFields}\n<<<[END_TOOL_REQUEST]>>>`;
-
-        const res = await fetch(`${serverBaseUrl}v1/human/tool`, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'text/plain;charset=UTF-8',
-                'Authorization': `Bearer ${settings.vcpApiKey}`
-            },
-            body: toolRequest
+        const res = await globalThis.vcpServerRoutes.postHumanTool(settings, 'DailyNote', {
+            command: 'create',
+            maid,
+            Date: date,
+            ...(folder ? { folder } : {}),
+            ...(fileName ? { fileName } : {}),
+            ...(tags ? { Tag: tags } : {}),
+            Content: content
         });
 
         if (!res.ok) throw new Error(await res.text());
 
-        // 成功后处理
         createModal.style.display = 'none';
         newMemoContentInput.value = '';
         newMemoFilenameInput.value = '';
         newMemoTagsInput.value = '';
 
-        // 延迟刷新，给后端一点处理时间
         setTimeout(async () => {
             await loadFolders();
             if (currentFolder) await loadMemos(currentFolder);
@@ -1098,19 +1246,18 @@ Date:「始」${date}「末」,`;
         alert('发布失败: ' + error.message);
     } finally {
         submitBtn.disabled = false;
-        submitBtn.textContent = '🚀 发布';
+        submitBtn.textContent = originalText;
     }
 }
 
 async function searchMemos(term) {
-    // 如果有正在进行的搜索，立即取消它
     if (searchAbortController) {
         searchAbortController.abort();
     }
     searchAbortController = new AbortController();
 
     try {
-        memoGridEl.innerHTML = '<div style="padding: 20px;">搜索中...</div>';
+        memoGridEl.innerHTML = '<div style="padding: 20px; color: var(--text-secondary);">搜索中...</div>';
 
         if (searchScope === 'semantic') {
             await performSemanticSearch(term);
@@ -1118,82 +1265,47 @@ async function searchMemos(term) {
         }
 
         let url = `/search?term=${encodeURIComponent(term)}`;
-
-        // 根据搜索范围决定是否添加 folder 参数
         if (searchScope === 'folder' && currentFolder) {
             url += `&folder=${encodeURIComponent(currentFolder)}`;
         }
 
         const data = await apiFetch(url, { signal: searchAbortController.signal });
 
-        // 过滤掉来自 MusicDiary 和隐藏文件夹的搜索结果
         const filteredNotes = data.notes.filter(note =>
             note.folderName !== 'MusicDiary' && !hiddenFolders.has(note.folderName)
         );
 
-        allMemos = filteredNotes; // 更新全局变量，确保后续操作（如批量管理）针对的是搜索结果
+        allMemos = filteredNotes;
         const scopeText = (searchScope === 'folder' && currentFolder) ? `${currentFolder} 内搜索` : `全局搜索`;
         currentFolderNameEl.textContent = `${scopeText}: ${term}`;
         renderMemos(filteredNotes);
     } catch (error) {
-        if (error.name === 'AbortError') {
-            console.log('搜索请求已取消:', term);
-            return;
-        }
-        memoGridEl.innerHTML = `<div style="padding: 20px; color: var(--danger-color);">搜索失败: ${error.message}</div>`;
-    } finally {
-        // 如果当前 controller 还是自己，则清空
-        if (searchAbortController && !searchAbortController.signal.aborted) {
-            // 这里不直接置空，因为可能已经有新的搜索发起了
-        }
+        if (error.name === 'AbortError') return;
+        memoGridEl.innerHTML = `<div style="padding: 20px; color: var(--danger-color);">搜索失败: ${escapeHtml(error.message)}</div>`;
     }
 }
 
 async function performSemanticSearch(query) {
-    // 捕获当前的 abort controller 本地引用，防止竞态
     const myAbortController = searchAbortController;
     try {
         const settings = await api.loadSettings();
-        if (!settings?.vcpApiKey) throw new Error('API Key 未配置');
-
-        // 竞态检查：如果在 await 期间有新搜索发起，放弃当前搜索
         if (myAbortController.signal.aborted || myAbortController !== searchAbortController) return;
 
-        let serverBaseUrl = settings.vcpServerUrl.replace(/\/v1\/chat\/completions\/?$/, '');
-        if (!serverBaseUrl.endsWith('/')) serverBaseUrl += '/';
-
-        const toolRequest = `<<<[TOOL_REQUEST]>>>
-maid:「始」Memo「末」,
-tool_name:「始」LightMemo「末」,
-query:「始」${query}「末」,
-k:「始」10「末」,
-tag_boost:「始」0.6「末」,
-search_all_knowledge_bases:「始」true「末」
-<<<[END_TOOL_REQUEST]>>>`;
-
-        const res = await fetch(`${serverBaseUrl}v1/human/tool`, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'text/plain;charset=UTF-8',
-                'Authorization': `Bearer ${settings.vcpApiKey}`
-            },
-            body: toolRequest,
-            signal: myAbortController.signal
-        });
+        const res = await globalThis.vcpServerRoutes.postHumanTool(settings, 'LightMemo', {
+            maid: 'Memo',
+            query,
+            k: 10,
+            tag_boost: 0.6,
+            search_all_knowledge_bases: true
+        }, { signal: myAbortController.signal });
 
         if (!res.ok) throw new Error(`HTTP error! status: ${res.status}`);
-        
-        // 竞态检查：fetch 返回后确认当前搜索未被取代
         if (myAbortController !== searchAbortController) return;
 
         const data = await res.json();
-        console.log('[Memo] Semantic search result:', data);
-        
-        // 竞态检查：解析完成后再次确认
         if (myAbortController !== searchAbortController) return;
 
         const output = extractLightMemoOutput(data);
-
         if (output) {
             processSemanticSearchResults(output, query);
         } else {
@@ -1201,10 +1313,9 @@ search_all_knowledge_bases:「始」true「末」
         }
     } catch (err) {
         if (err.name === 'AbortError') return;
-        // 竞态检查：如果已被新搜索取代，静默退出
         if (myAbortController !== searchAbortController) return;
         console.error('[Memo] Semantic search error:', err);
-        memoGridEl.innerHTML = `<div style="padding: 20px; color: var(--danger-color);">语义搜索失败: ${err.message}</div>`;
+        memoGridEl.innerHTML = `<div style="padding: 20px; color: var(--danger-color);">语义搜索失败: ${escapeHtml(err.message)}</div>`;
     }
 }
 
@@ -1215,20 +1326,16 @@ function extractLightMemoOutput(payload) {
     if (typeof payload.original_plugin_output !== 'undefined') {
         return normalizeLightMemoContent(payload.original_plugin_output);
     }
-
     if (payload.result) {
         const resultOutput = extractLightMemoOutput(payload.result);
         if (resultOutput) return resultOutput;
     }
-
     if (typeof payload.content !== 'undefined') {
         return normalizeLightMemoContent(payload.content);
     }
-
     if (typeof payload.text === 'string') {
         return payload.text;
     }
-
     return '';
 }
 
@@ -1243,7 +1350,6 @@ function normalizeLightMemoContent(content) {
             return content;
         }
     }
-
     if (Array.isArray(content)) {
         return content
             .map(item => {
@@ -1254,18 +1360,13 @@ function normalizeLightMemoContent(content) {
             .filter(Boolean)
             .join('\n');
     }
-
     if (typeof content === 'object') {
         return extractLightMemoOutput(content);
     }
-
     return String(content);
 }
 
 function processSemanticSearchResults(output, query) {
-    // LightMemo 的 sourceFile 可能是绝对路径、相对路径或 file URL。
-    // 日记 API 只接受 <folder>/<file>，因此优先采用“来源”作为文件夹，
-    // 仅在来源缺失时使用路径的直接父目录兜底。
     const resultByMemo = new Map();
     const normalizedOutput = String(output || '').replace(/\r\n?/g, '\n');
     const sections = normalizedOutput.split(/(?=^---\s*\(来源\s*[:：])/gm);
@@ -1282,11 +1383,7 @@ function processSemanticSearchResults(output, query) {
 
         const sourceFolder = sourceMatch ? sourceMatch[1].trim() : '';
         const folderName = sourceFolder || pathInfo.parentFolder;
-        if (
-            !folderName ||
-            folderName === 'MusicDiary' ||
-            hiddenFolders.has(folderName)
-        ) {
+        if (!folderName || folderName === 'MusicDiary' || hiddenFolders.has(folderName)) {
             return;
         }
 
@@ -1294,8 +1391,6 @@ function processSemanticSearchResults(output, query) {
         for (const rawLine of section.split('\n')) {
             const line = rawLine.trim();
             if (!line) continue;
-
-            // 过滤 LightMemo 标题及其可选引擎元数据，避免元信息进入卡片预览。
             if (/^---\s*\(来源\s*[:：]/.test(line)) continue;
             if (/^\[路径\s*[:：]/.test(line)) continue;
             if (/^\[(?:TagMemo|RiverMemo)\b/i.test(line)) continue;
@@ -1310,7 +1405,6 @@ function processSemanticSearchResults(output, query) {
         const preview = contentLines.join(' ').substring(0, 150);
         const existing = resultByMemo.get(memoKey);
 
-        // LightMemo 可能从同一文件召回多个 chunk。卡片按文件去重，并保留更长的片段。
         if (!existing || preview.length > existing.preview.length) {
             resultByMemo.set(memoKey, {
                 name: pathInfo.fileName,
@@ -1336,8 +1430,6 @@ function processSemanticSearchResults(output, query) {
 
 function parseSemanticMemoPath(rawPath) {
     let normalizedPath = String(rawPath || '').trim();
-
-    // URL 构造器不能稳定处理所有 Windows 相对路径，这里只剥离 LightMemo 添加的协议。
     normalizedPath = normalizedPath
         .replace(/^file:(?:\/\/\/|\/\/)?/i, '')
         .replace(/[?#].*$/, '');
@@ -1358,16 +1450,12 @@ function parseSemanticMemoPath(rawPath) {
     const fileName = parts.pop() || '';
     const parentFolder = parts.pop() || '';
 
-    return {
-        normalizedPath,
-        fileName,
-        parentFolder
-    };
+    return { normalizedPath, fileName, parentFolder };
 }
 
 async function handleBatchDelete() {
     if (selectedMemos.size === 0) return;
-    const confirmed = await customConfirm(`确定要批量删除选中的 ${selectedMemos.size} 项日记吗？\n此操作不可撤销！`, '⚠️ 批量删除确认');
+    const confirmed = await customConfirm(`确定要批量删除选中的 ${selectedMemos.size} 项日记吗？\n此操作不可撤销！`, '批量删除确认');
     if (!confirmed) return;
 
     try {
@@ -1393,9 +1481,9 @@ async function handleBatchMove(e) {
     const targetFolder = e.target.value;
     if (!targetFolder || selectedMemos.size === 0) return;
 
-    const confirmed = await customConfirm(`确定要将选中的 ${selectedMemos.size} 项日记移动到 "${targetFolder}" 吗？`, '📦 批量移动确认');
+    const confirmed = await customConfirm(`确定要将选中的 ${selectedMemos.size} 项日记移动到 "${targetFolder}" 吗？`, '批量移动确认');
     if (!confirmed) {
-        e.target.value = ''; // 重置下拉框
+        e.target.value = '';
         return;
     }
 
@@ -1407,10 +1495,7 @@ async function handleBatchMove(e) {
 
         await apiFetch('/move', {
             method: 'POST',
-            body: JSON.stringify({
-                sourceNotes,
-                targetFolder
-            })
+            body: JSON.stringify({ sourceNotes, targetFolder })
         });
 
         selectedMemos.clear();
@@ -1420,12 +1505,12 @@ async function handleBatchMove(e) {
     } catch (error) {
         alert('批量移动失败: ' + error.message);
     } finally {
-        e.target.value = ''; // 重置下拉框
+        e.target.value = '';
     }
 }
 
 async function handleHideFolder(folderName) {
-    const confirmed = await customConfirm(`确定要隐藏文件夹 "${folderName}" 吗？\n隐藏后将不会在列表中显示，也不会被检索到。`, '🙈 隐藏文件夹');
+    const confirmed = await customConfirm(`确定要隐藏文件夹 "${folderName}" 吗？\n隐藏后将不会在列表中显示，也不会被检索到。`, '隐藏文件夹');
     if (!confirmed) return;
 
     hiddenFolders.add(folderName);
@@ -1457,24 +1542,24 @@ function openHiddenFoldersModal() {
     listEl.innerHTML = '';
 
     if (hiddenFolders.size === 0) {
-        listEl.innerHTML = '<div style="padding: 20px; text-align: center; color: var(--text-secondary);">暂无隐藏的文件夹</div>';
+        listEl.innerHTML = '<div style="padding: 24px; text-align: center; color: var(--text-secondary);">暂无隐藏的文件夹</div>';
     } else {
         hiddenFolders.forEach(folder => {
             const item = document.createElement('div');
             item.className = 'folder-item';
             item.style.justifyContent = 'space-between';
             item.innerHTML = `
-                <div style="display: flex; align-items: center; gap: 10px;">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width: 18px; height: 18px;"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
+                <div style="display: flex; align-items: center; gap: 10px; min-width: 0;">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width: 17px; height: 17px; flex-shrink: 0;"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
                     <span>${escapeHtml(folder)}</span>
                 </div>
-                <button class="glass-btn" style="padding: 4px 10px; font-size: 0.8rem;">取消隐藏</button>
+                <button class="glass-btn sm">取消隐藏</button>
             `;
             item.querySelector('button').onclick = async () => {
                 hiddenFolders.delete(folder);
                 await saveMemoConfig();
-                openHiddenFoldersModal(); // 刷新列表
-                await loadFolders(); // 刷新侧边栏
+                openHiddenFoldersModal();
+                await loadFolders();
             };
             listEl.appendChild(item);
         });
@@ -1573,8 +1658,6 @@ function parseStructuredMemoName(fileName) {
     const formatFromExt = extMatch?.[1] || '';
     const withoutExt = fileName.replace(/\.[^.]+$/, '');
 
-    // 支持：2026-06-01-06_21_33-六一晨间的温柔拥抱.txt
-    // 也兼容：2026-06-01-06_21_33-标题-md.txt 这类带额外格式尾缀的旧命名
     const match = withoutExt.match(/^(\d{4})[-_](\d{2})[-_](\d{2})[-_](\d{2})[-_](\d{2})[-_](\d{2})[-_]+(.+)$/);
     if (!match) return null;
 

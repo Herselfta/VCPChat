@@ -21,6 +21,9 @@ import { buildBranchNote } from './side-chat/note-exporter.js';
 import { createChatSurface } from '../chat/chatSurface.js';
 import { createChatOperations } from '../chat/chatOperation.js';
 import { validateReferenceList } from '../ui-system/side-pane/selection-reference.js';
+import '../shared/brace-path-mentions.js';
+import '../shared/oversize-file-modal.js';
+import '../shared/source-link-helper.js';
 
 /**
  * Mounts a full interactive side-chat surface into container.
@@ -384,6 +387,220 @@ export async function mountSideChatSurface(container, {
         conversation: enhancedConversation
     });
 
+    const editHelper = globalThis.VCPAttachmentEditHelper;
+    let unregisterSideActiveTopic = null;
+    let unsubscribeSideAttachmentCommit = null;
+    if (editHelper) {
+        const sideScope = {
+            itemType: 'agent',
+            itemId: descriptor.child.itemId,
+            topicId: descriptor.child.topicId,
+        };
+        unregisterSideActiveTopic = editHelper.registerActiveTopicsProvider?.(() => (isDisposed ? null : sideScope));
+        unsubscribeSideAttachmentCommit = editHelper.subscribeEditCommitted?.(async (eventPayload) => {
+            if (isDisposed || !eventPayload?.updatedAttachment) return;
+            const {
+                mode,
+                oldHash,
+                target = {},
+                updatedAttachment,
+                persistedInMain = false,
+                reboundCount = 0,
+                orphanedTarget = false,
+                touchedScopes = [],
+            } = eventPayload;
+            const scopeMatchesSide = Boolean(
+                target.scope?.itemId === sideScope.itemId
+                && target.scope?.topicId === sideScope.topicId
+            );
+            const sideScopeTouched = Array.isArray(touchedScopes) && touchedScopes.some(s =>
+                s?.itemId === sideScope.itemId && s?.topicId === sideScope.topicId
+            );
+
+            if (persistedInMain) {
+                if (mode === 'cow-cascade' && oldHash) {
+                    attachmentsOwner.replaceByHash?.(oldHash, updatedAttachment);
+                }
+                if (sideScopeTouched || (mode !== 'cow-cascade' && scopeMatchesSide && reboundCount > 0)) {
+                    try {
+                        const freshHistory = await repository.getHistory(sideScope.itemId, 'agent', sideScope.topicId);
+                        if (!isDisposed && Array.isArray(freshHistory)) {
+                            const prevById = new Map((enhancedConversation.historyRef.get() || []).map(m => [m.id, m]));
+                            enhancedConversation.historyRef.set(freshHistory);
+                            for (const msg of freshHistory) {
+                                const prev = prevById.get(msg.id);
+                                if (!prev || JSON.stringify(prev.attachments || []) !== JSON.stringify(msg.attachments || [])) {
+                                    await renderer.updateMessageUI?.(msg.id, msg);
+                                }
+                            }
+                        }
+                    } catch (err) {
+                        console.warn('[SideChat] 主进程持久化后重读刷新失败:', err.message);
+                    }
+                }
+                if (scopeMatchesSide && mode !== 'cow-cascade') {
+                    if (reboundCount > 0) {
+                        chatCapabilities?.uiHelper?.showToastNotification?.(`副屏附件「${updatedAttachment.name}」已保存并刷新上下文`, 'success');
+                    } else if (orphanedTarget) {
+                        chatCapabilities?.uiHelper?.showToastNotification?.(
+                            `已保存「${updatedAttachment.name}」至本地附件库，因原消息已移除未绑定到副屏对话`,
+                            'info'
+                        );
+                    }
+                }
+                return;
+            }
+
+            if (mode === 'cow-cascade' && oldHash) {
+                attachmentsOwner.replaceByHash?.(oldHash, updatedAttachment);
+                const normalizedOldHash = String(oldHash).toLowerCase();
+                const historyNow = enhancedConversation.historyRef.get() || [];
+                const touchedIds = new Set();
+                const nextHistory = historyNow.map(msg => {
+                    if (!Array.isArray(msg?.attachments) || msg.attachments.length === 0) return msg;
+                    let changed = false;
+                    const nextAtts = msg.attachments.map(att => {
+                        const isLive = att?.isLiveReference === true || att?._fileManagerData?.isLiveReference === true;
+                        if (isLive) return att;
+                        const attHash = String(att?.hash || att?._fileManagerData?.hash || '').toLowerCase();
+                        if (attHash !== normalizedOldHash) return att;
+                        changed = true;
+                        return {
+                            ...att,
+                            id: updatedAttachment.id || att.id,
+                            name: updatedAttachment.name || att.name,
+                            type: updatedAttachment.type || att.type,
+                            size: typeof updatedAttachment.size === 'number' ? updatedAttachment.size : att.size,
+                            src: updatedAttachment.internalPath || updatedAttachment.src || att.src,
+                            internalPath: updatedAttachment.internalPath || att.internalPath,
+                            hash: updatedAttachment.hash ?? att.hash ?? null,
+                            isLiveReference: false,
+                            extractedText: updatedAttachment.extractedText ?? null,
+                            imageFrames: updatedAttachment.imageFrames ?? null,
+                            pdfMeta: updatedAttachment.pdfMeta ?? null,
+                            _fileManagerData: {
+                                ...updatedAttachment,
+                                ...(att._clientEditUid ? { _clientEditUid: att._clientEditUid } : {}),
+                            },
+                        };
+                    });
+                    if (!changed) return msg;
+                    touchedIds.add(msg.id);
+                    return { ...msg, attachments: nextAtts };
+                });
+                if (touchedIds.size > 0) {
+                    await saveOwnedHistory(nextHistory);
+                    if (!isDisposed) {
+                        enhancedConversation.historyRef.set(nextHistory);
+                        for (const msg of nextHistory) {
+                            if (touchedIds.has(msg.id)) await renderer.updateMessageUI?.(msg.id, msg);
+                        }
+                    }
+                }
+                return;
+            }
+
+            if (target.targetKind === 'side-composer' && scopeMatchesSide) {
+                const replacedPending = attachmentsOwner.replaceByTarget?.(target, updatedAttachment);
+                if (replacedPending) {
+                    chatCapabilities?.uiHelper?.showToastNotification?.(`副屏暂存附件「${updatedAttachment.name}」已保存并热更新`, 'success');
+                    return;
+                }
+                if (target.clientEditUid || target.src) {
+                    const historyNow = enhancedConversation.historyRef.get() || [];
+                    let hitMsgId = null;
+                    const nextHistory = historyNow.map(msg => {
+                        if (hitMsgId || !Array.isArray(msg?.attachments)) return msg;
+                        let matched = false;
+                        const nextAtts = msg.attachments.map(att => {
+                            if (!matched && ((target.clientEditUid && (att._clientEditUid === target.clientEditUid || att._fileManagerData?._clientEditUid === target.clientEditUid))
+                                || (target.src && (att.src === target.src || att.internalPath === target.src)))) {
+                                matched = true;
+                                hitMsgId = msg.id;
+                                return {
+                                    ...att,
+                                    id: updatedAttachment.id || att.id,
+                                    name: updatedAttachment.name || att.name,
+                                    type: updatedAttachment.type || att.type,
+                                    size: typeof updatedAttachment.size === 'number' ? updatedAttachment.size : att.size,
+                                    src: updatedAttachment.internalPath || updatedAttachment.src || att.src,
+                                    internalPath: updatedAttachment.internalPath || att.internalPath,
+                                    hash: updatedAttachment.isLiveReference ? null : (updatedAttachment.hash ?? att.hash ?? null),
+                                    isLiveReference: updatedAttachment.isLiveReference === true,
+                                    extractedText: updatedAttachment.extractedText ?? null,
+                                    imageFrames: updatedAttachment.imageFrames ?? null,
+                                    pdfMeta: updatedAttachment.pdfMeta ?? null,
+                                    _fileManagerData: {
+                                        ...updatedAttachment,
+                                        ...(att._clientEditUid ? { _clientEditUid: att._clientEditUid } : {}),
+                                    },
+                                };
+                            }
+                            return att;
+                        });
+                        return matched ? { ...msg, attachments: nextAtts } : msg;
+                    });
+                    if (hitMsgId) {
+                        await saveOwnedHistory(nextHistory);
+                        if (!isDisposed) {
+                            enhancedConversation.historyRef.set(nextHistory);
+                            const updatedMsg = nextHistory.find(m => m.id === hitMsgId);
+                            if (updatedMsg) await renderer.updateMessageUI?.(hitMsgId, updatedMsg);
+                        }
+                    }
+                }
+                return;
+            }
+
+            if (target.targetKind === 'message' && scopeMatchesSide && target.messageId) {
+                const historyNow = enhancedConversation.historyRef.get() || [];
+                let hit = false;
+                const nextHistory = historyNow.map(msg => {
+                    if (msg.id !== target.messageId || !Array.isArray(msg.attachments)) return msg;
+                    const nextAtts = msg.attachments.map((att, idx) => {
+                        if (!hit && (
+                            (target.clientEditUid && (att._clientEditUid === target.clientEditUid || att._fileManagerData?._clientEditUid === target.clientEditUid))
+                            || (target.attachmentId && (att.id === target.attachmentId || att._fileManagerData?.id === target.attachmentId))
+                            || (target.src && (att.src === target.src || att.internalPath === target.src))
+                            || (Number.isInteger(target.attachmentIndex) && idx === target.attachmentIndex)
+                        )) {
+                            hit = true;
+                            return {
+                                ...att,
+                                id: updatedAttachment.id || att.id,
+                                name: updatedAttachment.name || att.name,
+                                type: updatedAttachment.type || att.type,
+                                size: typeof updatedAttachment.size === 'number' ? updatedAttachment.size : att.size,
+                                src: updatedAttachment.internalPath || updatedAttachment.src || att.src,
+                                internalPath: updatedAttachment.internalPath || att.internalPath,
+                                hash: updatedAttachment.isLiveReference ? null : (updatedAttachment.hash ?? att.hash ?? null),
+                                isLiveReference: updatedAttachment.isLiveReference === true,
+                                extractedText: updatedAttachment.extractedText ?? null,
+                                imageFrames: updatedAttachment.imageFrames ?? null,
+                                pdfMeta: updatedAttachment.pdfMeta ?? null,
+                                _fileManagerData: {
+                                    ...updatedAttachment,
+                                    ...(att._clientEditUid ? { _clientEditUid: att._clientEditUid } : {}),
+                                },
+                            };
+                        }
+                        return att;
+                    });
+                    return hit ? { ...msg, attachments: nextAtts } : msg;
+                });
+                if (hit) {
+                    await saveOwnedHistory(nextHistory);
+                    if (!isDisposed) {
+                        enhancedConversation.historyRef.set(nextHistory);
+                        const updatedMsg = nextHistory.find(m => m.id === target.messageId);
+                        if (updatedMsg) await renderer.updateMessageUI?.(target.messageId, updatedMsg);
+                        chatCapabilities?.uiHelper?.showToastNotification?.(`副屏附件「${updatedAttachment.name}」已保存并刷新上下文`, 'success');
+                    }
+                }
+            }
+        }, chatCapabilities?.electronAPI);
+    }
+
     // Composer event handling
     textarea.addEventListener('compositionstart', () => { isComposing = true; });
     textarea.addEventListener('compositionend', () => { isComposing = false; });
@@ -419,19 +636,43 @@ export async function mountSideChatSurface(container, {
         const rawText = textarea.value.trim();
         if (!rawText && references.length === 0 && attachmentsOwner.count === 0) return;
 
+        let effectiveText = rawText;
+        let braceAttachments = [];
+        if (rawText && rawText.includes('@{') && globalThis.VCPSourceLinkHelper?.expandDraftBraceMentions) {
+            const expanded = await globalThis.VCPSourceLinkHelper.expandDraftBraceMentions({
+                draftText: rawText,
+                chatAPI: chatCapabilities?.electronAPI,
+                agentId: descriptor.child.itemId,
+                topicId: descriptor.child.topicId,
+                itemType: 'agent',
+                doc,
+                toast: (msg, ty) => chatCapabilities?.uiHelper?.showToastNotification?.(msg, ty),
+            });
+            if (isDisposed || form.hasAttribute('aria-busy')) return;
+            if (expanded.aborted) return;
+            effectiveText = expanded.cleanedText;
+            braceAttachments = expanded.composerAttachments || [];
+        }
+
+        if (!effectiveText && references.length === 0 && attachmentsOwner.count === 0 && braceAttachments.length === 0) {
+            chatCapabilities?.uiHelper?.showToastNotification?.('已跳过超限文件，当前没有可发送的内容', 'info');
+            return;
+        }
+
         const submittedText = rawText;
         const submittedReferenceIds = new Set(references.map(r => r.id));
         const submittedReferences = [...references];
-        const submittedAttachments = attachmentsOwner.take();
+        const pickedAttachments = attachmentsOwner.take();
+        const submittedAttachments = [...pickedAttachments, ...braceAttachments];
 
         // Compose payload with references if present
-        let payload = rawText;
+        let payload = effectiveText;
         if (references.length > 0) {
             // 用户气泡按纯文本显示，用「」包住引用原文，不用 Markdown 引用块
             const refContent = references
                 .map((r, i) => `${references.length > 1 ? `引用 ${i + 1}` : '引用'}：「${r.text}」`)
                 .join('\n\n');
-            payload = rawText ? `${refContent}\n\n${rawText}` : refContent;
+            payload = effectiveText ? `${refContent}\n\n${effectiveText}` : refContent;
         }
 
         // Clear composer draft and remove submitted references from composer view
@@ -452,7 +693,7 @@ export async function mountSideChatSurface(container, {
             for (const ref of submittedReferences) {
                 if (!references.some(r => r.id === ref.id)) references.unshift(ref);
             }
-            attachmentsOwner.restore(submittedAttachments);
+            attachmentsOwner.restore(pickedAttachments);
             renderReferences();
             scheduleInputSave();
         });
@@ -570,12 +811,16 @@ export async function mountSideChatSurface(container, {
         }
         const question = history[questionIndex];
         const text = typeof question.content === 'string' ? question.content : (question.content?.text || '');
-        const attachments = (Array.isArray(question.attachments) ? question.attachments : []).map(att => ({
-            file: { name: att.name, type: att.type, size: att.size },
-            localPath: att.src,
-            originalName: att.name,
-            _fileManagerData: att._fileManagerData || {}
-        }));
+        const attachments = (Array.isArray(question.attachments) ? question.attachments : [])
+            .filter(att => att?.hiddenInContext !== true)
+            .map(att => ({
+                file: { name: att.name, type: att.type, size: att.size },
+                localPath: att.src,
+                originalName: att.name,
+                isLiveReference: att.isLiveReference === true || att._fileManagerData?.isLiveReference === true,
+                ...(att._clientEditUid ? { _clientEditUid: att._clientEditUid } : {}),
+                _fileManagerData: att._fileManagerData || {}
+            }));
         const kept = history.slice(0, questionIndex);
         // 截断落盘期间就算这一轮在忙：否则这时按回车会另起一轮，两轮抢同一个停止按钮和内存里的历史
         form.setAttribute('aria-busy', 'true');
@@ -860,6 +1105,12 @@ export async function mountSideChatSurface(container, {
                 || hasUnsavedChanges || attachmentsOwner.count > 0 || messageEditor.isEditing()
                 || form.hasAttribute('aria-busy'));
         },
+        // 仅报告真正在途的请求/重生成/持久化写盘，排除纯草稿/附件/编辑框状态，供主窗口关闭守卫使用
+        hasActiveOperation() {
+            return !isDisposed && (Boolean(activeSendController) || isRegenerating || isDeletingMessage
+                || isSavingMessageEdit || pendingHistoryWrites.size > 0
+                || form.hasAttribute('aria-busy'));
+        },
         focus() {
             if (!isDisposed && isHistoryLoaded) {
                 textarea.focus();
@@ -903,6 +1154,39 @@ export async function mountSideChatSurface(container, {
             textarea.value = String(text || '');
             updateComposerState();
             scheduleInputSave();
+        },
+        insertText(text, { gap = 'line', focus = false } = {}) {
+            if (isDisposed || typeof text !== 'string' || !text || !textarea?.isConnected || textarea.disabled) {
+                return { inserted: false };
+            }
+            const current = textarea.value || '';
+            if (gap === 'paragraph') {
+                const trimmed = current.trim();
+                textarea.value = trimmed ? `${trimmed}\n\n${text}` : text;
+            } else {
+                const separator = current.length > 0 && !current.endsWith('\n') ? '\n' : '';
+                textarea.value = current + separator + text;
+            }
+            const EventClass = textarea.ownerDocument?.defaultView?.Event || globalThis.Event;
+            textarea.dispatchEvent(new EventClass('input', { bubbles: true }));
+            updateComposerState();
+            scheduleInputSave();
+            if (focus) textarea.focus();
+            return { inserted: true };
+        },
+        attachStoredFiles(stored) {
+            if (isDisposed) return { attached: 0, skipped: 0, total: 0 };
+            return attachmentsOwner.acceptStored(stored);
+        },
+        getAttachmentFiles() {
+            return attachmentsOwner.getFiles();
+        },
+        getChildTarget() {
+            return {
+                itemId: currentDescriptor?.child?.itemId || descriptor?.child?.itemId || null,
+                topicId: currentDescriptor?.child?.topicId || descriptor?.child?.topicId || null,
+                title: currentDescriptor?.title || descriptor?.title || '辅助对话',
+            };
         },
         getUnsavedStatus() {
             return { hasUnsavedChanges, error: lastPersistenceError };
@@ -974,6 +1258,8 @@ export async function mountSideChatSurface(container, {
         messageActionsOwner.dispose();
         messageEditor.dispose();
         referencesOwner.dispose();
+        unregisterSideActiveTopic?.();
+        unsubscribeSideAttachmentCommit?.();
         persistenceOwner.dispose();
         modelPickerOwner.dispose();
         attachmentsOwner.dispose();

@@ -22,8 +22,8 @@ export const serverConnectionSection = section('server-connection', '服务器�
         fields: [
             text('vcpServerUrl', {
                 inputType: 'url',
-                label: 'VCP 服务器 URL',
-                placeholder: '将自动补全 /v1/chat/completions',
+                label: 'VCP 服务器根地址',
+                placeholder: '例如 http://localhost:5890（不填 /v1）',
                 required: true,
                 stacked: true,
                 hintStyle: null,
@@ -33,6 +33,8 @@ export const serverConnectionSection = section('server-connection', '服务器�
                 },
             }),
             text('vcpApiKey', { inputType: 'password', label: 'VCP API Key', stacked: true }),
+            text('vcpToolKey', { inputType: 'password', label: 'VcpToolKey（HumanTool）', stacked: true, save: { trim: true } }),
+            text('vcpToolUrl', { inputType: 'url', label: 'HumanTool 独立地址（可选）', placeholder: '留空使用主端口 + 2', stacked: true, save: { trim: true } }),
             text('vcpLogUrl', { inputType: 'url', label: 'VCP WebSocket服务器 URL', stacked: true, save: { trim: true } }),
             text('fileKey', {
                 inputType: 'password',
@@ -48,7 +50,7 @@ export const serverConnectionSection = section('server-connection', '服务器�
     card('networkNotes', {
         cardKey: 'network-notes',
         title: '网络笔记',
-        description: '网络笔记的存储路径列表，可添加多个位置。',
+        description: '供内置「便签 / 笔记」应用挂载外部局域网共享或本地 Markdown / TXT 笔记文件夹（可添加多个路径）。',
         fields: [
             custom('networkNotesPathsContainer', buildNetworkNotesContainer),
             button('addNetworkPathBtn', {

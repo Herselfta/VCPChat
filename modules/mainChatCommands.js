@@ -1,6 +1,7 @@
 (() => {
     let chatManagerProvider = null;
     let capabilities = Object.create(null);
+    let closeGuardInFlight = null;
     const api = () => window.chatAPI || window.electronAPI;
     const capability = (name, fallback) => capabilities[name] || fallback?.();
     const windowCommand = (name, fallback) => window.VCPWindowState?.[name]
@@ -19,7 +20,23 @@
     }
 
     function close() {
-        return windowCommand('close', () => api()?.closeWindow?.());
+        if (closeGuardInFlight) return closeGuardInFlight;
+        const task = Promise.resolve()
+            .then(() => {
+                const closeGuard = capability('closeGuard');
+                if (typeof closeGuard !== 'function') throw new Error('关闭保护尚未就绪。');
+                return closeGuard();
+            })
+            .catch((error) => {
+                console.warn('[MainChatCommands] closeGuard failed:', error);
+                notify('未关闭窗口：关闭保护暂不可用，请重试。');
+                return false;
+            })
+            .finally(() => {
+                if (closeGuardInFlight === task) closeGuardInFlight = null;
+            });
+        closeGuardInFlight = task;
+        return task;
     }
 
     function openSettings() {

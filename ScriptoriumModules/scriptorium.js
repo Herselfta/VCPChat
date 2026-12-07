@@ -59,6 +59,22 @@
         );
     }
 
+    if (window.VCPTextZoom) {
+        [
+            ['svg-asset-description-input', '资产内容描述', 'prose'],
+            ['svg-asset-source-input', '资产 SVG 源码', 'code'],
+            ['object-description-input', '对象内容描述', 'prose'],
+            ['object-svg-source-input', '对象 SVG 源码', 'code'],
+            ['object-css-source-input', '对象附加 CSS', 'code'],
+            ['pr-review-receipt', 'PR 审阅回执', 'prose'],
+        ].forEach(([id, title, mode]) => {
+            const el = document.getElementById(id);
+            if (el) {
+                window.VCPTextZoom.attach(el, { placement: 'corner', title, mode });
+            }
+        });
+    }
+
     // 网页、PDF、表格、文本等由文件视图打开（scriptorium-file-views.js）：主进程对这些文件返回 kind 'web-page' 或 'overlay'，
     // 这里交给对应视图，后面的文档保持不动。打开的是文档、而上面的视图有未保存的修改时，先询问；选择留在此处则不打开。
     const openedByFileView = async (result) => {
@@ -392,7 +408,10 @@
             core,
             historyPort,
             notificationPort: notificationFacade,
-            restoreSemantics: primitives.restoreMathSemantics,
+            restoreSemantics: node => {
+                primitives.restoreMathSemantics(node);
+                primitives.restoreRuntimeResources(node);
+            },
             mediaPort: {
                 open: () => mediaPort?.open?.(),
             },
@@ -474,8 +493,8 @@
 
     function activateAdapter(adapter) {
         if (!adapter) return null;
-        activeEditor?.flush?.();
-        activeAdapter?.disposeSurface?.();
+        if (activeEditor?.flush?.() === false) return null;
+        if (activeAdapter?.disposeSurface?.() === false) return null;
         activeAdapter = adapter;
         activeEditor = adapter.kind === 'deck'
             ? deckEditor
@@ -500,7 +519,8 @@
         const result = window.ScriptoriumObjects.applyMutationToSource(
             activeAdapter.currentSource(),
             mutation,
-            activeAdapter.kind === 'deck'
+            activeAdapter.kind === 'deck',
+            core
         );
         if (!result.changed) return false;
         activeAdapter.replaceCurrentSource(result.source, {
@@ -565,6 +585,7 @@
             });
         },
         subscribe: (listener) => documentPort.subscribe('*', listener),
+        flush: () => editorFacade.flush(),
         // 文稿正文（Markdown 混合源码）；替换后重绘当前工作面，源码编辑器也从模型重新载入。
         source() {
             const model = documentPort.status().ready ? documentPort.document() : null;

@@ -13,7 +13,8 @@
         Chorus: { speed: 4.2, height: 6.5, fov: 58, openness: 1, warmth: 0.45, density: 0.1 },
         Open: { speed: 3.4, height: 4.8, fov: 55, openness: 0.75, warmth: 0.4, density: 0.35 },
         Interlude: { speed: 1.5, height: 2.6, fov: 42, openness: 0.4, warmth: 0.5, density: 0.5 },
-        Terminus: { speed: 0, height: 3.6, fov: 48, openness: 0.9, warmth: 0.25, density: 0.1 }
+        // The train almost stops at the end, but a long outro never freezes the view.
+        Terminus: { speed: 0.3, height: 3.6, fov: 48, openness: 0.9, warmth: 0.25, density: 0.1 }
     });
     const upperBound = (items, time, key) => {
         let lo = 0, hi = items.length;
@@ -67,23 +68,33 @@
         return kinds;
     };
 
+    // Glyph indices where a word begins, so a sign page is never cut inside a
+    // word ("隧 / 道"). Without a segmenter every glyph may start a page.
+    const wordSegmenter = typeof Intl !== 'undefined' && Intl.Segmenter
+        ? new Intl.Segmenter('zh', { granularity: 'word' }) : null;
+    const wordStarts = glyphs => {
+        if (!wordSegmenter) return null;
+        const at = new Map();
+        let offset = 0;
+        glyphs.forEach((glyph, index) => { at.set(offset, index); offset += glyph.text.length; });
+        const starts = new Set();
+        for (const part of wordSegmenter.segment(glyphs.map(glyph => glyph.text).join(''))) {
+            if (at.has(part.index)) starts.add(at.get(part.index));
+        }
+        return starts;
+    };
+
     // Timings are never synthesized again here: Runtime owns glyph timing.
     const compilePhrases = lines => {
         const phrases = [];
         lines.forEach((line, lineIndex) => {
             const glyphs = buildGlyphTimeline(line);
             const cjkLine = /[\u3040-\u30ff\u3400-\u9fff]/u.test(line.fullText);
+            const starts = wordStarts(glyphs);
+            const startsWord = index => !starts || starts.has(index);
+            const groups = [];
             let group = [];
-            const flush = () => {
-                if (!group.length) return;
-                if (group.some(g => g.text.trim())) phrases.push({
-                    id: phrases.length, lineIndex, glyphs: group,
-                    text: group.map(g => g.text).join(''),
-                    start: Math.min(...group.map(g => g.startTime)),
-                    end: Math.max(...group.map(g => g.endTime))
-                });
-                group = [];
-            };
+            const flush = () => { if (group.length) groups.push(group); group = []; };
             glyphs.forEach((glyph, i) => {
                 const previous = glyphs[i - 1];
                 const boundary = previous && (/[\s，。！？；,.!?;:：]/u.test(previous.text)
@@ -92,19 +103,57 @@
                 // Latin spaces delimit words, not shots. Keep several words together.
                 const punctuation = previous && /[，。！？；,.!?;:：]/u.test(previous.text);
                 if (cjkLine
-                    ? (group.length >= 4 && boundary || group.length >= 12 && cjk || group.length >= 24)
+                    ? (group.length >= 4 && boundary || group.length >= 12 && cjk && startsWord(i)
+                        || group.length >= 16 && cjk || group.length >= 24)
                     : (group.length >= 36 && boundary || group.length >= 18 && punctuation
                         || group.length >= 64)) flush();
                 group.push(glyph);
             });
             flush();
+            // A fixed cut can strand one or two characters on a sign of their
+            // own. Fold a short tail back, or share the two halves evenly.
+            for (let i = groups.length - 1; cjkLine && i > 0; i--) {
+                if (groups[i].filter(g => g.text.trim()).length >= 4) continue;
+                const joined = groups[i - 1].concat(groups[i]);
+                const natural = /[\s，。！？；,.!?;:：]/u.test(groups[i - 1].at(-1).text);
+                if (joined.length <= 14) groups.splice(i - 1, 2, joined);
+                else if (!natural) {
+                    // Halve at the word start nearest the middle.
+                    const first = groups.slice(0, i - 1).reduce((sum, group) => sum + group.length, 0);
+                    let cut = Math.ceil(joined.length / 2);
+                    for (let step = 0; step < joined.length / 2; step++) {
+                        if (startsWord(first + cut + step)) { cut += step; break; }
+                        if (startsWord(first + cut - step)) { cut -= step; break; }
+                    }
+                    groups.splice(i - 1, 2, joined.slice(0, cut), joined.slice(cut));
+                }
+            }
+            for (const glyphs of groups) {
+                if (glyphs.some(g => g.text.trim())) phrases.push({
+                    id: phrases.length, lineIndex, glyphs,
+                    text: glyphs.map(g => g.text).join(''),
+                    start: Math.min(...glyphs.map(g => g.startTime)),
+                    end: Math.max(...glyphs.map(g => g.endTime))
+                });
+            }
         });
         return phrases;
     };
 
+    const CREDIT = /^\s*(作词|作詞|作曲|编曲|編曲|词|詞|曲|填词|制作人|監製|监制|混音|和声|演唱|歌|原唱|翻唱|lyrics?|lyricist|composer|composed by|written by|arranger|arranged by|producer|vocals?)\s*[:：]/i;
+    // How long before the end of the music the arrival begins, at the latest.
+    const TERMINUS = 20;
     const compile = (input = {}) => {
-        const lines = (input.lines || []).filter(line => Number.isFinite(line.startTime))
+        const sorted = (input.lines || []).filter(line => Number.isFinite(line.startTime))
             .slice().sort((a, b) => a.startTime - b.startTime);
+        // Credit lines ahead of the first sung line (lyricist, composer...) are
+        // not sung: they would take the opening ride in the car and put a
+        // screen up for a name. They are left to the lyric panel.
+        const credit = line => CREDIT.test(String(line.fullText ?? line.text ?? ''));
+        const firstSung = sorted.findIndex(line => !credit(line));
+        // Marker lines ("●●●", "//") time a break; they get no screen.
+        const lines = (firstSung > 0 ? sorted.slice(firstSung) : sorted)
+            .filter(line => R.readableText(line.fullText ?? line.text));
         const seed = String(input.trackId || 'last-train');
         const lastEnd = lines.reduce((end, line) => Math.max(end, vocalEnd(line),
             finiteNumber(line.renderHints?.renderEndTime, 0)), 0);
@@ -130,8 +179,19 @@
                 const end = Math.min(next, Math.max(vocalEnd(line),
                     finiteNumber(line.renderHints?.renderEndTime, vocalEnd(line))));
                 push(kinds[index], line.startTime, index === lines.length - 1 || next - end > 6 ? end : next);
-                if (index === lines.length - 1) push('Terminus', end, duration);
-                else if (next - end > 6) push('Interlude', end, next);
+                if (index === lines.length - 1) {
+                    // Lyrics that stop long before the music (a short version's
+                    // words on the full track) leave the journey going: the
+                    // camera takes turns riding along and rising over the water,
+                    // and only the last stretch of the song is the arrival.
+                    let cursor = end;
+                    for (let turn = 0; duration - TERMINUS - cursor > 20; turn++) {
+                        const length = Math.min(28, duration - TERMINUS - cursor);
+                        push(turn % 2 ? 'Open' : 'Interlude', cursor, cursor + length);
+                        cursor += length;
+                    }
+                    push('Terminus', cursor, duration);
+                } else if (next - end > 6) push('Interlude', end, next);
             });
         }
         if (!acts.length) push('Open', 0, duration);
@@ -146,25 +206,59 @@
                 act.params.height += Math.min(1.5, (act.visit - 1) * 0.6);
             }
         });
+        // The ride starts as a real evening on a real line and drifts into a
+        // dream: from the second chorus, or once the words run out well before
+        // the music, or failing both a little past the middle of the song.
+        // Never in the first third.
+        const secondChorus = acts.find(act => act.kind === 'Chorus' && act.visit === 2)?.start ?? Infinity;
+        const wordsRunOut = lines.length && duration - lastEnd > 30 ? lastEnd : Infinity;
+        const dreamStart = Math.max(duration * 0.35, Math.min(secondChorus, wordsRunOut, duration * 0.6));
+        const dreamAt = time => smooth((clamp(time, 0, duration) - dreamStart + 6) / 36);
+        // And it sets out at dusk: the afterglow fades by the first chorus.
+        const firstChorus = acts.find(act => act.kind === 'Chorus')?.start ?? duration * 0.3;
+        const duskEnd = clamp(firstChorus, Math.min(25, duration * 0.5), duration * 0.4);
+        const duskAt = time => 1 - smooth(clamp(time, 0, duration) / duskEnd);
         const sample = time => {
             const t = clamp(time, 0, duration);
             const index = Math.max(0, upperBound(acts, t, 'start') - 1);
             const act = acts[index];
-            const previous = acts[Math.max(0, index - 1)];
+            const prevP = acts[Math.max(0, index - 1)].params;
+            const curP = act.params;
             const blend = index ? smooth((t - act.start) / Math.min(3, (act.end - act.start) * 0.45)) : 1;
-            const params = {};
-            for (const key of Object.keys(act.params)) params[key] = mix(previous.params[key], act.params[key], blend);
-            if (act.kind === 'Departure') params.speed *= smooth(t / Math.max(1, act.end));
-            return { ...params, act: act.kind, actIndex: index, visit: act.visit, blend };
+            let speed = mix(prevP.speed, curP.speed, blend);
+            if (act.kind === 'Departure') speed *= smooth(t / Math.max(1, act.end));
+            return {
+                speed,
+                height: mix(prevP.height, curP.height, blend),
+                fov: mix(prevP.fov, curP.fov, blend),
+                openness: mix(prevP.openness, curP.openness, blend),
+                warmth: mix(prevP.warmth, curP.warmth, blend),
+                density: mix(prevP.density, curP.density, blend),
+                act: act.kind, actIndex: index, visit: act.visit, blend, dream: dreamAt(t), dusk: duskAt(t)
+            };
+        };
+        const speedAt = time => {
+            const t = clamp(time, 0, duration);
+            const index = Math.max(0, upperBound(acts, t, 'start') - 1);
+            const act = acts[index];
+            const prevP = acts[Math.max(0, index - 1)].params;
+            const curP = act.params;
+            const blend = index ? smooth((t - act.start) / Math.min(3, (act.end - act.start) * 0.45)) : 1;
+            let speed = mix(prevP.speed, curP.speed, blend);
+            if (act.kind === 'Departure') speed *= smooth(t / Math.max(1, act.end));
+            return speed;
         };
         // Fixed offline quadrature: sample order, refresh rate and seeks cannot
         // change distance. Long recordings retain a bounded integration table.
         const step = Math.max(1 / 30, duration / 120000);
         const count = Math.ceil(duration / step);
         const distances = new Float64Array(count + 1);
+        let prevSpeed = speedAt(0);
         for (let i = 1; i <= count; i++) {
             const a = (i - 1) * step, b = Math.min(duration, i * step);
-            distances[i] = distances[i - 1] + (sample(a).speed + sample(b).speed) * (b - a) * 0.5;
+            const nextSpeed = speedAt(b);
+            distances[i] = distances[i - 1] + (prevSpeed + nextSpeed) * (b - a) * 0.5;
+            prevSpeed = nextSpeed;
         }
         const distanceAt = (time, speed = 1) => {
             const t = clamp(time, 0, duration);
@@ -196,8 +290,12 @@
         };
         const cuts = [];
         const candidates = [];
-        const safe = t => !protectedIntervals.some(interval =>
-            interval.start < t + 0.18 && interval.end > t - 0.18);
+        const safe = t => {
+            const idx = upperBound(protectedIntervals, t + 0.18, 'start') - 1;
+            if (idx < 0) return true;
+            const iv = protectedIntervals[idx];
+            return !(iv.start < t + 0.18 && iv.end > t - 0.18);
+        };
         acts.forEach((act, index) => {
             if (!index) return;
             const earlier = act.start - 0.35;
@@ -221,7 +319,7 @@
         return {
             seed, seedHash: hashString(seed), lines, duration, acts, cuts,
             phrases: compilePhrases(lines), beats, rhythmSource, protectedIntervals,
-            sample, distanceAt, isSinging,
+            sample, distanceAt, isSinging, dreamStart, dreamAt, duskEnd,
             // Chapter accent: a one-shot swell entering each chorus / open passage.
             // Pure function of time, so seeking mid-swell reproduces the same frame.
             accentAt(time) {
@@ -249,9 +347,14 @@
     const planEncounters = (timeline, options = {}) => {
         const speed = clamp(options.cameraSpeed ?? 1, 0.55, 1.85);
         const aspect = clamp(options.aspect ?? 1.6, 0.35, 3);
+        // Where the camera is along the line at a time; the cab's schedule unless told otherwise.
+        const addressAt = options.addressAt || (time => timeline.distanceAt(time, speed));
         const horizontalFov = 2 * Math.atan(Math.tan(48 * Math.PI / 360) * aspect);
-        const lateral = 18;
-        const travelBudget = clamp(2 * lateral * Math.tan(horizontalFov * 0.6), 24, 48);
+        // Screens stand close enough to the line, and far enough ahead of where
+        // their last page ends, that reading one never turns the camera far from
+        // the way the train is going.
+        const lateral = 13;
+        const travelBudget = clamp(36 * Math.tan(horizontalFov * 0.6), 24, 48);
         const encounters = [];
         const pageEncounter = new Map();
         let current = null;
@@ -260,8 +363,8 @@
                 && !['Chorus', 'Open'].includes(timeline.sample(phrase.start).act);
         for (const phrase of timeline.phrases) {
             if (!isSign(phrase)) { current = null; continue; }
-            const startDistance = timeline.distanceAt(phrase.start, speed);
-            const endDistance = timeline.distanceAt(phrase.end, speed);
+            const startDistance = addressAt(phrase.start);
+            const endDistance = addressAt(phrase.end);
             const gap = current ? phrase.start - current.end : Infinity;
             const travelled = current ? endDistance - current.startDistance : Infinity;
             // Never split a spoken/sung phrase. Prefer an actual breath for the
@@ -285,7 +388,7 @@
         encounters.forEach((encounter, index) => {
             // Fixed roadside address. It never follows the camera. A short
             // forward bias keeps the screen ahead until its final page finishes.
-            encounter.address = encounter.endDistance + 10;
+            encounter.address = encounter.endDistance + 16;
             encounter.previewStart = Math.max(0, encounter.start - 7);
             encounter.releaseAfter = encounter.end + 12;
             const previous = encounters[index - 1];

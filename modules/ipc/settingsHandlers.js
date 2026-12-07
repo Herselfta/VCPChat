@@ -13,11 +13,25 @@ const themeHandlers = require('./themeHandlers');
  * @param {object} paths.settingsManager - The AppSettingsManager instance.
  */
 function initialize(paths) {
-    const { SETTINGS_FILE, USER_AVATAR_FILE, AGENT_DIR, settingsManager, agentConfigManager, mainWindow } = paths;
+    const { SETTINGS_FILE, USER_AVATAR_FILE, AGENT_DIR, settingsManager, agentConfigManager, mainWindow, getMainWindow } = paths;
+    const resolveMainWindow = () => (typeof getMainWindow === 'function' ? getMainWindow() : mainWindow);
+    let mainRendererSavingDepth = 0;
     settingsManager?.startExternalWatcher?.();
     settingsManager?.on?.('settings-external-updated', payload => {
-        if (!mainWindow?.isDestroyed?.() && !mainWindow?.webContents?.isDestroyed?.()) {
-            mainWindow.webContents.send('settings-external-updated', payload);
+        const win = resolveMainWindow();
+        if (!win?.isDestroyed?.() && !win?.webContents?.isDestroyed?.()) {
+            win.webContents.send('settings-external-updated', payload);
+        }
+    });
+    // 旁路 IPC（如主题切换、音乐注入胶囊、V桌面联动、插件管理器等）在主进程内修改持久设置时，
+    // externalWatcher 会因 internalRevisions 自抑而不发通知；此处向主窗口补推权威版本与快照，
+    // 防止主窗口持陈旧 revision 在下次保存设置时误报 SETTINGS_CONFLICT。
+    settingsManager?.on?.('settings-updated', (updatedSettings, internalRevision) => {
+        if (mainRendererSavingDepth > 0) return;
+        const win = resolveMainWindow();
+        if (!win?.isDestroyed?.() && !win?.webContents?.isDestroyed?.()) {
+            const revision = internalRevision ?? settingsManager.getRevision?.(updatedSettings);
+            win.webContents.send('settings-external-updated', { settings: updatedSettings, revision });
         }
     });
     const APP_DATA_DIR = path.dirname(SETTINGS_FILE);
@@ -140,6 +154,16 @@ function initialize(paths) {
             const expectedRevision = payload.expectedRevision;
             const patch = payload.__vcpSettingsPatch;
             const ops = payload.__vcpSettingsOps;
+            if (payload.__vcpSessionOnly === true) {
+                if (expectedRevision !== undefined || Object.keys(payload).some(key => !['__vcpSessionOnly', '__vcpSettingsOps'].includes(key))) {
+                    throw new Error('Session-only save cannot include global settings');
+                }
+                return await settingsManager.updateSettings({ __vcpSettingsOps: ops }, { sessionOnly: true });
+            }
+            const owned = new Set(['userAvatarUrl', 'combinedItemOrder', 'agentOrder', 'workspaces', 'activeWorkspaceId', 'workspacePromptSettings']);
+            if (Array.isArray(ops) && ops.some(op => owned.has(op?.path?.[0]))) {
+                throw new Error('General settings operations cannot change a field owned by a dedicated IPC');
+            }
             // User avatar URL is handled by 'save-user-avatar', remove it from general settings to avoid saving a file path
             // Also protect order fields from being accidentally overwritten by stale renderer snapshots.
             // workspaces / activeWorkspaceId / workspacePromptSettings 只由 workspaces:* IPC 写入，同样不接受渲染进程快照覆盖。
@@ -152,7 +176,20 @@ function initialize(paths) {
                 settingsToSave.flowlockContinueDelay = 5; // 如果无效，则设置为默认值
             }
 
-            const result = await settingsManager.updateSettings(ops ? { __vcpSettingsOps: ops } : settingsToSave, { expectedRevision, operationId });
+            const win = resolveMainWindow();
+            // 仅对携带 expectedRevision 的 CAS 保存（如设置表单 / typed 字段）抑制回声；
+            // 主窗口内未带 expectedRevision 的旁路写入（如外观工作台、侧栏拖拽、主题切换等）
+            // 仍需向渲染进程同步最新 revision，防止后续保存持有过期版本号触发 SETTINGS_CONFLICT。
+            const isTrackedMainRendererSave = Boolean(
+                win && !win.isDestroyed() && event?.sender === win.webContents && expectedRevision !== undefined
+            );
+            if (isTrackedMainRendererSave) mainRendererSavingDepth += 1;
+            let result;
+            try {
+                result = await settingsManager.updateSettings(ops ? { __vcpSettingsOps: ops } : settingsToSave, { expectedRevision, operationId });
+            } finally {
+                if (isTrackedMainRendererSave) mainRendererSavingDepth = Math.max(0, mainRendererSavingDepth - 1);
+            }
             return result;
         } catch (error) {
             console.error('保存设置失败:', error);

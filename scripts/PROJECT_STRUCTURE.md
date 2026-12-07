@@ -1,5 +1,7 @@
 # VCPChat 项目文件目录结构
 
+> 自动生成于：2026-12-06 14:53:32  
+
 > 项目根目录：`H:\VCP\VCPMain\VCPChat`  
 
 > 筛选文件类型：`.bash`、`.bat`、`.c`、`.cc`、`.cfg`、`.cjs`、`.cmd`、`.conf`、`.cpp`、`.cs`、`.css`、`.cxx`、`.example`、`.go`、`.h`、`.hpp`、`.htm`、`.html`、`.hxx`、`.ini`、`.ipynb`、`.java`、`.js`、`.json`、`.json5`、`.jsonc`、`.jsx`、`.kt`、`.kts`、`.less`、`.lock`、`.lua`、`.md`、`.mjs`、`.php`、`.properties`、`.ps1`、`.psd1`、`.psm1`、`.py`、`.pyi`、`.r`、`.rb`、`.rs`、`.rst`、`.sass`、`.scss`、`.sh`、`.sql`、`.svelte`、`.swift`、`.toml`、`.ts`、`.tsx`、`.txt`、`.vbs`、`.vue`、`.xml`、`.yaml`、`.yml`、`.zsh`  
@@ -8,34 +10,36 @@
 
 ## 文件统计
 
-- **总目录数**：245
-- **总文件数**：1748
-- **文件类型数**：21
+- **总目录数**：265
+- **总文件数**：2115
+- **文件类型数**：23
 
 | 类型 | 扩展名 | 数量 |
 | :--- | :--- | ---: |
-| JavaScript | `.js` | 1101 |
-| CSS | `.css` | 159 |
-| JSON | `.json` | 153 |
-| Rust | `.rs` | 115 |
-| Markdown | `.md` | 67 |
-| HTML | `.html` | 49 |
-| Python | `.py` | 28 |
-| JavaScript (CommonJS) | `.cjs` | 12 |
+| JavaScript | `.js` | 1342 |
+| CSS | `.css` | 208 |
+| JSON | `.json` | 163 |
+| Rust | `.rs` | 141 |
+| Markdown | `.md` | 79 |
+| HTML | `.html` | 57 |
+| Python | `.py` | 30 |
+| JavaScript (CommonJS) | `.cjs` | 24 |
 | Batch Script | `.bat` | 10 |
-| .example | `.example` | 9 |
+| .example | `.example` | 10 |
 | TOML | `.toml` | 8 |
 | Plain Text | `.txt` | 8 |
 | VBScript | `.vbs` | 7 |
 | YAML | `.yml` | 6 |
+| JavaScript (ESM) | `.mjs` | 5 |
 | .ini | `.ini` | 4 |
 | TypeScript | `.ts` | 3 |
 | PowerShell | `.ps1` | 3 |
 | TypeScript (React) | `.tsx` | 2 |
 | Shell Script | `.sh` | 2 |
 | C# | `.cs` | 1 |
+| SQL | `.sql` | 1 |
 | .lock | `.lock` | 1 |
-| **合计** | - | **1748** |
+| **合计** | - | **2115** |
 
 ## 目录结构树
 
@@ -466,6 +470,7 @@ VCPChat/
 │   ├── groupchat.js
 │   ├── groupChatUrl.js
 │   ├── groupContextWindow.js
+│   ├── groupHostedHistory.js
 │   ├── grouprenderer.js
 │   ├── jevGroupSessionOrchestrator.js
 │   ├── streamWatchdog.js
@@ -483,6 +488,8 @@ VCPChat/
 │   └── shell.html
 ├── Memomodules/
 │   ├── memo-graph.js
+│   ├── memo-thread.css
+│   ├── memo-thread.js
 │   ├── memo-workbench.js
 │   ├── memo.css
 │   ├── memo.html
@@ -490,6 +497,15 @@ VCPChat/
 ├── migration/
 │   ├── migrateAvatars.js
 │   └── 头像迁移脚本readme.md
+├── Mijiamodules/
+│   ├── capabilities.json
+│   ├── device-art.js
+│   ├── device-controls.js
+│   ├── mijia.css
+│   ├── mijia.html
+│   ├── mijia_bridge.py
+│   ├── panel.js
+│   └── window.js
 ├── modules/
 │   ├── assistant/
 │   │   └── assistant-rust-adapter.js
@@ -534,10 +550,17 @@ VCPChat/
 │   │   ├── contextCompactionService.js
 │   │   ├── contextCompactionState.js
 │   │   ├── contextCompactionStream.js
+│   │   ├── historyJsonEquality.js
+│   │   ├── hostedNativeFc.js
+│   │   ├── hostedToolFields.js
+│   │   ├── hostedToolHistory.js
 │   │   ├── mainChatStateAuthority.js
 │   │   ├── memoryChatRepository.js
+│   │   ├── nativeToolCallStream.js
 │   │   ├── sideChatSessionService.js
 │   │   ├── singleChatRequestOrchestrator.js
+│   │   ├── sleepStreamIdle.js
+│   │   ├── sleepStreamRequests.js
 │   │   ├── streamConsumerRegistry.js
 │   │   ├── streamCoordinator.js
 │   │   ├── streamSession.js
@@ -593,6 +616,8 @@ VCPChat/
 │   │   ├── throwMotion.js
 │   │   ├── wander.js
 │   │   └── zipImport.js
+│   ├── diagnostics/
+│   │   └── bootProfile.js
 │   ├── emotion/
 │   │   ├── emotionDirector.js
 │   │   ├── emotionPrompt.js
@@ -643,13 +668,20 @@ VCPChat/
 │   │   ├── localSttHandlers.js
 │   │   ├── mainChatVoiceCoordinator.js
 │   │   ├── memoHandlers.js
+│   │   ├── mijiaHandlers.js
 │   │   ├── modelTrajectoryHandlers.js
+│   │   ├── musicDesktopLyrics.js
+│   │   ├── musicEngineHandlers.js
 │   │   ├── musicHandlers.js
+│   │   ├── musicLyricsHandlers.js
+│   │   ├── musicM3u.js
+│   │   ├── musicWebdavHandlers.js
 │   │   ├── notesHandlers.js
 │   │   ├── projectForgeHandlers.js
 │   │   ├── promptHandlers.js
 │   │   ├── ragHandlers.js
 │   │   ├── regexHandlers.js
+│   │   ├── scholarHandlers.js
 │   │   ├── senderLifetime.js
 │   │   ├── settingsHandlers.js
 │   │   ├── sideChatHandlers.js
@@ -660,6 +692,7 @@ VCPChat/
 │   │   ├── tavernHandlers.js
 │   │   ├── terminalHandlers.js
 │   │   ├── themeHandlers.js
+│   │   ├── topicLibraryHandlers.js
 │   │   ├── translatorHandlers.js
 │   │   ├── voiceHandlers.js
 │   │   ├── windowHandlers.js
@@ -680,12 +713,29 @@ VCPChat/
 │   │   ├── sideBrowserService.js
 │   │   └── VCPLoomManager.js
 │   ├── lyrics/
+│   │   ├── decodeLyricText.js
 │   │   ├── krcDecrypt.js
 │   │   ├── lyricFetcherUnified.js
 │   │   ├── lyricsMarkdown.js
 │   │   ├── matchScore.js
 │   │   ├── parserCore.js
-│   │   └── qrcDecrypt.js
+│   │   ├── qrcDecrypt.js
+│   │   └── sidecarLyrics.js
+│   ├── messageImage/
+│   │   ├── renderer/
+│   │   │   ├── exportMath.js
+│   │   │   ├── index.js
+│   │   │   ├── layout.js
+│   │   │   ├── preview.css
+│   │   │   ├── preview.js
+│   │   │   └── shareImage.css
+│   │   ├── captureEngine.js
+│   │   ├── captureHost.html
+│   │   ├── captureSession.js
+│   │   ├── feature.json
+│   │   ├── index.js
+│   │   ├── preloadApi.js
+│   │   └── stitch.js
 │   ├── renderer/
 │   │   ├── side-chat/
 │   │   │   ├── attachments.js
@@ -705,6 +755,7 @@ VCPChat/
 │   │   │   └── thought-map-modal.js
 │   │   ├── agentEmotionFeed.js
 │   │   ├── animation.js
+│   │   ├── animationMountController.js
 │   │   ├── appFeatures.js
 │   │   ├── chartEmbedHost.js
 │   │   ├── chat-header-style.js
@@ -713,19 +764,28 @@ VCPChat/
 │   │   ├── composerModelSelect.js
 │   │   ├── contentPipeline.js
 │   │   ├── contentProcessor.js
+│   │   ├── dailyNoteCard.js
 │   │   ├── desktopPushConsumer.js
+│   │   ├── divIslandTagLiteral.js
+│   │   ├── documentAnimationIslands.js
+│   │   ├── documentContentSurface.js
 │   │   ├── domBuilder.js
 │   │   ├── domListenerOwner.js
 │   │   ├── emoticonUrlFixer.js
 │   │   ├── enhancedColorUtils.js
 │   │   ├── floatingSelectionButton.js
 │   │   ├── forwardMessageOwner.js
+│   │   ├── hostedToolCallRendering.js
+│   │   ├── htmlThemeAdapter.js
 │   │   ├── imageHandler.js
+│   │   ├── inlineDollarMath.js
+│   │   ├── inputOptimization.js
 │   │   ├── jevToolUse.js
 │   │   ├── mainChatAttachmentOwner.js
 │   │   ├── mainChatAuxiliaryEventOwner.js
 │   │   ├── mainChatComposition.js
 │   │   ├── mainChatDomBindings.js
+│   │   ├── mainChatDraftOwner.js
 │   │   ├── mainChatEventBridge.js
 │   │   ├── mainChatFlowlockOwner.js
 │   │   ├── mainChatSendOwner.js
@@ -735,19 +795,29 @@ VCPChat/
 │   │   ├── mainChatSurfaceAdapter.js
 │   │   ├── mainChatThemeOwner.js
 │   │   ├── markdownCodeDomainScanner.js
+│   │   ├── markdownPolicy.js
+│   │   ├── mathRenderer.js
 │   │   ├── mediaLifecycle.js
 │   │   ├── messageContextMenu.js
+│   │   ├── messagePreviewText.js
 │   │   ├── messenger-presentation.js
 │   │   ├── middleClickHandler.js
 │   │   ├── model-picker-popup.js
 │   │   ├── nonStreamingEventConsumer.js
+│   │   ├── offscreenDomWindow.js
 │   │   ├── ownedPreloadSubscription.js
+│   │   ├── peleRepair.js
 │   │   ├── pretext-bridge.js
 │   │   ├── pretext.bundle.js
 │   │   ├── pretext.esm.js
 │   │   ├── projectForgeTopicSurface.js
+│   │   ├── proseLinks.js
 │   │   ├── renderDependencies.js
 │   │   ├── renderSessionAuthority.js
+│   │   ├── renderTemplateCompiler.js
+│   │   ├── renderWorker.js
+│   │   ├── renderWorkerClient.js
+│   │   ├── renderWorkerRuntime.js
 │   │   ├── sideChatSurfaceOwner.js
 │   │   ├── sideChatWiring.js
 │   │   ├── sidePaneCommands.js
@@ -755,14 +825,17 @@ VCPChat/
 │   │   ├── sidePaneLauncherWiring.js
 │   │   ├── sidePaneWiring.js
 │   │   ├── sidePaneWorkspaceServices.js
+│   │   ├── streamIslandGate.js
 │   │   ├── streamManager.js
 │   │   ├── streamProjectionRuntime.js
 │   │   ├── streamSpeech.js
 │   │   ├── streamSpeechOwner.js
 │   │   ├── streamStableBoundary.js
+│   │   ├── strictAnimationIsland.js
 │   │   ├── surfaceTaskOwner.js
 │   │   ├── toolBatchDomains.js
 │   │   ├── toolBatchRegions.js
+│   │   ├── toolCardHistoryEdit.js
 │   │   ├── toolDataHtml.js
 │   │   ├── toolPresentation.js
 │   │   ├── toolRequestMarkers.js
@@ -772,8 +845,19 @@ VCPChat/
 │   │   ├── topicAdmissionQueueView.js
 │   │   ├── topicSelectionReadiness.js
 │   │   ├── ttsSurfaceOwner.js
+│   │   ├── unsavedReplyRecovery.js
+│   │   ├── vcpDocumentScanner.js
+│   │   ├── vcpParseContext.js
 │   │   ├── visibilityOptimizer.js
 │   │   └── windowStreamRuntime.js
+│   ├── scholar/
+│   │   ├── agent.js
+│   │   ├── index.html
+│   │   ├── library.js
+│   │   ├── paperFind.mjs
+│   │   ├── scholar.css
+│   │   ├── scholar.mjs
+│   │   └── sources.js
 │   ├── scriptorium/
 │   │   ├── fileAccess/
 │   │   │   └── index.js
@@ -801,9 +885,15 @@ VCPChat/
 │   │   │   └── lifecycle.js
 │   │   ├── agentPortraitImages.js
 │   │   ├── attachmentDialogState.js
+│   │   ├── attachmentEditSessionManager.js
+│   │   ├── attachmentReferenceIndex.js
+│   │   ├── audioEngineEndpoint.js
+│   │   ├── audioEngineLauncher.js
+│   │   ├── audioEngineOrphan.js
 │   │   ├── chartDataSourceService.js
 │   │   ├── chartEmbedProtocol.js
 │   │   ├── chartService.js
+│   │   ├── composerDraftStore.js
 │   │   ├── conversationContext.js
 │   │   ├── conversationOverrides.js
 │   │   ├── deepWikiService.js
@@ -813,12 +903,15 @@ VCPChat/
 │   │   ├── gitService.js
 │   │   ├── gitWatcher.js
 │   │   ├── globalJevService.js
+│   │   ├── groupchatCast.js
 │   │   ├── historyMutationQueue.js
 │   │   ├── historyWatcherLeaseManager.js
 │   │   ├── jevClient.js
 │   │   ├── musicGrooveBus.js
 │   │   ├── networkNotesCacheStore.js
 │   │   ├── pdfAttachmentService.js
+│   │   ├── pdfRasterizer.js
+│   │   ├── pdfRegionLayout.mjs
 │   │   ├── pluginAgentOperationService.js
 │   │   ├── portraitOptimizer.js
 │   │   ├── preloadPaths.js
@@ -831,11 +924,24 @@ VCPChat/
 │   │   ├── themePreviewVariables.js
 │   │   ├── toolLoopHandoff.js
 │   │   ├── topicAdmissionGroup.js
+│   │   ├── topicArchiveHost.js
+│   │   ├── topicArchiveLocation.js
+│   │   ├── topicArchiveTransaction.js
+│   │   ├── topicCategories.js
+│   │   ├── topicClassificationBatch.js
+│   │   ├── topicClassificationProjection.js
 │   │   ├── topicConversationResolver.js
 │   │   ├── topicGenerationLease.js
+│   │   ├── topicHistoryCache.js
+│   │   ├── topicLibraryQuery.js
+│   │   ├── topicMarkerMigration.js
+│   │   ├── topicMarkerStore.js
 │   │   ├── topicMessageAdmission.js
 │   │   ├── topicMessageAdmissionHost.js
 │   │   ├── topicMessageAdmissionStore.js
+│   │   ├── topicOutline.js
+│   │   ├── topicOutlineBatch.js
+│   │   ├── topicRiverQuote.js
 │   │   ├── topicSponsorDelivery.js
 │   │   ├── windowAppIds.js
 │   │   ├── windowPinService.js
@@ -869,7 +975,17 @@ VCPChat/
 │   │   ├── store.js
 │   │   └── value-semantics.js
 │   ├── shared/
-│   │   └── embeddedAppAllowlist.js
+│   │   ├── attachment-edit-modal.js
+│   │   ├── brace-path-mentions.js
+│   │   ├── close-confirm-modal.js
+│   │   ├── code-context-format.js
+│   │   ├── embeddedAppAllowlist.js
+│   │   ├── modal-shell.js
+│   │   ├── oversize-file-modal.js
+│   │   ├── source-link-helper.js
+│   │   ├── text-zoom-modal.js
+│   │   ├── topicOrder.js
+│   │   └── topicTitleInput.js
 │   ├── ui-system/
 │   │   ├── conversation-status-panel/
 │   │   │   ├── branch-dialogs.js
@@ -893,7 +1009,8 @@ VCPChat/
 │   │   │   ├── launchpad-icons.js
 │   │   │   ├── next-shell-controller.js
 │   │   │   ├── notification-menu-controller.js
-│   │   │   └── overlay-coordinator.js
+│   │   │   ├── overlay-coordinator.js
+│   │   │   └── topbar-weather.js
 │   │   ├── settings/
 │   │   │   ├── agent-disclosures.js
 │   │   │   ├── agent-model-picker-directory.js
@@ -1000,6 +1117,7 @@ VCPChat/
 │   │   ├── chat-composer-inset.js
 │   │   ├── chat-navigation-idle.js
 │   │   ├── component-manifest.js
+│   │   ├── component-showcase.html
 │   │   ├── component-showcase.js
 │   │   ├── contribution-registry.js
 │   │   ├── conversation-scope.js
@@ -1089,7 +1207,9 @@ VCPChat/
 │   ├── utils/
 │   │   ├── agentConfigManager.js
 │   │   ├── appSettingsManager.js
-│   │   └── atomicReplace.js
+│   │   ├── atomicReplace.js
+│   │   ├── vcpServerRoutes.js
+│   │   └── vcpServerRoutes.mjs
 │   ├── voice/
 │   │   ├── localStt/
 │   │   │   ├── assets.json
@@ -1106,9 +1226,21 @@ VCPChat/
 │   │   ├── voiceComposerView.js
 │   │   ├── voiceWaveform.js
 │   │   └── wavAudioEncoder.js
+│   ├── warpedFieldAtlas/
+│   │   ├── renderer/
+│   │   │   ├── atlas-app.js
+│   │   │   ├── atlas.css
+│   │   │   ├── index.js
+│   │   │   ├── metric-slice.mjs
+│   │   │   ├── window.html
+│   │   │   └── window.js
+│   │   ├── feature.json
+│   │   ├── index.js
+│   │   └── preloadApi.js
 │   ├── agentMood.js
 │   ├── appFeatures.js
 │   ├── chatManager.js
+│   ├── chatRequestError.js
 │   ├── contextSanitizer.js
 │   ├── DASP.txt
 │   ├── diagnosticsSnapshot.js
@@ -1118,6 +1250,7 @@ VCPChat/
 │   ├── filterManager.js
 │   ├── global-settings-manager.js
 │   ├── hostHooks.js
+│   ├── image-viewer.css
 │   ├── image-viewer.html
 │   ├── image-viewer.js
 │   ├── inputEnhancer.js
@@ -1129,7 +1262,15 @@ VCPChat/
 │   ├── messageRenderer.js
 │   ├── modelTrajectory.js
 │   ├── modelUsageTracker.js
+│   ├── musicLibraryScanner.js
+│   ├── musicLibraryWatch.js
+│   ├── musicLyricsTranslate.js
+│   ├── musicPlaylistPrompt.js
 │   ├── musicScannerWorker.js
+│   ├── musicTagText.js
+│   ├── musicThumbar.js
+│   ├── musicTrackMatch.js
+│   ├── musicWindowBounds.js
 │   ├── notificationCenter.js
 │   ├── notificationRenderer.js
 │   ├── searchManager.js
@@ -1141,6 +1282,7 @@ VCPChat/
 │   ├── text-viewer.html
 │   ├── text-viewer.js
 │   ├── topicListManager.js
+│   ├── topicMarkerModal.js
 │   ├── topicSummarizer.js
 │   ├── topTabManager.js
 │   ├── trayManager.js
@@ -1149,20 +1291,124 @@ VCPChat/
 │   ├── weatherService.js
 │   └── webdavManager.js
 ├── Musicmodules/
+│   ├── desktop-lyrics/
+│   │   ├── desktop-lyrics.css
+│   │   ├── desktop-lyrics.html
+│   │   └── desktop-lyrics.js
+│   ├── music-archive/
+│   │   ├── AGENTS.md
+│   │   ├── archive-caption.js
+│   │   ├── archive-grid.js
+│   │   ├── archive-index.js
+│   │   ├── archive-list.css
+│   │   ├── archive-list.js
+│   │   ├── archive-lyrics.css
+│   │   ├── archive-lyrics.js
+│   │   ├── archive-model.js
+│   │   ├── archive-scene.js
+│   │   ├── archive-tuning.css
+│   │   ├── archive-view.js
+│   │   ├── archive-wall.css
+│   │   ├── archive-wall.js
+│   │   ├── archive.css
+│   │   ├── CLAUDE.md
+│   │   ├── prism-mirror-actions.js
+│   │   ├── prism-mirror-crystal.js
+│   │   ├── prism-mirror-detail.css
+│   │   ├── prism-mirror-home.css
+│   │   ├── prism-mirror-markup.js
+│   │   ├── prism-mirror-sprites.js
+│   │   ├── prism-mirror-subviews.js
+│   │   ├── prism-mirror-view.js
+│   │   ├── prism-mirror-webgl.js
+│   │   └── prism-mirror.css
+│   ├── music-dock/
+│   │   ├── AGENTS.md
+│   │   ├── CLAUDE.md
+│   │   ├── music-dialog.js
+│   │   ├── music-dock-drawer-width.js
+│   │   ├── music-dock-drawer.css
+│   │   ├── music-dock-fluid.js
+│   │   ├── music-dock-icons.js
+│   │   ├── music-dock-palette.js
+│   │   ├── music-dock-panel.css
+│   │   ├── music-dock-queue.js
+│   │   ├── music-dock-stage-settings.js
+│   │   ├── music-dock.css
+│   │   ├── music-dock.js
+│   │   ├── music-fluid-kit.css
+│   │   ├── music-fluid-kit.js
+│   │   ├── music-fluid-marker.js
+│   │   ├── music-fluid-select.js
+│   │   ├── music-fluid-surfaces.css
+│   │   ├── music-playlist-picker.css
+│   │   ├── music-playlist-picker.js
+│   │   └── music-toast.js
+│   ├── music-intro/
+│   │   ├── music-intro.css
+│   │   └── music-intro.js
 │   ├── music-stage/
+│   │   ├── assets/
+│   │   │   ├── coast-rock.js
+│   │   │   └── CREDITS.md
 │   │   ├── modes/
 │   │   │   ├── cadenza-manager.js
+│   │   │   ├── clockwork-manager.js
+│   │   │   ├── clockwork.css
 │   │   │   ├── diorama-camera.js
 │   │   │   ├── diorama-director.js
 │   │   │   ├── diorama-events.js
 │   │   │   ├── diorama-lyrics.js
 │   │   │   ├── diorama-manager.js
 │   │   │   ├── diorama-optics.js
-│   │   │   ├── diorama-stations.js
 │   │   │   ├── diorama-world.js
+│   │   │   ├── fogpane-manager.js
+│   │   │   ├── fogpane.css
 │   │   │   ├── fume-manager.js
+│   │   │   ├── groupchat-manager.js
+│   │   │   ├── groupchat.css
+│   │   │   ├── hanabi-manager.js
+│   │   │   ├── hanabi.css
+│   │   │   ├── impression-manager.js
+│   │   │   ├── impression.css
+│   │   │   ├── inkdraft-figures.js
+│   │   │   ├── inkdraft-manager.js
+│   │   │   ├── inkdraft-pixi.js
+│   │   │   ├── inkdraft.css
+│   │   │   ├── kowloon-alley.js
+│   │   │   ├── kowloon-city.js
+│   │   │   ├── kowloon-layout.js
+│   │   │   ├── kowloon-manager.js
+│   │   │   ├── kowloon-sandbox.js
+│   │   │   ├── kowloon-shared.js
+│   │   │   ├── kowloon-signs.js
+│   │   │   ├── kowloon-skyline.js
+│   │   │   ├── lumiere-manager.js
+│   │   │   ├── lumiere.css
 │   │   │   ├── luminous-manager.js
+│   │   │   ├── mv-atmos.js
+│   │   │   ├── mv-board.js
+│   │   │   ├── mv-director.js
+│   │   │   ├── mv-engine.js
+│   │   │   ├── mv-manager.js
+│   │   │   ├── mv-motifs.js
+│   │   │   ├── mv-plates-3d.js
+│   │   │   ├── mv-plates-corridor.js
+│   │   │   ├── mv-plates-credits.js
+│   │   │   ├── mv-plates-extra.js
+│   │   │   ├── mv-plates-film.js
+│   │   │   ├── mv-plates-form.js
+│   │   │   ├── mv-plates-more.js
+│   │   │   ├── mv-plates-window.js
+│   │   │   ├── mv-plates.js
+│   │   │   ├── mv.css
+│   │   │   ├── orbit-manager.js
+│   │   │   ├── orbit.css
 │   │   │   ├── partita-manager.js
+│   │   │   ├── poster-plates-more.js
+│   │   │   ├── poster-plates.js
+│   │   │   ├── signal-manager.js
+│   │   │   ├── signal.css
 │   │   │   ├── sonnet-manager.js
 │   │   │   ├── sonnet-pixi-core.js
 │   │   │   ├── stage-lyric-decor.js
@@ -1174,26 +1420,72 @@ VCPChat/
 │   │   │   ├── stage-starbloom.js
 │   │   │   ├── tempera-manager.js
 │   │   │   ├── tempera-pixi-core.js
-│   │   │   └── tunnel-manager.js
+│   │   │   ├── tunnel-manager.js
+│   │   │   └── tunnel.css
+│   │   ├── AGENTS.md
+│   │   ├── CLAUDE.md
 │   │   ├── DIORAMA-DIRECTION.md
 │   │   ├── LYRIC-PERFORMANCE-PORT.md
 │   │   ├── music-stage-advanced-modes.js
 │   │   ├── music-stage-config.js
+│   │   ├── music-stage-core-modes.css
+│   │   ├── music-stage-edge.js
 │   │   ├── music-stage-host.js
 │   │   ├── music-stage-modes.js
+│   │   ├── music-stage-pixi-3d.css
 │   │   ├── music-stage-runtime.js
+│   │   ├── music-stage-settings.css
 │   │   ├── music-stage.css
 │   │   └── OPTICAL-PORT.md
+│   ├── music-theme/
+│   │   ├── music-classic-list.js
+│   │   ├── music-motion.js
+│   │   ├── music-prism-skin.css
+│   │   ├── music-prism-skin.js
+│   │   ├── music-prism-tokens.css
+│   │   ├── music-skin.css
+│   │   ├── music-skin.js
+│   │   ├── music-stage-skin.css
+│   │   └── music-tokens.css
+│   ├── AGENTS.md
+│   ├── architecture.json
+│   ├── CLAUDE.md
 │   ├── music-ambient-pixi.js
+│   ├── music-app-hooks.js
+│   ├── music-channels.js
+│   ├── music-desktop-lyrics.js
+│   ├── music-device-sound.js
+│   ├── music-dupes.js
 │   ├── music-effects.js
+│   ├── music-eq-presets.js
+│   ├── music-error-text.js
+│   ├── music-folders.js
+│   ├── music-goto.js
+│   ├── music-likes.js
+│   ├── music-lyrics-ai.js
 │   ├── music-lyrics.js
+│   ├── music-m3u.js
+│   ├── music-menu-order.js
+│   ├── music-modal-focus.js
 │   ├── music-output.js
 │   ├── music-player.js
+│   ├── music-queue-undo.js
+│   ├── music-radio.js
 │   ├── music-sidebar.js
+│   ├── music-sleep.js
+│   ├── music-smart.js
+│   ├── music-spectrum.js
+│   ├── music-stats-view.css
+│   ├── music-stats-view.js
+│   ├── music-stats.js
+│   ├── music-track-file.js
+│   ├── music-track-order.js
 │   ├── music-ui.js
 │   ├── music-utils.js
 │   ├── music-visualizer.js
 │   ├── music-webdav.js
+│   ├── music-window-title.js
+│   ├── music-window-visibility.js
 │   ├── music.css
 │   ├── music.html
 │   ├── music.js
@@ -1239,6 +1531,7 @@ VCPChat/
 │   │   ├── localStt.js
 │   │   ├── loom.js
 │   │   ├── memo.js
+│   │   ├── mijia.js
 │   │   ├── modelTrajectory.js
 │   │   ├── music.js
 │   │   ├── notes.js
@@ -1270,6 +1563,8 @@ VCPChat/
 │   ├── loom-page.js
 │   ├── loom.js
 │   ├── README.md
+│   ├── scholar.js
+│   ├── topic-library.js
 │   ├── utility.js
 │   └── voice-input-capture.js
 ├── ProjectForgemodules/
@@ -1336,7 +1631,9 @@ VCPChat/
 │   │   │   ├── gapless.rs
 │   │   │   ├── mod.rs
 │   │   │   ├── spectrum.rs
-│   │   │   └── state.rs
+│   │   │   ├── state.rs
+│   │   │   ├── stream_decode.rs
+│   │   │   └── track_buffer.rs
 │   │   ├── processor/
 │   │   │   ├── adapters/
 │   │   │   │   ├── convolver/
@@ -1399,6 +1696,7 @@ VCPChat/
 │   │   ├── decoder.rs
 │   │   ├── lib.rs
 │   │   ├── main.rs
+│   │   ├── mp4_gapless.rs
 │   │   ├── runtime.rs
 │   │   ├── server.rs
 │   │   ├── settings.rs
@@ -1418,6 +1716,7 @@ VCPChat/
 │   │   ├── main.rs
 │   │   ├── protocol.rs
 │   │   ├── search.rs
+│   │   ├── startup.rs
 │   │   ├── storage.rs
 │   │   ├── sync.rs
 │   │   ├── sync_wire.rs
@@ -1444,12 +1743,35 @@ VCPChat/
 │   │   │   ├── python.rs
 │   │   │   ├── rust_lang.rs
 │   │   │   └── types.rs
+│   │   ├── commit_coordinator.rs
+│   │   ├── commit_journal.rs
 │   │   ├── component.rs
+│   │   ├── edit.rs
+│   │   ├── edit_pipeline.rs
+│   │   ├── edit_service.rs
+│   │   ├── edit_tickets.rs
+│   │   ├── elision.rs
+│   │   ├── file_commit.rs
+│   │   ├── file_replace.rs
+│   │   ├── file_service.rs
 │   │   ├── geo.rs
 │   │   ├── lang.rs
+│   │   ├── line_diff.rs
 │   │   ├── main.rs
+│   │   ├── project_path.rs
 │   │   ├── scan.rs
-│   │   └── symbols.rs
+│   │   ├── service.rs
+│   │   ├── service_config.rs
+│   │   ├── sfc.rs
+│   │   ├── storage.rs
+│   │   ├── storage_schema.sql
+│   │   ├── symbol_address.rs
+│   │   ├── symbols.rs
+│   │   ├── text_snapshot.rs
+│   │   ├── todo_refs.rs
+│   │   ├── transport.rs
+│   │   ├── validation.rs
+│   │   └── validation_process.rs
 │   ├── bench.js
 │   ├── build-runtime.js
 │   └── Cargo.toml
@@ -1518,6 +1840,7 @@ VCPChat/
 │   ├── scriptorium-svg-assets.js
 │   ├── scriptorium-table-view.css
 │   ├── scriptorium-table-view.js
+│   ├── scriptorium-text-fragment.js
 │   ├── scriptorium-text-view.js
 │   ├── scriptorium-visibility.js
 │   ├── scriptorium-web-page.js
@@ -1543,6 +1866,9 @@ VCPChat/
 │   ├── README.md
 │   └── test_sovits_api.py
 ├── styles/
+│   ├── components/
+│   │   ├── text-zoom-modal.css
+│   │   └── topic-marker-modal.css
 │   ├── setting/
 │   │   ├── settings-model-select.css
 │   │   ├── settings-regex.css
@@ -1568,6 +1894,7 @@ VCPChat/
 │   │   ├── themes赤与白昼.css
 │   │   ├── themes酸性玄武.css
 │   │   ├── themes雪境晨昏.css
+│   │   ├── themes雷奥奈达.css
 │   │   ├── themes霓虹咖啡.css
 │   │   ├── themes静谧森岭.css
 │   │   ├── themes黑曜与星火.css
@@ -1652,6 +1979,11 @@ VCPChat/
 │   ├── themes-module.css
 │   ├── themes.html
 │   └── themes.js
+├── TopicLibrarymodules/
+│   ├── calendar.js
+│   ├── index.html
+│   ├── library.css
+│   └── library.js
 ├── Translatormodules/
 │   ├── translator.css
 │   ├── translator.html
@@ -1659,6 +1991,7 @@ VCPChat/
 ├── VchatManager/
 │   ├── consistency-checker.js
 │   ├── CONSISTENCY_CHECK_README.md
+│   ├── fc-edit.cjs
 │   ├── FEATURE_SUMMARY.md
 │   ├── index.html
 │   ├── main.js
@@ -1724,6 +2057,22 @@ VCPChat/
 │   │   │   ├── LoomSkillService.js
 │   │   │   ├── plugin-manifest.json
 │   │   │   └── README.md
+│   │   ├── MacPowerShell/
+│   │   │   ├── gui/
+│   │   │   │   ├── PowerShellViewer.css
+│   │   │   │   ├── PowerShellViewer.html
+│   │   │   │   ├── PowerShellViewer.js
+│   │   │   │   └── preload.js
+│   │   │   ├── AdminConfirm.py
+│   │   │   ├── command-output-parser.js
+│   │   │   ├── commandCapture.js
+│   │   │   ├── commandRunStore.js
+│   │   │   ├── MacPowerShell.js
+│   │   │   ├── nativeHelperPath.js
+│   │   │   ├── plugin-manifest.json
+│   │   │   ├── terminalOutputSanitizer.js
+│   │   │   ├── test_interactive_sequence.js
+│   │   │   └── test_security_check.js
 │   │   ├── MediaShot/
 │   │   │   ├── media_shot.py
 │   │   │   ├── plugin-manifest.json
@@ -1748,15 +2097,33 @@ VCPChat/
 │   │   │   ├── command-output-parser.js
 │   │   │   ├── commandCapture.js
 │   │   │   ├── commandRunStore.js
+│   │   │   ├── commandSecurityCheck.js
 │   │   │   ├── nativeHelperPath.js
 │   │   │   ├── plugin-manifest.json
 │   │   │   ├── PowerShellExecutor.js
+│   │   │   ├── secretRedactor.js
 │   │   │   ├── terminalOutputSanitizer.js
+│   │   │   ├── test_approval_order.js
+│   │   │   ├── test_ast_idle.js
+│   │   │   ├── test_egress_refresh.js
 │   │   │   ├── test_interactive_sequence.js
 │   │   │   └── test_security_check.js
 │   │   ├── ProjectForge/
+│   │   │   ├── mcpbridge/
+│   │   │   │   ├── bridge.cjs
+│   │   │   │   ├── bridge.test.cjs
+│   │   │   │   ├── config.example.json
+│   │   │   │   ├── MCPPrompt.md
+│   │   │   │   ├── package-lock.json
+│   │   │   │   ├── package.json
+│   │   │   │   ├── README.md
+│   │   │   │   ├── search.cjs
+│   │   │   │   ├── search.test.cjs
+│   │   │   │   ├── server.cjs
+│   │   │   │   ├── tools.cjs
+│   │   │   │   └── topic.cjs
 │   │   │   ├── args.js
-│   │   │   ├── engine.js
+│   │   │   ├── bashRunner.js
 │   │   │   ├── evalProcess.js
 │   │   │   ├── evalRust.js
 │   │   │   ├── evalSymbol.js
@@ -1766,13 +2133,24 @@ VCPChat/
 │   │   │   ├── gui-revert-file.js
 │   │   │   ├── indexerClient.js
 │   │   │   ├── linkGraph.js
+│   │   │   ├── nativeEdit.js
+│   │   │   ├── nativeFiles.js
+│   │   │   ├── nativeService.js
 │   │   │   ├── plugin-manifest.json
 │   │   │   ├── ProjectForgeService.js
+│   │   │   ├── queryPool.cjs
+│   │   │   ├── queryPrimitives.js
+│   │   │   ├── queryRunner.js
+│   │   │   ├── queryTruncation.cjs
+│   │   │   ├── queryWorker.cjs
+│   │   │   ├── references.js
 │   │   │   ├── resolvers.js
-│   │   │   ├── store.js
+│   │   │   ├── rustStore.js
+│   │   │   ├── serviceClient.js
 │   │   │   ├── symbolResolver.js
-│   │   │   ├── tickets.js
-│   │   │   └── workspace.js
+│   │   │   ├── validationWorker.cjs
+│   │   │   ├── workspace.js
+│   │   │   └── writeImpact.js
 │   │   ├── PromptSponsor/
 │   │   │   ├── .env.example
 │   │   │   ├── plugin-manifest.json
@@ -1798,6 +2176,9 @@ VCPChat/
 │   │   │   ├── ShellOutputPipeline.js
 │   │   │   ├── ShellThemeBridge.js
 │   │   │   └── terminalKeyParser.js
+│   │   ├── ScholarController/
+│   │   │   ├── plugin-manifest.json
+│   │   │   └── ScholarControllerService.js
 │   │   ├── ScreenPilot/
 │   │   │   ├── screenpilot_core/
 │   │   │   │   ├── __init__.py
@@ -1851,9 +2232,17 @@ VCPChat/
 │   │   │   ├── run_alarm.py
 │   │   │   └── set_alarm.py
 │   │   ├── VCPEverything/
+│   │   │   ├── .env.example
+│   │   │   ├── local-search-controller-linux.js
+│   │   │   ├── local-search-controller-win.js
 │   │   │   ├── local-search-controller.js
 │   │   │   ├── plugin-manifest.json
 │   │   │   └── readme.md
+│   │   ├── VCPLeonidaMotion/
+│   │   │   ├── plugin-manifest.json
+│   │   │   ├── plugin.css
+│   │   │   ├── plugin.js
+│   │   │   └── README.md
 │   │   ├── VCPMobileSync/
 │   │   │   ├── config/
 │   │   │   │   └── defaults.js
@@ -1874,6 +2263,8 @@ VCPChat/
 │   │   │   │   ├── version_handshake_contract.json
 │   │   │   │   └── wire_error_contract.json
 │   │   │   ├── sync/
+│   │   │   │   ├── archiveFence.js
+│   │   │   │   ├── archiveGuard.js
 │   │   │   │   ├── canonical.js
 │   │   │   │   ├── central.js
 │   │   │   │   ├── diff.js
@@ -2045,5 +2436,5 @@ VCPChat/
   `.astro`, `.cache`, `.docusaurus`, `.git`, `.gradle`, `.hg`, `.hypothesis`, `.idea`, `.ipynb_checkpoints`, `.m2`, `.mypy_cache`, `.next`, `.nox`, `.nuxt`, `.output`, `.parcel-cache`, `.pnpm-store`, `.pyre`, `.pytest_cache`, `.ruff_cache`, `.svelte-kit`, `.svn`, `.temp`, `.tmp`, `.tox`, `.turbo`, `.venv`, `.virtualenv`, `.vite`, `.vs`, `.vscode`, `.webpack`, `.yarn`, `__pycache__`, `__tests__`, `appdata`, `arm64`, `artifacts`, `bin`, `bower_components`, `build`, `carthage`, `checkpoints`, `coverage`, `data_cache`, `debug`, `dist`, `doc`, `docs`, `documentation`, `env`, `example`, `examples`, `htmlcov`, `indexeddb`, `jspm_packages`, `local_storage`, `logs`, `models`, `node_modules`, `obj`, `out`, `output`, `packages`, `pip-wheel-metadata`, `pkg`, `pods`, `pretrained_models`, `project_structure.md`, `python_embedded`, `python_embeded`, `release`, `reports`, `screenshots`, `scripts`, `sessions`, `site-packages`, `storybook-static`, `target`, `temp`, `test`, `test-results`, `tests`, `tmp`, `user_data`, `userdata`, `vendor`, `venv`, `wheelhouse`, `x64`, `x86`, `开发文档`
 - **默认通配符排除**：
   `cmake-build-*`, `*.egg-info`, `*.dist-info`, `*.tmp`, `.DS_Store`, `Thumbs.db`, `desktop.ini`, `*.pyc`, `*.pyo`, `*.pyd`, `*.o`, `*.obj`, `*.class`, `*.tsbuildinfo`, `*.log`, `*.tmp`, `*.temp`, `*.swp`, `*.swo`, `*.bak`, `*~`, `*.suo`, `*.user`, `scripts`, `开发文档`, `doc`, `docs`, `documentation`, `test`, `tests`, `__tests__`, `example`, `examples`, `artifacts`, `screenshots`, `test-results`, `reports`, `models`, `checkpoints`, `pretrained_models`, `site-packages`, `python_embedded`, `python_embeded`, `PROJECT_STRUCTURE.md`
-- **.gitignore 生效规则**：共 58 条规则已并入跳过逻辑
+- **.gitignore 生效规则**：共 59 条规则已并入跳过逻辑
 </details>

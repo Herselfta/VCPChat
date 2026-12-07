@@ -1,10 +1,19 @@
 // modules/renderer/contentProcessor.js
 import * as cssTree from '../../node_modules/css-tree/dist/csstree.esm.js';
 import { replaceMarkdownCodeDomains } from './markdownCodeDomainScanner.js';
+import { createMathRenderer } from './mathRenderer.js';
+import { replaceInlineDollarMath } from './inlineDollarMath.js';
+import { linkProseUrls } from './proseLinks.js';
+import {
+    scopeRootAwareSelector,
+    hasExplicitThemeSelectors,
+    buildLightThemeOverrides,
+} from './htmlThemeAdapter.js';
 
 /** Creates one rendered-content interaction owner for one MessageRenderer instance. */
 export function createContentProcessor() {
 let mainRefs = {};
+let mathRenderer = createMathRenderer();
 
 function scheduleOwnedTimeout(owner, callback, delay) {
     if (!owner) return setTimeout(callback, delay);
@@ -32,6 +41,8 @@ function clearOwnedTimeouts(owner) {
  * @param {object} refs - References to main modules and utilities.
  */
 function initializeContentProcessor(refs) {
+    mathRenderer.dispose();
+    mathRenderer = createMathRenderer();
     mainRefs = refs;
 }
 
@@ -188,21 +199,6 @@ function ensureNewlineAfterCodeBlock(text) {
     return text.replace(/^([ \t]{0,3}(?:`{3,}|~{3,})[^\S\r\n]*\w*)[^\S\r\n]+(\S.*)$/gm, '$1\n$2');
 }
 
-/**
- * Ensures that a tilde (~) is followed by a space, to prevent accidental strikethrough.
- * It avoids doing this for tildes inside URLs or file paths.
- * @param {string} text The input string.
- * @returns {string} The processed string with spaces after tildes where they were missing.
- */
-function ensureSpaceAfterTilde(text) {
-    if (typeof text !== 'string') return text;
-    // Replace a single tilde `~` with `~ ` to prevent it from being interpreted as a strikethrough marker.
-    // This should not affect tildes in URLs (e.g., `.../~user/`), home paths (`~/file`), or common code operators (`~=`, `~=`).
-    // The previous rule excluded tildes preceded by ASCII word chars, so the closing marker in `~text~`
-    // remained untouched (`~ text~`) and marked could still treat the pair as strikethrough in the main chat.
-    // Keep only the URL/path/operator exclusions and protect both the opening and closing single tilde.
-    return text.replace(/(^|[^/\\=~])~(?![\s~=/])/g, '$1~ ');
-}
 
 /**
  * Removes leading whitespace from lines starting with ``` (code block markers).
@@ -452,26 +448,16 @@ function highlightAllPatternsInMessage(messageElement) {
     const NodeFilterRef = ownerWindow?.NodeFilter;
     if (!ownerDocument || !NodeFilterRef) return;
 
+    const excluded = 'pre, code, style, script, textarea, noscript, button, svg, math, .katex, .katex-display, .mermaid, .mermaid-placeholder, .mermaid-viewer, .highlighted-tag, .highlighted-alert-tag, .highlighted-quote';
+    if (messageElement.closest(excluded)) return;
+    // SHOW_TEXT alone cannot prune element subtrees: it still visits every
+    // KaTeX text node before rejecting it. Reject the formula root instead.
     const walker = ownerDocument.createTreeWalker(
         messageElement,
-        NodeFilterRef.SHOW_TEXT,
-        (node) => {
-            let parent = node.parentElement;
-            while (parent && parent !== messageElement) {
-                // 只跳过不应改写的技术内容和已高亮节点；不要跳过 STRONG/B。
-                // 这样 Markdown 先完成加粗后，引号高亮仍可进入加粗文本内部执行。
-                // 按钮里是界面文字（如工具行的单行摘要），插入的高亮会打破它的单行省略。
-                if (['PRE', 'CODE', 'STYLE', 'SCRIPT', 'BUTTON'].includes(parent.tagName) ||
-                    parent.classList.contains('highlighted-tag') ||
-                    parent.classList.contains('highlighted-alert-tag') ||
-                    parent.classList.contains('highlighted-quote')) {
-                    return NodeFilterRef.FILTER_REJECT;
-                }
-                parent = parent.parentElement;
-            }
-            return NodeFilterRef.FILTER_ACCEPT;
-        },
-        false
+        NodeFilterRef.SHOW_ELEMENT | NodeFilterRef.SHOW_TEXT,
+        node => node.nodeType === 1
+            ? (node.matches(excluded) ? NodeFilterRef.FILTER_REJECT : NodeFilterRef.FILTER_SKIP)
+            : NodeFilterRef.FILTER_ACCEPT
     );
 
     const nodesToProcess = [];
@@ -805,6 +791,7 @@ function setupHtmlPreview(preElement, htmlContent) {
     const frameId = `vcp-frame-${Math.random().toString(36).substr(2, 9)}`;
 
     const destroyPreview = () => {
+        clearOwnedTimeouts(preElement);
         if (messageHandler) {
             ownerWindow.removeEventListener('message', messageHandler);
             messageHandler = null;
@@ -918,9 +905,12 @@ function setupHtmlPreview(preElement, htmlContent) {
                 container.appendChild(previewFrame);
             }
 
-            // 🟢 延迟隐藏代码块，确保iframe先显示
+            // Only the opening that scheduled this callback may hide the source.
+            const openedFrame = previewFrame;
             scheduleOwnedTimeout(preElement, () => {
-                preElement.style.display = 'none';
+                if (previewFrame === openedFrame && container.classList.contains('preview-mode')) {
+                    preElement.style.display = 'none';
+                }
             }, 50);
 
         } else {
@@ -1168,49 +1158,24 @@ function showErrorNotification(message) {
     }, 3000);
 }
 
-function looksLikeSafeSingleDollarMath(content) {
-    const trimmedContent = (content || '').trim();
-    if (!trimmedContent) return false;
-
-    const hasExplicitMathSignal = /\\|[\^_=+\-*/<>]|[A-Za-z]\s*\(|\b(?:lim|sum|int|frac|sqrt|text|mathrm|mathbf|alpha|beta|gamma|theta|lambda|mu|sigma|pi|infty)\b/i.test(trimmedContent);
-    const isSimpleNumericMath = /^[+-]?(?:\d+(?:[.,]\d+)*|\.\d+)(?:\s*(?:%|\\%|‰|°))?$/.test(trimmedContent);
-    const isSimpleIdentifierMath = /^[A-Za-z_][A-Za-z0-9_]*$/.test(trimmedContent);
-
-    // 数字开头的候选仍需严格检查，避免把价格与价格单位误当作公式。
-    // 此函数只处理单个 DOM 文本节点，不会跨 HTML 元素配对美元符号。
-    if (/^\d/.test(trimmedContent) && !hasExplicitMathSignal && !isSimpleNumericMath) return false;
-
-    // 路径、模板表达式与 Markdown 表格跨列候选继续排除。
-    // 闭合的 `$x$`、`$n$`、`$abc$` 是标准行内数学；不闭合的 `$PATH` 不会匹配。
-    if (trimmedContent.startsWith('/')) return false;
-    if (trimmedContent.startsWith('{') && trimmedContent.endsWith('}')) return false;
-    if (trimmedContent.includes('|')) return false;
-
-    return hasExplicitMathSignal || isSimpleNumericMath || isSimpleIdentifierMath;
-}
-
 function normalizeSafeSingleDollarMathInTextNodes(root) {
     if (!root) return;
     const ownerDocument = root.ownerDocument;
     const NodeFilterRef = ownerDocument?.defaultView?.NodeFilter;
     if (!ownerDocument || !NodeFilterRef) return;
 
+    const excluded = 'pre, code, script, style, textarea, noscript, .katex, .katex-display, .mermaid, .mermaid-placeholder';
+    if (root.closest(excluded)) return;
     const walker = ownerDocument.createTreeWalker(
         root,
-        NodeFilterRef.SHOW_TEXT,
-        (node) => {
-            const parent = node.parentElement;
-            if (!parent) return NodeFilter.FILTER_REJECT;
-
-            if (parent.closest('pre, code, script, style, textarea, .katex')) {
-                return NodeFilterRef.FILTER_REJECT;
+        NodeFilterRef.SHOW_ELEMENT | NodeFilterRef.SHOW_TEXT,
+        node => {
+            if (node.nodeType === 1) {
+                return node.matches(excluded) ? NodeFilterRef.FILTER_REJECT : NodeFilterRef.FILTER_SKIP;
             }
-
-            return node.nodeValue && node.nodeValue.includes('$')
-                ? NodeFilterRef.FILTER_ACCEPT
-                : NodeFilterRef.FILTER_REJECT;
-        },
-        false
+            return node.nodeValue?.includes('$')
+                ? NodeFilterRef.FILTER_ACCEPT : NodeFilterRef.FILTER_REJECT;
+        }
     );
 
     const nodes = [];
@@ -1219,12 +1184,9 @@ function normalizeSafeSingleDollarMathInTextNodes(root) {
         nodes.push(node);
     }
 
-    nodes.forEach((textNode) => {
-        textNode.nodeValue = textNode.nodeValue.replace(/(^|[^\w\\$])\$([^\$\n]{1,1200}?)\$(?![\w])/g, (match, prefix, content) => {
-            if (!looksLikeSafeSingleDollarMath(content)) return match;
-            return `${prefix}\\(${content.trim()}\\)`;
-        });
-    });
+    for (const textNode of nodes) {
+        textNode.nodeValue = replaceInlineDollarMath(textNode.nodeValue, body => `\\(${body}\\)`);
+    }
 }
 
 /**
@@ -1233,27 +1195,24 @@ function normalizeSafeSingleDollarMathInTextNodes(root) {
  * that do not depend on a fully stable DOM tree from complex innerHTML.
  * @param {HTMLElement} contentDiv The message content element.
  */
-function processRenderedContent(contentDiv, settings = {}) {
+async function processRenderedContentAsync(contentDiv, settings = {}, options = {}) {
+    if (!contentDiv || contentDiv.querySelector(':scope > .vcp-context-checkpoint')) return;
+    const isValid = options.isValid || (() => contentDiv.isConnected);
+    if (!isValid()) return;
+    normalizeSafeSingleDollarMathInTextNodes(contentDiv);
+    await mathRenderer.processAsync(contentDiv, { isValid });
+    if (!isValid()) return;
+    processRenderedContent(contentDiv, settings, { skipMath: true });
+}
+
+function processRenderedContent(contentDiv, settings = {}, { skipMath = false } = {}) {
     if (!contentDiv || contentDiv.querySelector(':scope > .vcp-context-checkpoint')) return;
     const ownerWindow = contentDiv.ownerDocument?.defaultView;
 
-    // 将经严格判定的单美元公式转换为 \(...\)；普通价格保持原始 `$` 文本。
-    normalizeSafeSingleDollarMathInTextNodes(contentDiv);
-
-    // KaTeX rendering
-    if (ownerWindow?.renderMathInElement) {
-        ownerWindow.renderMathInElement(contentDiv, {
-            delimiters: [
-                {left: "$$", right: "$$", display: true},
-                // 不在此处注册宽松的 `$...$`：否则两个价格会绕过上面的安全判断被强制配对。
-                // 合法单美元公式已经由预解析保护器或 DOM 文本节点规范器转换为 \(...\)。
-                {left: "\\(", right: "\\)", display: false},
-                {left: "\\[", right: "\\]", display: true}
-            ],
-            ignoredTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'],
-            ignoredClasses: ['mermaid', 'mermaid-placeholder'],
-            throwOnError: false
-        });
+    if (!skipMath) {
+        // 安全单美元规范化仍先于公式排版；普通价格保持原样。
+        normalizeSafeSingleDollarMathInTextNodes(contentDiv);
+        mathRenderer.processSync(contentDiv);
     }
 
     // Special block formatting (VCP/Diary)
@@ -1261,6 +1220,9 @@ function processRenderedContent(contentDiv, settings = {}) {
 
     // 为超过 4 行的普通代码块添加复制按钮；HTML 预览块会与播放/返回按钮共用右上角工具栏
     setupCodeCopyButtons(contentDiv);
+
+    // AI 直接写的 HTML 不经过 Markdown 的裸链接规则，正文里的网址在这里补成链接
+    linkProseUrls(contentDiv);
 
     // Process interactive buttons, passing settings
     processInteractiveButtons(contentDiv, settings);
@@ -1298,17 +1260,21 @@ function escapeCssIdentifier(value) {
 
 function scopeSelector(selector, scopeId) {
     const scopeSelectorText = `#${escapeCssIdentifier(scopeId)}`;
-    const normalized = selector.trim();
-    if (!normalized) throw new SyntaxError('Empty selector is not allowed');
+    return scopeRootAwareSelector(selector, scopeSelectorText);
+}
 
-    // assistant HTML 中的 document 根选择器应映射到消息根，而不是成为其后代。
-    // 根标记后可能直接跟组合符、class、id、属性或伪类，不能只处理空白边界。
-    const rootSelectorRegex = /^(?::root|html|body)(?=$|[\s>+~.#[:])/i;
-    if (rootSelectorRegex.test(normalized)) {
-        return normalized.replace(rootSelectorRegex, scopeSelectorText);
-    }
-    if (/^::?[\w-]+$/.test(normalized)) return `${scopeSelectorText}${normalized}`;
-    return `${scopeSelectorText} ${normalized}`;
+function collectRuleDeclarations(ruleNode) {
+    const declarations = [];
+    if (!ruleNode?.block?.children) return declarations;
+    ruleNode.block.children.forEach((child) => {
+        if (child?.type !== 'Declaration') return;
+        declarations.push({
+            property: child.property,
+            value: cssTree.generate(child.value),
+            important: Boolean(child.important),
+        });
+    });
+    return declarations;
 }
 
 function scopeCss(cssString, scopeId) {
@@ -1334,11 +1300,14 @@ function scopeCss(cssString, scopeId) {
         });
         if (forbiddenReason) throw new SyntaxError(forbiddenReason);
 
+        const explicitTheme = hasExplicitThemeSelectors(ast, cssTree);
+        const ruleSnapshots = [];
+
         // css-tree 会递归访问 @media/@supports/@container/@layer 内的 Rule。
         // keyframes 内的 from/to/百分比步骤不是 DOM 选择器，必须保持原样。
         cssTree.walk(ast, {
             visit: 'Rule',
-            enter(node) {
+            enter(node, _item, list) {
                 const ownerAtRule = this.atrule;
                 if (ownerAtRule && /(?:^|-)keyframes$/i.test(ownerAtRule.name || '')) return;
                 if (!node.prelude || node.prelude.type !== 'SelectorList') {
@@ -1353,8 +1322,28 @@ function scopeCss(cssString, scopeId) {
                     context: 'selectorList',
                     positions: false
                 });
+
+                if (!explicitTheme && list) {
+                    ruleSnapshots.push({
+                        parentList: list,
+                        scopedSelectors,
+                        declarations: collectRuleDeclarations(node),
+                    });
+                }
             }
         });
+
+        if (!explicitTheme && ruleSnapshots.length > 0) {
+            const overrides = buildLightThemeOverrides(ruleSnapshots);
+            for (const override of overrides) {
+                const ruleAst = cssTree.parse(override.cssText, {
+                    context: 'rule',
+                    positions: false,
+                    parseCustomProperty: true,
+                });
+                override.parentList.appendData(ruleAst);
+            }
+        }
 
         const generated = cssTree.generate(ast);
         // 二次解析保证生成结果完整，避免不完整流式 CSS 被部分注入。
@@ -1385,8 +1374,7 @@ function applyContentProcessors(text) {
     return processedText
         // ensureNewlineAfterCodeBlock
         .replace(/^([ \t]{0,3}(?:`{3,}|~{3,})[^\S\r\n]*\w*)[^\S\r\n]+(\S.*)$/gm, '$1\n$2')
-        // ensureSpaceAfterTilde
-        .replace(/(^|[^/\\=~])~(?![\s~=/])/g, '$1~ ')
+
         // removeSpeakerTags - Simplified regex to remove all occurrences at the start
         .replace(/^(\[(?:(?!\]:\s).)*的发言\]:\s*)+/g, '')
         // ensureSeparatorBetweenImgAndCode
@@ -1505,7 +1493,7 @@ function cleanupPreviewsInContent(contentDiv) {
 const contentProcessor = Object.freeze({
     initializeContentProcessor,
     ensureNewlineAfterCodeBlock,
-    ensureSpaceAfterTilde,
+
     removeIndentationFromCodeBlockMarkers,
     removeSpeakerTags,
     ensureSeparatorBetweenImgAndCode,
@@ -1513,6 +1501,8 @@ const contentProcessor = Object.freeze({
     deIndentMisinterpretedCodeBlocks,
     processAllPreBlocksInContentDiv,
     processRenderedContent,
+    processRenderedContentAsync,
+    getMathRenderStats: () => mathRenderer.getStats(),
     processInteractiveButtons,
     handleAIButtonClick,
     highlightAllPatternsInMessage, // Export the new async highlighter
@@ -1523,6 +1513,7 @@ const contentProcessor = Object.freeze({
     processStartEndMarkers,
     cleanupPreviewsInContent,
     dispose() {
+        mathRenderer.dispose();
         if (mainRefs.chatMessagesDiv) cleanupPreviewsInContent(mainRefs.chatMessagesDiv);
         mainRefs = {};
     },

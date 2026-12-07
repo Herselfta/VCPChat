@@ -1,6 +1,9 @@
+import { reconcileEditedAssistantSegments } from '../chat/hostedToolHistory.js';
+import { identifyToolCard, removeToolCard, toolCardRevision } from './toolCardHistoryEdit.js';
 // modules/renderer/messageContextMenu.js
 import { effectiveContextHistory, isContextCheckpoint } from '../chat/contextCompactionState.js';
-import { assembleRequestMessages } from '../chat/chatContextPipeline.js';
+import { assertContextWithinLimit } from '../chat/contextCompactionService.js';
+import { assembleRequestMessages, joinAgentTopicHistoryPath } from '../chat/chatContextPipeline.js';
 
 /** Creates one context-menu state owner for one MessageRenderer instance. */
 export function createMessageContextMenu() {
@@ -197,6 +200,58 @@ function showContextMenu(event, messageItem, message) {
         }
     }
 
+    const createDeleteToolCardOption = (toolCard) => {
+        if (!toolCard) return null;
+        const { hashToolCard, isMessageActive, updateMessageContent } = contextMenuDependencies;
+        const { historyMutationAuthority } = mainRefs;
+        const itemId = currentSelectedItemVal?.id;
+        const itemType = currentSelectedItemVal?.type;
+        const topicId = currentTopicIdVal;
+        const revision = toolCardRevision(message);
+        const scopeIsCurrent = () => {
+            const active = mainRefs.currentSelectedItemRef?.get();
+            return active?.id === itemId && active?.type === itemType && mainRefs.currentTopicIdRef?.get() === topicId;
+        };
+        const isEditable = () => scopeIsCurrent() && messageItem.isConnected
+            && !['streaming', 'thinking', 'message-item-editing'].some(state => messageItem.classList.contains(state))
+            && !isMessageActive?.(message.id);
+        const displayIsCurrent = () => toolCardRevision(messageItem._vcpMessageModel) === revision;
+        const result = toolCard.kind === 'result';
+        const option = ownerDocument.createElement('div');
+        option.classList.add('context-menu-item', 'danger-item');
+        option.innerHTML = `<i class="fas fa-eraser" aria-hidden="true"></i> ${result ? '仅删结果' : '仅删工具'}`;
+        option.title = result ? '仅删除此工具结果（保留工具调用及其他结果）' : '仅删除此工具调用（保留工具结果；不会撤销工具已执行的操作）';
+        option.addEventListener('click', async () => {
+            closeContextMenu();
+            try {
+                if (!itemId || !topicId || !historyMutationAuthority || !hashToolCard || !updateMessageContent) {
+                    throw new Error('当前会话不支持工具卡删除');
+                }
+                if (!isEditable() || !displayIsCurrent()) throw new Error('消息已变化，请重新打开菜单');
+                const commit = await historyMutationAuthority.mutate({ itemId, itemType, topicId, category: 'tool-card-delete' }, history => {
+                    const index = history.findIndex(entry => entry?.id === message.id);
+                    if (!isEditable() || index < 0 || toolCardRevision(history[index]) !== revision) {
+                        throw new Error('消息已变化，请重新打开菜单');
+                    }
+                    const replacement = removeToolCard(history[index], toolCard, hashToolCard);
+                    if (!replacement) throw new Error('无法唯一定位这张卡片，未删除任何内容');
+                    const next = history.slice();
+                    next[index] = { ...replacement, updatedAt: Date.now() };
+                    return next;
+                });
+                if (!scopeIsCurrent()) return;
+                const saved = commit.history.find(entry => entry?.id === message.id);
+                mainRefs.currentChatHistoryRef.set([...commit.history]);
+                if (saved && messageItem.isConnected) messageItem._vcpMessageModel = saved;
+                if (saved) updateMessageContent(message.id, saved.content);
+                uiHelper?.showToastNotification?.(result ? '已删除此工具结果' : '已删除此工具调用', 'success');
+            } catch (error) {
+                uiHelper?.showToastNotification?.(error.message, 'warning');
+            }
+        });
+        return option;
+    };
+
     // For non-thinking/non-streaming messages (including errors and completed messages)
     if (!isThinkingOrStreaming) {
         const isEditing = messageItem.classList.contains('message-item-editing');
@@ -217,10 +272,16 @@ function showContextMenu(event, messageItem, message) {
             const compactOption = ownerDocument.createElement('div');
             compactOption.className = 'context-menu-item';
             compactOption.innerHTML = '<i class="fas fa-compress-alt" aria-hidden="true"></i> 压缩前文';
-            compactOption.title = '压缩当前话题整个有效上下文，与右键气泡位置无关';
+            compactOption.title = '压缩截至本楼层（含本条）的前文，在本楼层后插入压缩点，后续消息保持不变';
             compactOption.onclick = async () => {
                 closeContextMenu();
-                try { await contextMenuDependencies.compactContext(); }
+                try {
+                    if (!message.id) throw new Error('该楼层缺少消息标识，无法定位压缩点');
+                    await contextMenuDependencies.compactContext({
+                        scope: { itemId: currentSelectedItemVal.id, itemType: currentSelectedItemVal.type, topicId: currentTopicIdVal },
+                        throughMessageId: message.id,
+                    });
+                }
                 catch (error) {
                     uiHelper.showToastNotification(`压缩失败：${error.message}`, 'error');
                     if (error.compactionDiagnostic && typeof electronAPI?.openTextInNewWindow === 'function') {
@@ -251,7 +312,7 @@ function showContextMenu(event, messageItem, message) {
                 const contentClone = contentDiv.cloneNode(true);
                 // 移除不应参与复制的渲染辅助节点，避免把附件删除按钮的 × 一起复制进去
                 contentClone.querySelectorAll(
-                    '.vcp-tool-use-bubble, .vcp-tool-result-bubble, .vcp-tool-call-summary-bubble, .vcp-flowlock-bubble, .vcp-role-divider, .vcp-thought-chain-bubble, .message-attachments, .message-attachment-remove-btn, style, script'
+                    '.vcp-tool-use-bubble, .vcp-tool-result-bubble, .vcp-tool-call-summary-bubble, .vcp-flowlock-bubble, .vcp-role-divider, .vcp-thought-chain-bubble, .message-attachments, .message-attachment-remove-btn, .message-attachment-eye-btn, .message-attachment-hidden-badge, style, script'
                 ).forEach(el => el.remove());
                 // 修复：清理多余的空行，确保最多只有一个空行
                 textToCopy = contentClone.innerText.replace(/\n{3,}/g, '\n\n').trim();
@@ -271,6 +332,16 @@ function showContextMenu(event, messageItem, message) {
             closeContextMenu();
         };
         menu.appendChild(copyOption);
+        const ownerCommands = ownerWindow?.VCPContributions?.commands;
+        for (const command of ownerCommands?.list(entry => entry.id.startsWith('message-menu.') && entry.label) || []) {
+            const option = ownerDocument.createElement('div');
+            option.classList.add('context-menu-item');
+            const icon = ownerDocument.createElement('i');
+            icon.className = /^[\w -]+$/.test(command.icon || '') ? command.icon : 'fas fa-puzzle-piece';
+            option.append(icon, ` ${command.label}`);
+            option.onclick = () => { closeContextMenu(); command.handler({ message, messageItem }); };
+            menu.appendChild(option);
+        }
 
         if (isEditing && textarea) {
             const cutOption = ownerDocument.createElement('div');
@@ -473,7 +544,7 @@ function showContextMenu(event, messageItem, message) {
                     const currentTheme = ownerDocument.body.classList.contains('light-theme') ? 'light' : 'dark';
 
                     if (electronAPI && typeof electronAPI.openTextInNewWindow === 'function') {
-                        electronAPI.openTextInNewWindow(contentString, windowTitle, currentTheme);
+                        await electronAPI.openTextInNewWindow(contentString, windowTitle, currentTheme, result.assistantSegments);
                     }
                 } else {
                     console.error("获取原始消息内容失败:", result.error);
@@ -567,7 +638,6 @@ function showContextMenu(event, messageItem, message) {
         }
 
         // 这条回复对应的模型调用：在侧栏「调用轨迹」里定位到发出它的那次请求
-        const ownerCommands = ownerWindow?.VCPContributions?.commands;
         if (message.role === 'assistant' && message.id && ownerCommands?.get('sidepane.open-trajectory')) {
             const trajectoryOption = ownerDocument.createElement('div');
             trajectoryOption.classList.add('context-menu-item');
@@ -585,6 +655,14 @@ function showContextMenu(event, messageItem, message) {
         }
 
         menu.appendChild(deleteOption);
+
+        const toolCard = message.role === 'assistant'
+            && !isEditing
+            && identifyToolCard(event.target, messageItem);
+        const deleteToolCardOption = createDeleteToolCardOption(toolCard);
+        if (deleteToolCardOption) {
+            menu.appendChild(deleteToolCardOption);
+        }
     }
 
     // 超过 8 个选项时使用双列布局，先应用布局再测量，确保边缘避让尺寸正确。
@@ -804,9 +882,13 @@ function toggleEditMode(messageItem, message) {
                             nextHistory.splice(liveIndex, 0, restoredMessage);
                         }
 
+                        const previous = nextHistory[liveIndex];
                         nextHistory[liveIndex] = {
-                            ...nextHistory[liveIndex],
+                            ...previous,
                             content: newContent,
+                            ...(Array.isArray(previous.assistantSegments) ? {
+                                assistantSegments: reconcileEditedAssistantSegments(previous.assistantSegments, newContent),
+                            } : {}),
                             updatedAt
                         };
                         return nextHistory;
@@ -820,7 +902,7 @@ function toggleEditMode(messageItem, message) {
                 // 重新启动文件监控（即使保存失败）
                 if (electronAPI.watcherStart && currentSelectedItemVal.config?.agentDataPath) {
                     try {
-                        const historyFilePath = `${currentSelectedItemVal.config.agentDataPath}\\topics\\${currentTopicIdVal}\\history.json`;
+                        const historyFilePath = joinAgentTopicHistoryPath(currentSelectedItemVal.config.agentDataPath, currentTopicIdVal);
                         await electronAPI.watcherStart(historyFilePath, currentSelectedItemVal.id, currentTopicIdVal, watcherLeaseToken);
                     } catch (watcherError) {
                         console.error('[EditMode] Failed to restart watcher after save failure:', watcherError);
@@ -860,7 +942,7 @@ function toggleEditMode(messageItem, message) {
 
             if (electronAPI.watcherStart && currentSelectedItemVal.config?.agentDataPath) {
                 try {
-                    const historyFilePath = `${currentSelectedItemVal.config.agentDataPath}\\topics\\${currentTopicIdVal}\\history.json`;
+                    const historyFilePath = joinAgentTopicHistoryPath(currentSelectedItemVal.config.agentDataPath, currentTopicIdVal);
                     const watcherResult = await electronAPI.watcherStart(
                         historyFilePath,
                         currentSelectedItemVal.id,
@@ -916,14 +998,29 @@ function toggleEditMode(messageItem, message) {
     }
 }
 
-// 实时引用上下文标签（与 singleChatRequestOrchestrator.describeLiveReference 同构）。
+// 实时引用上下文标签（与 chatContextPipeline.describeLiveReference 同构）。
 function describeLiveReferenceForContext(data) {
     const ref = data?.workspaceRef;
     if (data?.liveSource === 'workspace' || ref) {
         const location = ref?.alias && ref?.relPath ? ` ${ref.alias}: ${ref.relPath}` : '';
         return `工作区${location}，实时文件，可直接修改`;
     }
+    if (data?.liveSource === 'external') {
+        return '外部源文件实时引用，可直接修改';
+    }
     return '笔记区实时文件，可直接修改';
+}
+
+function describeLiveReferenceOriginForContext(data) {
+    const ref = data?.workspaceRef;
+    if (data?.liveSource === 'workspace' || ref) {
+        const location = ref?.alias && ref?.relPath ? ` ${ref.alias}: ${ref.relPath}` : '';
+        return `工作区${location}`;
+    }
+    if (data?.liveSource === 'external') {
+        return '外部源文件引用';
+    }
+    return '笔记区实时文件';
 }
 
 
@@ -1063,6 +1160,15 @@ async function handleRegenerateResponseOwned(originalAssistantMessage, admission
     }
 
     const historyForRegeneration = effectiveContextHistory(currentChatHistoryArray.slice(0, originalMessageIndex));
+    if (globalSettingsVal?.enableContextCompaction === true && currentSelectedItemVal.type === 'agent') {
+        // 先检查再截断历史：超出上限时不动现有回复。
+        try {
+            assertContextWithinLimit(historyForRegeneration, currentSelectedItemVal.config || currentSelectedItemVal);
+        } catch (error) {
+            uiHelper.showToastNotification(`重新生成未启动：${error.message}`, 'error');
+            return;
+        }
+    }
     const regenerationBaseline = structuredClone(currentChatHistoryArray);
     const messagesToRemove = currentChatHistoryArray.slice(originalMessageIndex);
 
@@ -1179,6 +1285,7 @@ async function handleRegenerateResponseOwned(originalAssistantMessage, admission
             if (msg.attachments && msg.attachments.length > 0) {
                 let historicalAppendedText = "";
                 for (const att of msg.attachments) {
+                    if (att?.hiddenInContext === true) continue;
                     const fileManagerData = att._fileManagerData || {};
                     // 兼容两种附件结构：正常发送的附件数据位于 _fileManagerData，
                     // 后续添加到消息的附件数据则可能直接位于 att 顶层。
@@ -1215,9 +1322,36 @@ async function handleRegenerateResponseOwned(originalAssistantMessage, admission
 
                     const isLiveReference = fileManagerData.isLiveReference === true || att.isLiveReference === true;
                     if (isLiveReference) {
-                        // 与单聊主路径一致：实时引用始终带来源标签，告知 AI 可直接修改真实文件。
-                        const liveLabel = describeLiveReferenceForContext({ ...att, ...fileManagerData });
-                        historicalAppendedText += `\n\n[附加文件: ${filePathForContext} (${liveLabel})]\n${effectiveExtractedText || ''}\n[/附加文件结束: ${att.name || '未知文件'}]`;
+                        const mergedLive = { ...att, ...fileManagerData, isLiveReference: true };
+                        const fallbackSnapshot = fileManagerData.extractedText || att.extractedText || '';
+                        let liveStatus = mergedLive.binarySkipped ? 'binary_skipped' : (mergedLive.oversizePathOnly ? 'oversize_path_only' : 'live');
+                        if (!mergedLive.binarySkipped && !mergedLive.oversizePathOnly && typeof electronAPI?.readLiveReference === 'function') {
+                            try {
+                                const snap = await electronAPI.readLiveReference(mergedLive);
+                                if (snap && typeof snap.status === 'string') {
+                                    liveStatus = snap.status;
+                                    if (typeof snap.text === 'string') effectiveExtractedText = snap.text;
+                                }
+                            } catch {
+                                liveStatus = 'missing';
+                            }
+                        }
+                        const origin = describeLiveReferenceOriginForContext(mergedLive);
+                        const displayName = att.name || fileManagerData.name || '未知文件';
+                        if (liveStatus === 'binary_skipped') {
+                            historicalAppendedText += `\n\n[附加文件: ${filePathForContext} (${origin} · 二进制文件数据已拦截未内联，可按需通过工具读取该路径)]`;
+                        } else if (liveStatus === 'oversize_path_only') {
+                            historicalAppendedText += `\n\n[附加文件: ${filePathForContext} (${origin} · 超大文件未内联全文，可按需通过工具分片读取该路径)]`;
+                        } else if (liveStatus === 'missing') {
+                            if (fallbackSnapshot) {
+                                historicalAppendedText += `\n\n[附加文件: ${filePathForContext} (${origin} · 源文件当前未在原路径找到，以下为附加时的历史快照)]\n${fallbackSnapshot}\n[/附加文件结束: ${displayName}]`;
+                            } else {
+                                historicalAppendedText += `\n\n[附加文件: ${filePathForContext} (${origin} · 源文件当前未在原路径找到，无可用文本快照)]`;
+                            }
+                        } else {
+                            const liveLabel = describeLiveReferenceForContext(mergedLive);
+                            historicalAppendedText += `\n\n[附加文件: ${filePathForContext} (${liveLabel})]\n${effectiveExtractedText || ''}\n[/附加文件结束: ${displayName}]`;
+                        }
                     } else if (effectiveImageFrames && effectiveImageFrames.length > 0) {
                         const totalPages = fileManagerData?.pdfMeta?.totalPages;
                         const pageHint = totalPages
@@ -1237,8 +1371,9 @@ async function handleRegenerateResponseOwned(originalAssistantMessage, admission
 
 
             if (msg.attachments && msg.attachments.length > 0) {
+                const visibleAttachments = msg.attachments.filter(att => att?.hiddenInContext !== true);
                 // --- IMAGE PROCESSING ---
-                const imageAttachmentsPromises = msg.attachments.map(async att => {
+                const imageAttachmentsPromises = visibleAttachments.map(async att => {
                     const fileManagerData = att._fileManagerData || {};
                     // 兼容读取：优先从 _fileManagerData 读取，回退到 att 顶层字段
                     const effectiveImageFrames = fileManagerData.imageFrames || att.imageFrames;
@@ -1279,7 +1414,7 @@ async function handleRegenerateResponseOwned(originalAssistantMessage, admission
 
                 // --- AUDIO PROCESSING ---
                 const supportedAudioTypes = ['audio/wav', 'audio/mpeg', 'audio/mp3', 'audio/aiff', 'audio/aac', 'audio/ogg', 'audio/flac'];
-                const audioAttachmentsPromises = msg.attachments
+                const audioAttachmentsPromises = visibleAttachments
                     .filter(att => att.type && supportedAudioTypes.includes(att.type))
                     .map(async att => {
                         try {
@@ -1305,7 +1440,7 @@ async function handleRegenerateResponseOwned(originalAssistantMessage, admission
                 vcpAudioAttachmentsPayload.push(...nestedAudioAttachments.flat().filter(Boolean));
 
                 // --- VIDEO PROCESSING ---
-                const videoAttachmentsPromises = msg.attachments
+                const videoAttachmentsPromises = visibleAttachments
                     .filter(att => att.type && att.type.startsWith('video/'))
                     .map(async att => {
                         try {
@@ -1352,7 +1487,7 @@ async function handleRegenerateResponseOwned(originalAssistantMessage, admission
             isGroupMessage: false,
             ...(admissionToken ? { admissionToken } : {}),
         };
-        const { messagesForVCP } = await assembleRequestMessages({
+        const { messagesForVCP, hostedNativeFc } = await assembleRequestMessages({
             electronAPI, tavernEngine: ownerWindow.TavernRulesEngine, agentConfig,
             history: historyForRegeneration, context,
             currentUserMessage: [...historyForRegeneration].reverse().find(msg => msg.role === 'user'),
@@ -1396,7 +1531,7 @@ async function handleRegenerateResponseOwned(originalAssistantMessage, admission
             modelConfigForVCP,
             regenerationThinkingMessage.id,
             false, // isGroupCall - legacy
-            context // Pass the correct context
+            hostedNativeFc ? { ...context, hostedNativeFc } : context
         );
 
         if (modelConfigForVCP.stream) {
@@ -1446,7 +1581,7 @@ async function handleRegenerateResponseOwned(originalAssistantMessage, admission
                     if (mainRefs.currentSelectedItemRef.get()?.id === currentSelectedItemVal.id
                         && mainRefs.currentTopicIdRef.get() === currentTopicIdVal) {
                         mainRefs.currentChatHistoryRef.set([...saved.history]);
-                        contextMenuDependencies.renderMessage(assistantMessage);
+                        contextMenuDependencies.renderMessage(assistantMessage, false, true, null, { allowAutoMermaidRepair: true });
                     }
                     return;
                 }
@@ -1467,7 +1602,7 @@ async function handleRegenerateResponseOwned(originalAssistantMessage, admission
 
                 if (isForActiveChat) {
                     mainRefs.currentChatHistoryRef.set(finalHistory);
-                    contextMenuDependencies.renderMessage(assistantMessage);
+                    contextMenuDependencies.renderMessage(assistantMessage, false, true, null, { allowAutoMermaidRepair: true });
                 }
             }
             if (isForActiveChat) {

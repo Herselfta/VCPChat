@@ -98,7 +98,7 @@ test('CSS AST scoping recursively scopes nested rules and rejects external impor
     assert.equal(processor.scopeCss('@import url("https://example.test/x.css"); .card { color: red; }', 'message-scope'), '');
 });
 
-test('HTML code preview is sandboxed without same-origin authority', () => {
+test('HTML code preview stays sandboxed and a quick return leaves its source visible', async () => {
     const dom = new JSDOM('<body><section id="chat"><pre><code class="language-html"><script>parent.document.body.dataset.compromised="true"</script></code></pre></section></body>', {
         url: 'https://vcpchat.local/'
     });
@@ -114,6 +114,11 @@ test('HTML code preview is sandboxed without same-origin authority', () => {
     assert.ok(frame);
     assert.equal(frame.getAttribute('sandbox'), 'allow-scripts');
     assert.equal(frame.getAttribute('sandbox').includes('allow-same-origin'), false);
+    toggle.click();
+    assert.equal(root.querySelector('iframe'), null);
+    assert.equal(root.querySelector('pre').hasAttribute('data-vcp-has-timeout'), false);
+    await new Promise(resolve => setTimeout(resolve, 60));
+    assert.notEqual(root.querySelector('pre').style.display, 'none');
 
     processor.dispose();
     dom.window.close();
@@ -151,6 +156,25 @@ test('quote highlighting leaves button labels untouched', () => {
     createContentProcessor().highlightAllPatternsInMessage(root);
     assert.equal(root.querySelectorAll('p .highlighted-quote').length, 1);
     assert.equal(root.querySelector('button').innerHTML, '工具 · "query"');
+    dom.window.close();
+});
+
+test('quote and tag highlighting leaves svg, mermaid and math subtrees untouched', () => {
+    const dom = new JSDOM(`<body><div id="m">
+        <p>正文 "高亮" 与 @Nova 正常保留</p>
+        <div class="mermaid-viewer"><div class="mermaid"><svg viewBox="0 0 100 40"><g><text>"插入发送新消息" @Nova @!警报</text></g></svg></div></div>
+        <svg viewBox="0 0 80 20"><text>"内联SVG" @标签</text></svg>
+        <math><mi>"x"</mi></math>
+    </div></body>`);
+    const root = dom.window.document.getElementById('m');
+    createContentProcessor().highlightAllPatternsInMessage(root);
+    assert.equal(root.querySelectorAll('p .highlighted-quote').length, 1);
+    assert.equal(root.querySelectorAll('p .highlighted-tag').length, 1);
+    assert.equal(root.querySelectorAll('svg span, .mermaid span, math span').length, 0);
+    assert.equal(root.querySelector('.mermaid text').textContent, '"插入发送新消息" @Nova @!警报');
+    assert.equal(root.querySelector(':scope > svg text').textContent, '"内联SVG" @标签');
+    assert.equal(root.querySelector('math mi').textContent, '"x"');
+    dom.window.close();
 });
 
 
@@ -171,4 +195,35 @@ test('preview cleanup never enumerates every syntax-highlighted descendant', () 
     };
     createContentProcessor().cleanupPreviewsInContent(root);
     dom.window.close();
+});
+
+test('scopeCss preserves body.light-theme qualifiers outside scopeId and skips auto-adaptation when explicit', () => {
+    const processor = createContentProcessor();
+    const scoped = processor.scopeCss(
+        '.card { background: rgba(10, 20, 35, 0.45); color: #7dd3fc; } body.light-theme .card, body[data-vcp-theme="light"] > .panel { background: #ffffff; color: #1b211f; }',
+        'message-scope'
+    );
+
+    assert.match(scoped, /body\.light-theme #message-scope \.card/);
+    assert.match(scoped, /body\[data-vcp-theme="?light"?\] #message-scope>\.panel|body\[data-vcp-theme="?light"?\] #message-scope > \.panel/);
+    assert.doesNotMatch(scoped, /#message-scope\.light-theme/);
+    assert.equal(scoped.match(/body\.light-theme/g)?.length, 1);
+});
+
+test('scopeCss generates light-theme overrides for dark glass cards while keeping vivid button text white', () => {
+    const processor = createContentProcessor();
+    const scoped = processor.scopeCss(`
+        .wrap { background: rgba(10, 20, 35, 0.45); color: var(--primary-text, #e2e8f0); border: 1px solid rgba(56, 189, 248, 0.28); }
+        .card { background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.09); }
+        .title { color: #7dd3fc; }
+        .code { background: rgba(0, 0, 0, 0.3); color: #a5f3fc; }
+        .cta { background: #0284c7; color: #ffffff; }
+    `, 'msg-1');
+
+    assert.match(scoped, /body\.light-theme #msg-1 \.wrap/);
+    assert.match(scoped, /body\[data-vcp-theme="?light"?\] #msg-1 \.wrap/);
+    assert.match(scoped, /body\.light-theme #msg-1 \.card[^}]*background:\s*rgba\(255,\s*255,\s*255,\s*0\.72\)/);
+    assert.match(scoped, /body\.light-theme #msg-1 \.code[^}]*background:\s*rgba\(27,\s*33,\s*31,\s*0\.06\)/);
+    assert.doesNotMatch(scoped, /body\.light-theme #msg-1 \.title[^}]*#7dd3fc/i);
+    assert.doesNotMatch(scoped, /body\.light-theme #msg-1 \.cta/);
 });

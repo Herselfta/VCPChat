@@ -66,6 +66,10 @@
     const compile = (timeline, track, options = {}) => {
         const events = [];
         const occupied = timeline.protectedIntervals.map(i => ({ start: i.start - 2, end: i.end + 2.5 }));
+        // While the camera is inside the car or out at the waterside it is not
+        // looking down the line, so nothing is staged there for it to miss.
+        for (const scene of track.scenes || []) occupied.push({ start: scene.start - 1, end: scene.end + 1 });
+        occupied.sort((a, b) => a.start - b.start);
         const gaps = [];
         let cursor = 5;
         for (const interval of occupied) {
@@ -74,6 +78,18 @@
         }
         if (cursor < timeline.duration - 1) gaps.push({ start: cursor, end: timeline.duration - 1 });
         const random = seededRandom(`${timeline.seed}:encounters`);
+        // Where the camera is along the line at a time, and when it gets to an address.
+        const addressAt = time => track.addressAt ? track.addressAt(time)
+            : timeline.distanceAt(time, options.cameraSpeed ?? 1);
+        const timeAt = address => {
+            if (track.timeAt) return track.timeAt(address);
+            let lo = 0, hi = timeline.duration;
+            for (let j = 0; j < 28; j++) {
+                const mid = (lo + hi) / 2;
+                if (addressAt(mid) < address) lo = mid; else hi = mid;
+            }
+            return (lo + hi) / 2;
+        };
         let whale = false, lastEnd = -25;
         for (const gap of gaps) {
             for (let start = Math.max(gap.start, lastEnd + 24); start < gap.end; start = lastEnd + 24) {
@@ -90,7 +106,7 @@
                 kind = 'rabbit'; duration = 8;
             }
             const side = random() > 0.5 ? 1 : -1;
-            const address = timeline.distanceAt(start + duration * 0.5, options.cameraSpeed ?? 1)
+            const address = addressAt(start + duration * 0.5)
                 + (kind === 'whale' ? 70 : kind === 'rabbit' ? 24 : 200);
             const frame = track.at(address);
             events.push({
@@ -147,20 +163,14 @@
                 y: 0, z: pose.position.z + forward.z * distance
             } };
             add(kind, start, duration, frame, smallIndex % 2 ? -1 : 1, { viewPlaced: true,
-                trackAddress: timeline.distanceAt(start + 1.4, options.cameraSpeed ?? 1) + distance });
+                trackAddress: addressAt(start + 1.4) + distance });
             smallIndex++;
         }
         if (options.narrativeStations !== false && (options.stationIntensity ?? 1) > 0) {
-            const speed = options.cameraSpeed ?? 1;
-            const total = timeline.distanceAt(timeline.duration, speed);
+            const total = addressAt(timeline.duration);
             for (let id = 0; id * 110 + 38 < total; id += 2) {
                 const address = id * 110 + 38;
-                let lo = 0, hi = timeline.duration;
-                for (let j = 0; j < 28; j++) {
-                    const mid = (lo + hi) / 2;
-                    if (timeline.distanceAt(mid, speed) < address - 23) lo = mid; else hi = mid;
-                }
-                const start = (lo + hi) / 2;
+                const start = timeAt(address - 23);
                 if (start < 2 || start + 6 > timeline.duration || !free(start, start + 6)) continue;
                 const f = track.at(address);
                 const side = id % 2 ? 1 : -1;
@@ -190,18 +200,12 @@
         }
         if (options.narrativeStations !== false && (options.stationIntensity ?? 1) > 0) {
             const spacing = 16 / clamp(options.stationIntensity ?? 1, 0.5, 2);
-            const speed = options.cameraSpeed ?? 1;
             for (let start = 10; start + 7 < timeline.duration; start += 13) {
                 if (!birdFree(start)) continue;
-                const address = Math.ceil((timeline.distanceAt(start, speed) + 18) / spacing) * spacing;
+                const address = Math.ceil((addressAt(start) + 18) / spacing) * spacing;
                 const id = Math.round(address / spacing);
                 if (id % 7 === 3) continue;
-                let lo = 0, hi = timeline.duration;
-                for (let j = 0; j < 24; j++) {
-                    const mid = (lo + hi) / 2;
-                    if (timeline.distanceAt(mid, speed) < address) lo = mid; else hi = mid;
-                }
-                if (timeline.sample((lo + hi) / 2).density < 0.4 && id % 4 !== 0) continue;
+                if (timeline.sample(timeAt(address)).density < 0.4 && id % 4 !== 0) continue;
                 const f = track.at(address);
                 const p = worldPoint({ anchor: f.position, ...f }, -3.05, 0, 6.16);
                 const view = global.MusicStageDioramaCamera.pose(timeline, track, start + 1, options);
@@ -270,42 +274,52 @@
                 - 0.78 * smooth((age - 5.1) / 2.4),
             roll: 0.18 * Math.sin(Math.PI * leap) ** 2 };
     };
-    const whalePoint = (event, pose, x, y, z) => {
+    const whalePoint = (event, pose, x, y, z, out = null, trig = null) => {
         // A travelling dorsoventral wave grows toward the tail, not a rigid wag.
         y += smooth((z + 1) / 10) * Math.sin(pose.age * 2.1 - z * 0.32) * 0.8;
-        const cr = Math.cos(pose.roll), sr = Math.sin(pose.roll);
+        const cr = trig ? trig.cr : Math.cos(pose.roll), sr = trig ? trig.sr : Math.sin(pose.roll);
         const rx = x * cr - y * sr, ry = x * sr + y * cr;
-        const cp = Math.cos(pose.pitch), sp = Math.sin(pose.pitch);
+        const cp = trig ? trig.cp : Math.cos(pose.pitch), sp = trig ? trig.sp : Math.sin(pose.pitch);
         const py = ry * cp - z * sp, pz = ry * sp + z * cp;
-        const yaw = event.yaw - event.side * Math.PI / 2;
-        const cy = Math.cos(yaw), sy = Math.sin(yaw);
-        return { x: pose.x + rx * cy - pz * sy, y: pose.y + py,
-            z: pose.z + rx * sy + pz * cy };
+        let cy, sy;
+        if (trig) { cy = trig.cy; sy = trig.sy; }
+        else { const yaw = event.yaw - event.side * Math.PI / 2; cy = Math.cos(yaw); sy = Math.sin(yaw); }
+        const ox = pose.x + rx * cy - pz * sy;
+        const oy = pose.y + py;
+        const oz = pose.z + rx * sy + pz * cy;
+        if (out) { out.x = ox; out.y = oy; out.z = oz; return out; }
+        return { x: ox, y: oy, z: oz };
     };
     // Continuous tapered trunk, swept pectorals and two horizontal fluke lobes.
     // u runs along each patch; v wraps its thin elliptical cross-section.
-    const whaleSurface = (patch, u, v, age) => {
+    const whaleSurface = (patch, u, v, age, out = null) => {
         const angle = v * Math.PI * 2, c = Math.cos(angle), s = Math.sin(angle);
+        let x, y, z;
         if (patch === 0) {
-            const z = -8 + u * 17;
+            z = -8 + u * 17;
             const radius = Math.sqrt(Math.max(0, 1 - (2 * u - 1) ** 2))
                 * (2.8 - 2.2 * smooth((u - 0.3) / 0.7));
-            return { x: radius * c, y: radius * s * 0.88 + 0.18 * Math.sin(u * Math.PI), z };
+            x = radius * c;
+            y = radius * s * 0.88 + 0.18 * Math.sin(u * Math.PI);
+        } else {
+            const side = patch === 1 || patch === 3 ? -1 : 1;
+            const width = Math.sin(Math.PI * u);
+            if (patch <= 2) {
+                x = side * (0.15 + 4.8 * u);
+                y = 0.12 * width * s;
+                z = 8.3 + 1.5 * u - 0.65 * u * u + width * 1.15 * c;
+            } else if (patch <= 4) {
+                x = side * (1.7 + 4.8 * u);
+                y = -0.65 - u * (0.65 + Math.sin(age * 1.5 - 0.5) * 0.38) + width * 0.14 * s;
+                z = -2.5 + 3.3 * u + width * 0.65 * c;
+            } else {
+                x = width * 0.16 * s;
+                y = 1.25 + 1.45 * u;
+                z = 3.2 + 1.1 * u + width * 0.8 * c;
+            }
         }
-        const side = patch === 1 || patch === 3 ? -1 : 1;
-        const width = Math.sin(Math.PI * u);
-        if (patch <= 2) return {
-            x: side * (0.15 + 4.8 * u),
-            y: 0.12 * width * s,
-            z: 8.3 + 1.5 * u - 0.65 * u * u + width * 1.15 * c
-        };
-        if (patch <= 4) return {
-            x: side * (1.7 + 4.8 * u),
-            y: -0.65 - u * (0.65 + Math.sin(age * 1.5 - 0.5) * 0.38) + width * 0.14 * s,
-            z: -2.5 + 3.3 * u + width * 0.65 * c
-        };
-        return { x: width * 0.16 * s, y: 1.25 + 1.45 * u,
-            z: 3.2 + 1.1 * u + width * 0.8 * c };
+        if (out) { out.x = x; out.y = y; out.z = z; return out; }
+        return { x, y, z };
     };
     const whaleSpout = (event, age, seed) => {
         const birth = 2.55 + seed[3] * 0.48;
@@ -401,17 +415,38 @@
         outlines.frustumCulled = false;
         root.add(outlines);
         let lineCursor = 0;
+        const curvePt = new T.Vector3();
+        const prevPt = new T.Vector3();
+        const nextPt = new T.Vector3();
+        const knotPool = new Map();
+        const whaleLocalPt = { x: 0, y: 0, z: 0 };
+        const whaleWorldPt = { x: 0, y: 0, z: 0 };
+        const whaleTrig = { cr: 1, sr: 0, cp: 1, sp: 0, cy: 1, sy: 0 };
         const contour = (knots, transform, closed = false) => {
-            const curve = new T.CatmullRomCurve3(knots.map(p => new T.Vector3(...p)), closed, 'centripetal');
-            const divisions = knots.length * 5;
-            let previous = transform(curve.getPoint(0));
-            for (let i = 1; i <= divisions; i++) {
-                const next = transform(curve.getPoint(i / divisions));
+            const len = knots.length;
+            let pts = knotPool.get(len);
+            if (!pts) {
+                pts = new Array(len);
+                for (let i = 0; i < len; i += 1) pts[i] = new T.Vector3();
+                knotPool.set(len, pts);
+            }
+            for (let i = 0; i < len; i += 1) pts[i].set(knots[i][0], knots[i][1], knots[i][2]);
+            const curve = new T.CatmullRomCurve3(pts, closed, 'centripetal');
+            const divisions = len * 5;
+            curve.getPoint(0, curvePt);
+            transform(curvePt, prevPt);
+            for (let i = 1; i <= divisions; i += 1) {
+                curve.getPoint(i / divisions, curvePt);
+                transform(curvePt, nextPt);
                 if (lineCursor + 6 > linePositions.length) break;
-                previous.toArray(linePositions, lineCursor);
-                next.toArray(linePositions, lineCursor + 3);
+                linePositions[lineCursor] = prevPt.x;
+                linePositions[lineCursor + 1] = prevPt.y;
+                linePositions[lineCursor + 2] = prevPt.z;
+                linePositions[lineCursor + 3] = nextPt.x;
+                linePositions[lineCursor + 4] = nextPt.y;
+                linePositions[lineCursor + 5] = nextPt.z;
                 lineCursor += 6;
-                previous = next;
+                prevPt.copy(nextPt);
             }
         };
         const drawAnimal = (event, performance) => {
@@ -419,10 +454,13 @@
             const pose = performance.body;
             const yaw = event.yaw + (event.kind === 'rabbit' ? pose.turn : 0);
             const cy = Math.cos(yaw), sy = Math.sin(yaw);
-            const transform = (offset = [0, 0, 0]) => p => {
+            const transform = (offset = [0, 0, 0]) => (p, out) => {
                 const x = p.x + offset[0], y = p.y + offset[1], z = p.z + offset[2];
-                return new T.Vector3(pose.x + x * cy - z * sy, pose.y + y,
-                    pose.z + x * sy + z * cy);
+                const tx = pose.x + x * cy - z * sy;
+                const ty = pose.y + y;
+                const tz = pose.z + x * sy + z * cy;
+                if (out) return out.set(tx, ty, tz);
+                return new T.Vector3(tx, ty, tz);
             };
             if (event.kind === 'rabbit') {
                 const tuck = pose.hop * 0.35;
@@ -507,6 +545,9 @@
         const rings = new T.InstancedMesh(ringGeometry, ringMaterial, 12);
         rings.instanceMatrix.setUsage(T.DynamicDrawUsage);
         rings.frustumCulled = false;
+        // Each ripple has its own colour. Give the mesh its colour buffer now,
+        // so its shader is compiled with it at the warm-up and not mid-song.
+        rings.setColorAt(0, new T.Color(0, 0, 0));
         root.add(rings);
         const bodyGeometry = new T.SphereGeometry(1, 20, 14);
         // Fresnel rim light: bodies read as luminous silhouettes rather than
@@ -572,6 +613,8 @@
         root.add(splashes);
         let splashCount = 0;
         const dummy = new T.Object3D(), cold = new T.Color(), warm = new T.Color(), color = new T.Color();
+        const tint = Object.fromEntries(['#ffffff', '#fff2b8', '#d4ffff', '#e0f8ff']
+            .map(hex => [hex, new T.Color(hex)]));
         let events = [], active = null, state = null, seedId = null, samples = [];
         let dead = false;
         const parts = (kind, pose) => {
@@ -652,7 +695,7 @@
                 volumes.visible = bodyVisible && !vectorAnimal;
                 outlines.visible = vectorAnimal;
                 if (vectorAnimal) {
-                    lineMaterial.color.copy(cold).lerp(new T.Color('#ffffff'), 0.45);
+                    lineMaterial.color.copy(cold).lerp(tint['#ffffff'], 0.45);
                     lineMaterial.opacity = state.fade * 0.9;
                     drawAnimal(active, state);
                 }
@@ -662,21 +705,37 @@
                 const cy = Math.cos(yaw), sy = Math.sin(yaw);
                 const pitch = whale ? state.body.pitch : 0;
                 const cp = Math.cos(pitch), sp = Math.sin(pitch);
-                const bodyPoint = (x, y, z) => {
-                    if (whale) return whalePoint(active, state.body, x, y, z);
+                if (whale) {
+                    const wyaw = active.yaw - active.side * Math.PI / 2;
+                    whaleTrig.cr = Math.cos(state.body.roll);
+                    whaleTrig.sr = Math.sin(state.body.roll);
+                    whaleTrig.cp = cp;
+                    whaleTrig.sp = sp;
+                    whaleTrig.cy = Math.cos(wyaw);
+                    whaleTrig.sy = Math.sin(wyaw);
+                }
+                const bodyPoint = (x, y, z, out = null) => {
+                    if (whale) return whalePoint(active, state.body, x, y, z, out, whaleTrig);
                     const py = y * cp - z * sp, pz = y * sp + z * cp;
-                    return { x: state.body.x + x * cy - pz * sy, y: state.body.y + py,
-                        z: state.body.z + x * sy + pz * cy };
+                    const ox = state.body.x + x * cy - pz * sy;
+                    const oy = state.body.y + py;
+                    const oz = state.body.z + x * sy + pz * cy;
+                    if (out) { out.x = ox; out.y = oy; out.z = oz; return out; }
+                    return { x: ox, y: oy, z: oz };
                 };
                 whaleMesh.visible = whale && bodyVisible && quality !== 'energy-saving';
                 if (whaleMesh.visible) {
                     bodyMaterial.color.copy(cold).lerp(warm, 0.08);
                     bodyMaterial.uniforms.opacity.value = state.fade * (palette.light ? 0.07 : 0.13);
-                    whaleRest.forEach(([patch, u, v], i) => {
-                        const local = whaleSurface(patch, u, v, state.age);
-                        const p = bodyPoint(local.x, local.y, local.z);
-                        whaleVertices.set([p.x, p.y, p.z], i * 3);
-                    });
+                    for (let i = 0; i < whaleRest.length; i += 1) {
+                        const wr = whaleRest[i];
+                        whaleSurface(wr[0], wr[1], wr[2], state.age, whaleLocalPt);
+                        bodyPoint(whaleLocalPt.x, whaleLocalPt.y, whaleLocalPt.z, whaleWorldPt);
+                        const o = i * 3;
+                        whaleVertices[o] = whaleWorldPt.x;
+                        whaleVertices[o + 1] = whaleWorldPt.y;
+                        whaleVertices[o + 2] = whaleWorldPt.z;
+                    }
                     whaleGeometry.attributes.position.needsUpdate = true;
                     whaleGeometry.computeVertexNormals();
                 }
@@ -685,7 +744,7 @@
                     bodyMaterial.uniforms.opacity.value = state.fade * (whale ? 0.07 : 0.1)
                         * (palette.light ? 0.6 : 1);
                     bodyParts.forEach(part => {
-                        const p = bodyPoint(part[0], part[1], part[2]);
+                        const p = bodyPoint(part[0], part[1], part[2], whaleWorldPt);
                         dummy.position.set(p.x, p.y, p.z);
                         dummy.rotation.set(pitch + part[6], -yaw, 0, 'YXZ');
                         dummy.scale.set(part[3], part[4], part[5]);
@@ -694,6 +753,8 @@
                     });
                     volumes.instanceMatrix.needsUpdate = true;
                 }
+                const whaleContactTime = whale ? (state.age < 5 ? 2.55 : 6.85) : 0;
+                const whaleSplashCenter = whale ? whaleContact(active, whaleContactTime) : null;
                 for (let i = 0; i < (vectorAnimal ? 0 : count); i++) {
                     const s = samples[i];
                     let p, brightness = 0.5 + s[3] * 0.5;
@@ -706,22 +767,21 @@
                             brightness = p.brightness;
                         } else if (ratio >= 0.88) {
                             isSplash = true;
-                            const contact = state.age < 5 ? 2.55 : 6.85;
-                            const elapsed = state.age - contact;
+                            const elapsed = state.age - whaleContactTime;
                             const life = 1.1 + s[3] * 0.8;
                             const t = clamp(elapsed, 0, life);
-                            const center = whaleContact(active, contact);
-                            p = { x: center.x + s[0] * t * 7,
-                                y: 0.05 + Math.max(0, (5 + s[3] * 3) * t - 5 * t * t),
-                                z: center.z + s[2] * t * 7 };
+                            whaleWorldPt.x = whaleSplashCenter.x + s[0] * t * 7;
+                            whaleWorldPt.y = 0.05 + Math.max(0, (5 + s[3] * 3) * t - 5 * t * t);
+                            whaleWorldPt.z = whaleSplashCenter.z + s[2] * t * 7;
+                            p = whaleWorldPt;
                             brightness = elapsed >= 0 && elapsed < life
                                 ? (1 - smooth(t / life)) : 0;
                         } else {
                             const patch = ratio < 0.51 ? 0 : ratio < 0.59 ? 1
                                 : ratio < 0.67 ? 2 : ratio < 0.72 ? 3 : ratio < 0.77 ? 4 : 5;
-                            const local = whaleSurface(patch, s[3],
-                                Math.atan2(s[1], s[0]) / (Math.PI * 2), state.age);
-                            p = bodyPoint(local.x, local.y, local.z);
+                            whaleSurface(patch, s[3],
+                                Math.atan2(s[1], s[0]) / (Math.PI * 2), state.age, whaleLocalPt);
+                            p = bodyPoint(whaleLocalPt.x, whaleLocalPt.y, whaleLocalPt.z, whaleWorldPt);
                             brightness *= 0.85;
                         }
                     } else if (bodyParts) {
@@ -729,7 +789,7 @@
                         const a = part[6], ca = Math.cos(a), sa = Math.sin(a);
                         const y = s[1] * part[4], z = s[2] * part[5];
                         p = bodyPoint(part[0] + s[0] * part[3],
-                            part[1] + y * ca - z * sa, part[2] + y * sa + z * ca);
+                            part[1] + y * ca - z * sa, part[2] + y * sa + z * ca, whaleWorldPt);
                     } else if (active.kind === 'meteor') {
                         const tail = i / count;
                         const progress = state.progress - tail * 0.16;
@@ -793,17 +853,17 @@
                         if (burstAge >= 0 && burstAge < 0.22) {
                             color.set('#ffffff').lerp(warm, burstAge / 0.22).multiplyScalar(brightness);
                         } else if (burst === 1) {
-                            color.copy(warm).lerp(new T.Color('#fff2b8'), 0.35).multiplyScalar(brightness);
+                            color.copy(warm).lerp(tint['#fff2b8'], 0.35).multiplyScalar(brightness);
                         } else if (burst === 2) {
-                            color.copy(cold).lerp(new T.Color('#d4ffff'), 0.55).multiplyScalar(brightness);
+                            color.copy(cold).lerp(tint['#d4ffff'], 0.55).multiplyScalar(brightness);
                         } else {
                             color.copy(warm).lerp(cold, 0.4).multiplyScalar(brightness);
                         }
                     } else if (whale) {
                         if (isSpout) {
-                            color.copy(cold).lerp(new T.Color('#ffffff'), 0.72).multiplyScalar(brightness);
+                            color.copy(cold).lerp(tint['#ffffff'], 0.72).multiplyScalar(brightness);
                         } else if (isSplash) {
-                            color.copy(cold).lerp(new T.Color('#e0f8ff'), 0.52).multiplyScalar(brightness);
+                            color.copy(cold).lerp(tint['#e0f8ff'], 0.52).multiplyScalar(brightness);
                         } else {
                             color.copy(cold).lerp(warm, 0.15).multiplyScalar(brightness);
                         }
@@ -823,7 +883,7 @@
                         const glow = ripple.opacity * state.fade * (palette.light ? 0.5 : 1);
                         if (glow <= 0.001) continue;
                         splashPositions.set([ripple.x, 0.6, ripple.z], splashCount * 3);
-                        color.copy(cold).lerp(new T.Color('#e0f8ff'), 0.5).multiplyScalar(glow * 1.6);
+                        color.copy(cold).lerp(tint['#e0f8ff'], 0.5).multiplyScalar(glow * 1.6);
                         color.toArray(splashColors, splashCount * 3);
                         splashSizes[splashCount] = ripple.radius * 0.9;
                         splashCount++;

@@ -14,7 +14,7 @@ function acquireElementAnimateInterceptor(elementPrototype) {
         elementPrototype.animate = function (keyframes, options) {
             const animation = originalAnimate.call(this, keyframes, options);
             const messageItem = this.closest?.('.message-item');
-            visibilityOwnerByMessage.get(messageItem)?.captureWebAnimation(messageItem, animation);
+            visibilityOwnerByMessage.get(messageItem)?.captureWebAnimation(messageItem, animation, this);
             return animation;
         };
     }
@@ -124,10 +124,17 @@ function initializeVisibilityOptimizer(chatContainer) {
 /**
  * 💉 注入全局拦截器
  */
-function captureWebAnimation(messageItem, animation) {
+function captureWebAnimation(messageItem, animation, element = null) {
     const state = messageAnimationStates.get(messageItem);
     if (!state) return;
     if (!state.webAnimations.includes(animation)) state.webAnimations.push(animation);
+    if (element) {
+        for (const mount of state.animationMounts) {
+            if (mount.isCurrent() && mount.root.contains(element)) mount.own(() => {
+                try { animation.cancel(); } finally { unregisterAnimationResource(messageItem, animation); }
+            });
+        }
+    }
     if (state.isPaused) {
         requestAnimationFrame(() => {
             if (state.isPaused && animation.playState === 'running') animation.pause();
@@ -175,6 +182,8 @@ function observeMessage(messageItem) {
             gifImages: [],           // GIF/WebP 动图
             mutationObserver: null,  // 动态元素监听
             animationStartHandler: null, // 捕获暂停后才启动的 CSS 动画（包括伪元素）
+            animationMounts: new Set(),
+            activeRAFRecords: new Set(),
             pausedRAFCallbacks: [],  // 暂停期间被挂起的 rAF 回调，resume 时事件唤醒
             activePausableTimers: new Set(), // 由 animation.js 注入的可暂停 timeout/interval
             isPaused: false,
@@ -242,7 +251,9 @@ function observeMessage(messageItem) {
     }
 
     visibilityObserver.observe(messageItem);
-    rememberMessageHeightLater(messageItem);
+    if (messageItem.dataset?.vcpDomEvicted !== 'true') {
+        rememberMessageHeightLater(messageItem);
+    }
 
     // 🔑 延迟扫描，确保脚本已执行完毕
     const messageWindow = messageItem.ownerDocument?.defaultView || ownerWindow || window;
@@ -260,6 +271,17 @@ function observeMessage(messageItem) {
 /**
  * 🔍 扫描并缓存消息内的所有动态元素
  */
+function mayHaveWebAnimations(messageItem, contentDiv, state) {
+    if (state?.webAnimations?.length > 0 || state?.animationMounts?.size > 0) return true;
+    if (messageItem?.classList?.contains('thinking') || messageItem?.classList?.contains('streaming')) return true;
+    if (!contentDiv) return false;
+    if (contentDiv.getElementsByTagName?.('style')?.length > 0) return true;
+    if (contentDiv.querySelector?.('.vcp-island, [data-vcp-island], .mermaid-viewer, .vcp-animated')) {
+        return true;
+    }
+    return false;
+}
+
 function scanAnimatedElements(messageItem) {
     const state = messageAnimationStates.get(messageItem);
     if (!state) return;
@@ -267,48 +289,63 @@ function scanAnimatedElements(messageItem) {
     const contentDiv = messageItem.querySelector('.md-content');
     if (!contentDiv) return;
 
-    // 1. 🔑 主动扫描所有 Web Animations（包括已经在运行的）
-    try {
-        const allWebAnims = messageItem.getAnimations({ subtree: true });
-        allWebAnims.forEach(anim => {
-            if (!state.webAnimations.includes(anim)) {
-                state.webAnimations.push(anim);
-            }
-        });
-    } catch (e) {
-        // getAnimations 可能在某些环境不可用
-        console.warn('[VisibilityOptimizer] getAnimations not supported:', e);
+    // 1. 🔑 仅在存在 CSS 动画/动画岛迹象时才扫描 Web Animations，避免 Chromium 强制全子树样式重算
+    if (mayHaveWebAnimations(messageItem, contentDiv, state)) {
+        try {
+            const allWebAnims = messageItem.getAnimations({ subtree: true });
+            allWebAnims.forEach(anim => {
+                if (!state.webAnimations.includes(anim)) {
+                    state.webAnimations.push(anim);
+                }
+            });
+        } catch (e) {
+            // getAnimations 可能在某些环境不可用
+            console.warn('[VisibilityOptimizer] getAnimations not supported:', e);
+        }
     }
 
     // 2. 扫描媒体元素
-    state.mediaElements = Array.from(
-        contentDiv.querySelectorAll('video, audio')
-    );
+    const videos = contentDiv.getElementsByTagName('video');
+    const audios = contentDiv.getElementsByTagName('audio');
+    state.mediaElements = videos.length || audios.length
+        ? [...videos, ...audios]
+        : [];
 
-    // 3. 扫描 SVG 元素 (SMIL 动画)
-    state.svgElements = Array.from(
-        contentDiv.querySelectorAll('svg')
-    );
+    // 3. 扫描含 SMIL 动画元素的 SVG（跳过普通 Lucide 图标）
+    const smilNodes = contentDiv.querySelectorAll('svg animate, svg animateMotion, svg animateTransform, svg set');
+    if (smilNodes.length > 0) {
+        const smilSvgs = new Set();
+        for (let i = 0; i < smilNodes.length; i++) {
+            const ownerSvg = smilNodes[i].ownerSVGElement || smilNodes[i].closest?.('svg');
+            if (ownerSvg) smilSvgs.add(ownerSvg);
+        }
+        state.svgElements = Array.from(smilSvgs);
+    } else {
+        state.svgElements = [];
+    }
 
     // 4. 扫描 GIF/WebP 动图
-    state.gifImages = Array.from(
-        contentDiv.querySelectorAll('img[src$=".gif"], img[src$=".webp"]')
-    );
+    const imgs = contentDiv.getElementsByTagName('img');
+    const gifs = [];
+    for (let i = 0; i < imgs.length; i++) {
+        const src = imgs[i].getAttribute?.('src') || '';
+        if (src.endsWith('.gif') || src.endsWith('.webp')) gifs.push(imgs[i]);
+    }
+    state.gifImages = gifs;
 
     // 5. 扫描 canvas 元素（用于 rAF 动画识别）
-    const canvases = contentDiv.querySelectorAll('canvas');
-    canvases.forEach(canvas => {
-        // 检查是否已经有上下文（由 animation.js 注册）
+    const canvases = contentDiv.getElementsByTagName('canvas');
+    for (let i = 0; i < canvases.length; i++) {
+        const canvas = canvases[i];
         const existingCtx = state.canvasContexts.find(c => c.canvas === canvas);
         if (!existingCtx) {
-            // 标记为未注册的 canvas（可能有 rAF 动画）
             state.canvasContexts.push({
                 canvas,
                 isRegistered: false,
                 isPaused: false
             });
         }
-    });
+    }
 
     state.isInitialized = true;
 
@@ -344,8 +381,13 @@ function rememberMessageHeight(messageItem) {
 function applyMessageHeight(messageItem, height) {
     const messageId = messageItem.dataset?.messageId || messageItem.id;
     if (height > 0) {
-        messageItem.dataset.vcpMeasuredHeight = String(height);
-        messageItem.style.containIntrinsicSize = `auto ${height}px`;
+        if (messageItem.dataset?.vcpDomEvicted !== 'true') {
+            const previous = Number.parseFloat(messageItem.dataset?.vcpMeasuredHeight);
+            if (!(Number.isFinite(previous) && previous > 0 && Math.abs(previous - height) <= 1)) {
+                messageItem.dataset.vcpMeasuredHeight = String(height);
+                messageItem.style.containIntrinsicSize = `auto ${height}px`;
+            }
+        }
         if (window.pretextBridge && typeof window.pretextBridge.rememberHeight === 'function' && messageId) {
             try {
                 window.pretextBridge.rememberHeight(messageId, height);
@@ -424,11 +466,12 @@ function flushHeightMemory(generation) {
 
 function destroyPixiContext(context) {
     if (!context || context.isDestroyed) return;
-    context.isDestroyed = true;
     try {
         context.destroy?.();
     } catch (error) {
         console.warn('[VisibilityOptimizer] Pixi context destroy failed:', error);
+    } finally {
+        context.isDestroyed = true;
     }
 }
 
@@ -503,19 +546,8 @@ function activateHeavyIfNeeded(messageItem, state) {
 
 function flushPausedRAFCallbacks(messageItem, state) {
     if (!state?.pausedRAFCallbacks?.length || !messageItem?.isConnected) return;
-    const callbacks = state.pausedRAFCallbacks.splice(0);
-    callbacks.forEach(callback => {
-        requestAnimationFrame((timestamp) => {
-            const latestState = messageAnimationStates.get(messageItem);
-            if (!latestState || latestState.isPaused || !messageItem.isConnected) {
-                if (latestState && latestState.isPaused && messageItem.isConnected) {
-                    latestState.pausedRAFCallbacks.push(callback);
-                }
-                return;
-            }
-            callback(timestamp);
-        });
-    });
+    const records = state.pausedRAFCallbacks.splice(0);
+    records.forEach(record => record.schedule());
 }
 
 function resumePausableTimers(state) {
@@ -571,7 +603,9 @@ function pauseMessageAnimations(messageItem) {
     cleanupFinishedAnimations(state);
 
     // [新增] 固化实测高度，辅助 content-visibility / 后续墓碑占位更好地工作
-    rememberMessageHeightLater(messageItem);
+    if (messageItem.dataset?.vcpDomEvicted !== 'true' && !(Number.parseFloat(messageItem.dataset?.vcpMeasuredHeight) > 0)) {
+        rememberMessageHeightLater(messageItem);
+    }
 
     applyPauseToState(messageItem, state);
     state.isPaused = true;
@@ -581,19 +615,23 @@ function pauseMessageAnimations(messageItem) {
  * 内部方法：执行具体的暂停逻辑
  */
 function applyPauseToState(messageItem, state) {
+    state.animationMounts.forEach(mount => mount.pause());
     // 1. CSS 动画：添加暂停类
     messageItem.classList.add('vcp-paused');
 
     // 2. Web Animations API
-    // 重新扫描以捕获新创建的动画
-    try {
-        const currentAnims = messageItem.getAnimations({ subtree: true });
-        currentAnims.forEach(anim => {
-            if (!state.webAnimations.includes(anim)) {
-                state.webAnimations.push(anim);
-            }
-        });
-    } catch (e) { }
+    // 仅在消息存在动画迹象时重新扫描，避免静止消息在滚动时触发 Chromium 全子树强制重算。
+    const contentDiv = messageItem.querySelector('.md-content');
+    if (mayHaveWebAnimations(messageItem, contentDiv, state)) {
+        try {
+            const currentAnims = messageItem.getAnimations({ subtree: true });
+            currentAnims.forEach(anim => {
+                if (!state.webAnimations.includes(anim)) {
+                    state.webAnimations.push(anim);
+                }
+            });
+        } catch (e) { }
+    }
 
     state.webAnimations.forEach(anim => {
         try {
@@ -706,10 +744,14 @@ function resumeMessageAnimations(messageItem) {
     if (!state) return;
 
     activateHeavyIfNeeded(messageItem, state);
-    rememberMessageHeightLater(messageItem);
+    if (messageItem.dataset?.vcpDomEvicted !== 'true' && !(Number.parseFloat(messageItem.dataset?.vcpMeasuredHeight) > 0)) {
+        rememberMessageHeightLater(messageItem);
+    }
 
     if (!state.isPaused) {
-        scanAnimatedElements(messageItem);
+        if (!state.isInitialized) {
+            scanAnimatedElements(messageItem);
+        }
         resumePixiIfEligible(messageItem, state);
         return;
     }
@@ -782,6 +824,7 @@ function resumeMessageAnimations(messageItem) {
     });
 
     state.isPaused = false;
+    state.animationMounts.forEach(mount => mount.resume());
     flushPausedRAFCallbacks(messageItem, state);
     resumePausableTimers(state);
 }
@@ -886,6 +929,7 @@ function registerCanvasAnimation(messageItem, context) {
             canvasCtx.canvas.style.visibility = 'hidden';
             canvasCtx.isPaused = true;
         }
+        return canvasCtx;
     }
 }
 
@@ -902,41 +946,76 @@ function isMessagePaused(messageItem) {
  * 🔧 创建一个可暂停的 requestAnimationFrame 包装器
  * 供 animation.js 在执行用户脚本时使用
  */
-function createPausableRAF(messageItem) {
-    const wrappedRAF = (callback) => {
-        const state = messageAnimationStates.get(messageItem);
-        if (!state || !messageItem?.isConnected) {
-            return 0;
-        }
-
-        if (state.isPaused) {
-            // 墓碑冻结：暂停态不再每帧轮询，等 resumeMessageAnimations() 事件唤醒。
-            state.pausedRAFCallbacks.push(callback);
-            return state.pausedRAFCallbacks.length;
-        }
-
-        return requestAnimationFrame((timestamp) => {
-            const latestState = messageAnimationStates.get(messageItem);
-
-            // [Fix] 防止元素被移除后仍在运行动画导致 crash
-            if (!latestState || !messageItem.isConnected) {
-                return;
-            }
-
-            if (latestState.isPaused) {
-                latestState.pausedRAFCallbacks.push(callback);
-                return;
-            }
-
-            callback(timestamp);
-        });
+function createPausableRAF(messageItem, frameWindow = null) {
+    const requestFrame = frameWindow ? frameWindow.requestAnimationFrame.bind(frameWindow) : callback => requestAnimationFrame(callback);
+    const cancelFrame = frameWindow ? frameWindow.cancelAnimationFrame.bind(frameWindow)
+        : id => { if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(id); };
+    const state = messageAnimationStates.get(messageItem);
+    const records = new Map();
+    let nextId = 1;
+    const cancel = id => records.get(id)?.cancel();
+    const wrappedRAF = callback => {
+        if (!state || messageAnimationStates.get(messageItem) !== state || !messageItem?.isConnected) return 0;
+        if (records.size >= 4096) throw new RangeError('Paused frame limit exceeded');
+        const record = {
+            id: nextId++, nativeId: null, canceled: false,
+            cancel() {
+                record.canceled = true;
+                if (record.nativeId !== null) cancelFrame(record.nativeId);
+                record.nativeId = null;
+                records.delete(record.id);
+                state.activeRAFRecords.delete(record);
+                const index = state.pausedRAFCallbacks.indexOf(record);
+                if (index >= 0) state.pausedRAFCallbacks.splice(index, 1);
+            },
+            schedule() {
+                if (record.canceled) return;
+                if (state.isPaused) {
+                    if (!state.pausedRAFCallbacks.includes(record)) state.pausedRAFCallbacks.push(record);
+                    return;
+                }
+                record.nativeId = requestFrame(timestamp => {
+                    record.nativeId = null;
+                    if (record.canceled) return;
+                    if (messageAnimationStates.get(messageItem) !== state || !messageItem.isConnected) { record.cancel(); return; }
+                    if (state.isPaused) { record.schedule(); return; }
+                    record.cancel();
+                    callback(timestamp);
+                });
+            },
+        };
+        records.set(record.id, record);
+        state.activeRAFRecords.add(record);
+        record.schedule();
+        return record.id;
     };
-
+    wrappedRAF.cancel = cancel;
     return wrappedRAF;
 }
 
+function registerAnimationMount(messageItem, mount) {
+    const state = messageAnimationStates.get(messageItem);
+    if (!state) return;
+    state.animationMounts.add(mount);
+    mount.own(() => state.animationMounts.delete(mount));
+    if (state.isPaused) mount.pause();
+}
+
+function unregisterAnimationResource(messageItem, resource) {
+    const state = messageAnimationStates.get(messageItem);
+    if (!state) return;
+    for (const key of ['animeInstances', 'threeContexts', 'pixiContexts', 'canvasContexts', 'webAnimations']) {
+        state[key] = state[key].filter(entry => entry !== resource);
+    }
+    if (!state.pixiContexts.length) {
+        state.pixiStarted = false;
+        releasePixiMessageSlot(messageItem);
+    }
+}
+
 function createPausableTimerAPI(messageItem) {
-    const getState = () => messageAnimationStates.get(messageItem);
+    const registration = messageAnimationStates.get(messageItem);
+    const getState = () => messageAnimationStates.get(messageItem) === registration ? registration : null;
 
     const createTimerRecord = (type, callback, delay, args, repeat) => {
         const state = getState();
@@ -1051,6 +1130,10 @@ function unobserveMessage(messageItem) {
         scanTimers.delete(messageItem);
     }
     if (state) {
+        [...state.animationMounts].forEach(mount => {
+            try { mount.revoke(); } catch (error) { console.warn('[Animation] mount revoke failed:', error); }
+        });
+        [...state.activeRAFRecords].forEach(record => record.cancel());
         // [新增] 断开 MutationObserver
         if (state.mutationObserver) {
             state.mutationObserver.disconnect();
@@ -1112,6 +1195,15 @@ function isMessageInHotZone(messageItem, margin = 200) {
         );
     } catch (e) {
         return false;
+    }
+}
+
+function recheckMessageVisibility(messageItem) {
+    if (!chatContainerRef || !messageItem || !messageItem.isConnected) return;
+    if (isMessageInHotZone(messageItem, 200)) {
+        resumeMessageAnimations(messageItem);
+    } else {
+        pauseMessageAnimations(messageItem);
     }
 }
 
@@ -1181,10 +1273,13 @@ publicApi = Object.freeze({
     registerCanvasAnimation,
     destroyPixiMessage,
     isMessagePaused,
+    registerAnimationMount,
+    unregisterAnimationResource,
     createPausableRAF,
     createPausableTimerAPI,
     unobserveMessage,
     isMessageInHotZone,
+    recheckMessageVisibility,
     recheckVisibility,
     destroyVisibilityOptimizer,
     captureWebAnimation,

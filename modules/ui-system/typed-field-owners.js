@@ -141,6 +141,13 @@ function ensureTypedSettingsService() {
     const onExternalSettings = event => {
         if (event.detail?.revision !== undefined) typedSettingsRevision = event.detail.revision;
         const form = document.getElementById('globalSettingsForm');
+        if (event.detail?.source === 'settings-conflict-resync') {
+            if (event.detail?.settings && typeof event.detail.settings === 'object') {
+                typedSettingsBase = Object.freeze({ ...event.detail.settings });
+                getSaveCoordinator(form)?.setDurableBase?.(typedSettingsBase, typedSettingsRevision);
+            }
+            return;
+        }
         const isReload = event.detail?.source === 'settings-reload';
         if (isReload) {
             typedSettingsConflict = null;
@@ -169,6 +176,17 @@ function ensureTypedSettingsService() {
         // external change creates a self-conflict and blocks modal close.
         const isOwnCommit = event.detail?.source === 'settings-save';
         if (!isReload && !isOwnCommit && form?.dataset.vcpSettingsDirty === 'true') {
+            const incoming = event.detail?.settings;
+            if (incoming && typeof incoming === 'object') {
+                const externalChanges = changedPaths(typedSettingsBase, incoming);
+                const pendingOps = [...typedFieldStates].flatMap(s => (!s.disposed && s.pendingPatch) ? patchToPathOps(s.pendingPatch) : []);
+                const overlaps = pendingOps.length === 0 || pendingOps.some(op => externalChanges.some(p => pathsOverlap(op.path, p)));
+                if (!overlaps) {
+                    typedSettingsBase = Object.freeze({ ...incoming });
+                    getSaveCoordinator(form)?.setDurableBase?.(typedSettingsBase, typedSettingsRevision);
+                    return;
+                }
+            }
             typedSettingsConflict = { external: event.detail?.settings, revision: event.detail?.revision };
             form.dataset.vcpSettingsConflict = 'true';
             getSaveCoordinator(form)?.recordCommit?.({ status: 'conflict', code: 'SETTINGS_CONFLICT', currentRevision: event.detail?.revision }, {}, []);
@@ -195,8 +213,18 @@ function ensureTypedSettingsService() {
         const revision = payload?.revision;
         if (revision !== undefined) typedSettingsRevision = revision;
         if (typedSettingsSaveGeneration > 0 && document.getElementById('globalSettingsForm')?.dataset.vcpSettingsDirty === 'true') {
-            typedSettingsConflict = { external: settings, revision };
             const form = document.getElementById('globalSettingsForm');
+            if (settings && typeof settings === 'object') {
+                const externalChanges = changedPaths(typedSettingsBase, settings);
+                const pendingOps = [...typedFieldStates].flatMap(s => (!s.disposed && s.pendingPatch) ? patchToPathOps(s.pendingPatch) : []);
+                const overlaps = pendingOps.length === 0 || pendingOps.some(op => externalChanges.some(p => pathsOverlap(op.path, p)));
+                if (!overlaps) {
+                    typedSettingsBase = Object.freeze({ ...settings });
+                    getSaveCoordinator(form)?.setDurableBase?.(typedSettingsBase, typedSettingsRevision);
+                    return;
+                }
+            }
+            typedSettingsConflict = { external: settings, revision };
             form?.setAttribute('data-vcp-settings-conflict', 'true');
             getSaveCoordinator(form)?.recordCommit?.({ status: 'conflict', code: 'SETTINGS_CONFLICT', currentRevision: revision }, {}, []);
             window.dispatchEvent(new CustomEvent('settings-conflict', { detail: typedSettingsConflict }));
@@ -290,7 +318,15 @@ function ensureTypedSettingsService() {
                     }
                     return { success: true, status: 'success', operationId, currentRevision: typedSettingsRevision };
                 }
-                return { success: false, status, operationId, code: result?.code, error: result?.error || '设置保存失败', currentRevision: result?.currentRevision };
+                return {
+                    success: false,
+                    status,
+                    operationId,
+                    code: result?.code,
+                    error: result?.error || '设置保存失败',
+                    currentRevision: result?.currentRevision,
+                    ...(result?.settings !== undefined ? { settings: result.settings } : {}),
+                };
             };
             const result = typedSettingsSaveChain.then(run, run);
             typedSettingsSaveChain = result.catch(() => {});
@@ -311,6 +347,8 @@ function ensureTypedSettingsService() {
         },
     });
     void window.chatAPI?.loadSettings?.().then(settings => {
+        if (typedSettingsDisposed) return;
+        if (typedSettingsSaveGeneration > 0 || typedSettingsRevision !== null) return;
         if (settings?.__vcpSettingsRevision !== undefined) typedSettingsRevision = settings.__vcpSettingsRevision;
         const { __vcpSettingsRevision, ...snapshot } = settings || {};
         publishExternal(snapshot);
@@ -694,14 +732,21 @@ const TYPED_FIELD_DEFINITIONS = Object.freeze({
     // The model-selection button still uses the shared legacy modal, but the
     // canonical text value can already use the single typed save owner.
     topicSummaryModel: { path: 'topicSummaryModel', kind: 'string' },
+    mermaidRepairModel: { path: 'mermaidRepairModel', kind: 'string', trimValue: true },
+    enableInputOptimization: { path: 'enableInputOptimization', kind: 'boolean' },
+    inputOptimizationModel: { path: 'inputOptimizationModel', kind: 'string', trimValue: true },
+    musicLyricsTranslateModel: { path: 'musicLyricsTranslateModel', kind: 'string', trimValue: true },
+    desktopWidgetModel: { path: 'desktopWidgetModel', kind: 'string', trimValue: true },
     enableContextCompaction: { path: 'enableContextCompaction', kind: 'boolean' },
     contextCompactionModel: { path: 'contextCompactionModel', kind: 'string', trimValue: true },
+    contextCompactionFallbackModel: { path: 'contextCompactionFallbackModel', kind: 'string', trimValue: true },
     contextCompactionPrompt: { path: 'contextCompactionPrompt', kind: 'string' },
     contextCompactionSendPrompt: { path: 'contextCompactionSendPrompt', kind: 'string' },
     contextCompactionMainPrompt: { path: 'contextCompactionMainPrompt', kind: 'string' },
     voiceInputMode: { path: 'voiceInputMode', kind: 'string', fallback: 'windows_voice_typing' },
     localSttLanguage: { path: 'localSttLanguage', kind: 'string', fallback: 'auto' },
     voiceInputShortcut: { path: 'voiceInputShortcut', kind: 'string', fallback: 'F7', trimValue: true },
+    gpuPreference: { path: 'gpuPreference', kind: 'string', fallback: 'auto' },
     streamAnimationPreset: { path: 'streamAnimationPreset', kind: 'string', fallback: 'slide-left' },
     streamAnimationDurationMs: { path: 'streamAnimationDurationMs', kind: 'number', fallback: 500 },
     streamAnimationCustomCss: { path: 'streamAnimationCustomCss', kind: 'string' },
@@ -787,8 +832,10 @@ function mountTypedFieldOwner(root, form) {
         set('userNameTextColor', settings.userNameTextColor || '#ffffff');
         set('userNameTextColorText', fieldRestore('userNameTextColorText', settings) ?? '');
         set('continueWritingPrompt', settings.continueWritingPrompt);
+        check('enableInputOptimization', settings.enableInputOptimization !== false);
         check('enableContextCompaction', settings.enableContextCompaction === true);
         set('contextCompactionModel', settings.contextCompactionModel ?? '');
+        set('contextCompactionFallbackModel', settings.contextCompactionFallbackModel ?? '');
         set('contextCompactionPrompt', settings.contextCompactionPrompt ?? '');
         set('contextCompactionSendPrompt', settings.contextCompactionSendPrompt ?? '');
         set('contextCompactionMainPrompt', settings.contextCompactionMainPrompt ?? '');
@@ -806,6 +853,9 @@ function mountTypedFieldOwner(root, form) {
         set('voiceInputMode', settings.voiceInputMode || 'windows_voice_typing');
         set('localSttLanguage', settings.localSttLanguage || 'auto');
         set('voiceInputShortcut', fieldRestore('voiceInputShortcut', settings) ?? '');
+        set('musicLyricsTranslateModel', settings.musicLyricsTranslateModel ?? '');
+        set('desktopWidgetModel', settings.desktopWidgetModel ?? '');
+        set('gpuPreference', ['auto', 'high-performance', 'low-power'].includes(settings.gpuPreference) ? settings.gpuPreference : 'auto');
         set('streamAnimationPreset', settings.streamAnimationPreset || 'slide-left');
         set('streamAnimationDurationMs', settings.streamAnimationDurationMs ?? 500);
         set('streamAnimationDurationValue', `${settings.streamAnimationDurationMs ?? 500}ms`);
@@ -901,12 +951,13 @@ function mountTypedFieldOwner(root, form) {
                         coordinator?.setDurableBase?.(typedSettingsBase, typedSettingsRevision);
                         typedSettingsConflict = null;
                         delete form.dataset.vcpSettingsConflict;
+                        coordinator?.clearConflict?.();
                         // Settle the superseded operation before scheduling the
                         // rebased patch; otherwise coordinator.flush() would
                         // wait forever on the original conflict operation.
                         publish(false, '已基于最新设置重放草稿', 'stale', operationId);
                         setStatus('dirty', { dirty: true, operationId });
-                        if (!state.timer) schedule();
+                        if (!state.timer) schedule(0);
                         return;
                     }
                     typedSettingsConflict = { external: result.settings, revision: result.currentRevision, overlap: true };

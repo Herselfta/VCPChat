@@ -2,28 +2,40 @@
 
 // 单聊：话题、聊天记录、发送与流式事件、附件（粘贴/拖拽/选择）、聊天记录文件监听。
 // 主进程：modules/ipc/chatHandlers.js、main.js（export-topic-as-markdown、watcher:*）、modules/ipc/musicHandlers.js（add-file-to-input）
-const { invoke, on, onSignal } = require('../core/define');
+const { invoke, on, send } = require('../core/define');
 
 module.exports = {
-    handlers: ['modules/ipc/chatHandlers.js', 'main.js'],
+    handlers: ['modules/ipc/chatHandlers.js', 'modules/ipc/topicLibraryHandlers.js', 'main.js'],
     roles: ['chat'],
     api: {
         // 话题
+        openTopicLibrary: send('open-topic-library', 'scope', 'sortPreferences'),
+        openScholar: send('open-scholar'),
+        updateTopicLibrarySort: send('topic-library:sort-source-changed', 'sortPreferences'),
+        getTopicActivityTimes: invoke('get-topic-activity-times', 'itemId', 'topicIds'),
+        onTopicActivityChanged: on('topic-activity-changed'),
+        onAgentTopicsChanged: on('agent-topics-changed'),
+        onTopicLibraryOwnerChanged: on('topic-library:owner-changed'),
+        getTopicLibraryClassificationActivity: invoke('topic-library:classification-activity'),
+        assignTopicLibraryCategory: invoke('topic-library:main-assign-category', 'request'),
         getAgentTopics: invoke('get-agent-topics', 'agentId'),
-        createNewTopicForAgent: invoke('create-new-topic-for-agent', 'agentId', 'topicName', 'isBranch', 'locked'),
+        createNewTopicForAgent: invoke('create-new-topic-for-agent', 'agentId', 'topicName', 'isBranch'),
         saveAgentTopicTitle: invoke('save-agent-topic-title', 'agentId', 'topicId', 'newTitle'),
         regenerateAgentTopicTitle: invoke('regenerate-agent-topic-title', 'agentId', 'topicId'),
+        saveAgentTopicMarker: invoke('save-agent-topic-marker', 'agentId', 'topicId', 'marker'),
+        getTopicMarkerSettings: invoke('get-topic-marker-settings'),
+        saveTopicMarkerSettings: invoke('save-topic-marker-settings', 'settings'),
+        onTopicMarkerSettingsUpdated: on('topic-marker-settings-updated'),
         deleteTopic: invoke('delete-topic', 'agentId', 'topicId'),
-        toggleTopicLock: invoke('toggle-topic-lock', 'agentId', 'topicId'),
         setTopicUnread: invoke('set-topic-unread', 'agentId', 'topicId', 'unread'),
         getUnreadTopicCounts: invoke('get-unread-topic-counts'),
         saveTopicOrder: invoke('save-topic-order', 'agentId', 'orderedTopicIds'),
         searchTopicsByContent: invoke('search-topics-by-content', 'itemId', 'itemType', 'searchTerm'),
         exportTopicAsMarkdown: invoke('export-topic-as-markdown', 'exportData'),
-        onCreateUnlockedTopic: onSignal('create-unlocked-topic'),
 
         // 聊天记录
         getChatHistory: invoke('get-chat-history', 'agentId', 'topicId'),
+        getTopicOutline: invoke('get-topic-outline', 'ownerId', 'topicId', 'mode'),
         saveChatHistory: invoke('save-chat-history', 'agentId', 'topicId', 'history', 'options'),
         getOriginalMessageContent: invoke('get-original-message-content', 'itemId', 'itemType', 'topicId', 'messageId'),
         onHistoryFileUpdated: on('history-file-updated'),
@@ -59,11 +71,16 @@ module.exports = {
         interruptVcpRequest: invoke('interrupt-vcp-request', 'data'),
         setToolLoopCompressionReady: invoke('tool-loop:compression-ready', 'messageId', 'needed'),
 
-        // 附件
+        // 附件与按话题草稿
         handleFilePaste: invoke('handle-file-paste', 'agentId', 'topicId', 'fileData'),
         handleTextPasteAsFile: invoke('handle-text-paste-as-file', 'agentId', 'topicId', 'textContent'),
         handleFileDrop: invoke('handle-file-drop', 'agentId', 'topicId', 'droppedFilesData').roles('chat', 'desktop'),
-        selectFilesToSend: invoke('select-files-to-send', 'agentId', 'topicId'),
+        selectFilesToSend: invoke('select-files-to-send', (agentId, topicId, options) => (
+            options === undefined ? [agentId, topicId] : [agentId, topicId, options]
+        )),
+        resolveSourceLinks: invoke('resolve-source-links', (agentId, topicId, paths, options = {}) => [agentId, topicId, paths, options]),
         onAddFileToInput: on('add-file-to-input'),
+        takeComposerDrafts: invoke('composer-drafts:take'),
+        patchComposerDrafts: send('composer-drafts:patch', 'patch'),
     },
 };

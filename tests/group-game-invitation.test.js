@@ -15,6 +15,7 @@ async function fixture(t, mode, stream) {
     const localRequire = createRequire(filename);
     const requests = [], trajectories = [];
     let requestHook = null;
+    let responseFactory = null;
     let activeRules = [];
     const module = { exports: {} };
     const sandbox = {
@@ -26,6 +27,7 @@ async function fixture(t, mode, stream) {
             if (options.signal?.aborted) {
                 throw Object.assign(new Error('The operation was aborted'), { name: 'AbortError' });
             }
+            if (responseFactory) return responseFactory();
             if (!stream) return new Response(JSON.stringify({
                 choices: [{ message: { content: 'RAW_PRIVATE_RESPONSE' } }],
             }), { headers: { 'Content-Type': 'application/json' } });
@@ -59,6 +61,7 @@ async function fixture(t, mode, stream) {
     };
     vm.runInNewContext(fs.readFileSync(filename, 'utf8'), sandbox, { filename });
     const api = module.exports;
+    let hostedPreferences = {};
     localRequire('../modules/services/conversationContext').initialize({
         load: owner => {
             assert.equal(owner.type, 'group');
@@ -66,7 +69,7 @@ async function fixture(t, mode, stream) {
         },
         update: (owner, mutate) => api.mutateGroupConfig(owner.id, mutate),
         workspace: () => ({ workspaces: [], activeWorkspaceId: null }),
-        rules: async () => ({ rules: activeRules }),
+        rules: async () => ({ rules: activeRules, ...hostedPreferences }),
     });
     const settingsFile = path.join(root, 'settings.json');
     await fsp.writeFile(settingsFile, JSON.stringify({
@@ -89,15 +92,48 @@ async function fixture(t, mode, stream) {
     await api.appendGroupHistoryMessage(groupId, topicId, {
         id: 'latest', role: 'user', name: '玩家', content: 'LATEST_PUBLIC',
     });
-    const invoke = options => api.handleInviteAgentToSpeak(
-        groupId, topicId, 'a', undefined,
+    const invoke = (options, onEvent) => api.handleInviteAgentToSpeak(
+        groupId, topicId, 'a', onEvent,
         async () => ({ id: 'a', name: 'Agent A', model: 'test', systemPrompt: 'PERSONA', streamOutput: stream }),
         { skipSummary: true, ...options },
     );
     return { api, root, groupId, topicId, invoke, requests, trajectories,
         setRequestHook(hook) { requestHook = hook; },
-        setRules(rules) { activeRules = rules; } };
+        setResponse(factory) { responseFactory = factory; },
+        setRules(rules) { activeRules = rules; },
+        setHostedPreferences(preferences) { hostedPreferences = preferences; } };
 }
+for (const mode of ['sequential', 'invite_only']) {
+    for (const failure of ['http', 'split-stream']) {
+        test(`${mode} shows a readable ${failure} error`, async t => {
+            const f = await fixture(t, mode, true);
+            const body = JSON.stringify({ error: { message: '模拟限流', status: 429 } });
+            f.setResponse(() => {
+                if (failure === 'http') return new Response(body, { status: 429 });
+                const encoder = new TextEncoder();
+                return new Response(new ReadableStream({
+                    start(controller) {
+                        controller.enqueue(encoder.encode('data: ' + body.slice(0, 18)));
+                        controller.enqueue(encoder.encode(body.slice(18) + '\n\ndata: [DONE]\n\n'));
+                        controller.close();
+                    },
+                }), { headers: { 'Content-Type': 'text/event-stream' } });
+            });
+            const events = [];
+            const onEvent = event => events.push(event);
+            if (mode === 'invite_only') await f.invoke({}, onEvent);
+            else await f.api.handleGroupChatMessage(f.groupId, f.topicId,
+                { id: 'probe', originalUserText: 'hello', content: { text: 'hello' } }, onEvent,
+                async id => ({ id, name: 'Agent A', model: 'test', streamOutput: true }));
+            assert.equal(f.requests.length, 1);
+            const visible = events.findLast(event => event.type === 'end' || event.type === 'error');
+            assert.match(visible?.error ?? '', /HTTP 429：模拟限流/);
+            const history = await f.api.getGroupChatHistory(f.groupId, f.topicId);
+            assert.match(history.at(-1).content, /HTTP 429：模拟限流/);
+        });
+    }
+}
+
 for (const stream of [false, true]) {
     test(`game ${stream ? '流式' : '非流式'}：私有invite仅在本次请求，原始回复不入公共历史或轨迹`, async t => {
         const f = await fixture(t, 'game', stream);
@@ -669,5 +705,54 @@ for (const mode of ['invite_only', 'sequential']) {
         assert.equal(admission.leases.size, 0);
         assert.deepEqual(admission.snapshot(scope), []);
         assert.equal(f.requests.filter(body => Array.isArray(body.messages)).length, 1);
+    });
+}
+
+for (const mode of ['sequential', 'invite_only']) {
+    test(`${mode}: persists parallel hosted FC locally and replays only its receipt and prose`, async t => {
+        const f = await fixture(t, mode, true);
+        await f.api.mutateGroupConfig(f.groupId, config => ({ ...config, contextMessageWindowSize: 2 }));
+        const receipt = '<<<[VCP_TOOL_BATCH_START:r]>>>\nreceipt-r\n<<<[VCP_TOOL_BATCH_END:r]>>>\n';
+        const calls = ['a0', 'b1'].map((id, index) => ({ index, id, type: 'function', function: { name: 'vcptools', arguments: '{' } }));
+        const deltas = [{ tool_calls: calls }, { tool_calls: [1, 0].map(index => ({ index, function: { arguments: '}' } })) }, { content: receipt }, { content: 'final' }];
+        f.setResponse(() => new Response(deltas.map(delta => `data: ${JSON.stringify({ choices: [{ delta }] })}\n\n`).join('') + (mode === 'sequential' ? '' : 'data: [DONE]\n\n'), { headers: { 'Content-Type': 'text/event-stream' } }));
+        const turn = id => mode === 'invite_only' ? f.invoke({}, () => {}) : f.api.handleGroupChatMessage(f.groupId, f.topicId,
+            { id, originalUserText: id, content: { text: id } }, () => {}, async agentId => ({ id: agentId, name: 'Agent A', model: 'test', streamOutput: true }));
+        await turn('one');
+        const history = await f.api.getGroupChatHistory(f.groupId, f.topicId);
+        const segments = history.at(-1).assistantSegments;
+        assert.ok(Array.isArray(segments));
+        const persistedCalls = segments.flatMap(segment => segment.tool_calls || []);
+        assert.deepEqual(persistedCalls.map(c => [c.id, c.function.arguments]), [['a0', '{}'], ['b1', '{}']]);
+
+        await turn('two');
+        const messages = f.requests.at(-1).messages;
+        assert.ok(messages.every(m => m.role !== 'tool' && !Object.hasOwn(m, 'tool_calls')
+            && !Object.hasOwn(m, 'tool_call_id')));
+        const replayed = messages.filter(m => m.role === 'user' && typeof m.content === 'string'
+            && m.content.includes('receipt-r'));
+        assert.equal(replayed.length, 1);
+        assert.equal(replayed[0].content.trim(), receipt.trim());
+        const prose = messages[messages.indexOf(replayed[0]) + 1];
+        assert.equal(prose?.role, 'assistant');
+        assert.match(prose.content[0].text, /^\[Agent A的发言\]:\s*final$/);
+        assert.doesNotMatch(JSON.stringify(messages), /assistantSegments/);
+    });
+}
+
+for (const mode of ['sequential', 'invite_only']) {
+    test(`${mode} uses scoped native tool description in the actual group request`, async t => {
+        const f = await fixture(t, mode, false);
+        const description = 'Group-specific native FC instructions.';
+        f.setHostedPreferences({ hostedNativeFcEnabled: true, hostedNativeFcScope: 'group', hostedNativeFcDescription: description });
+        if (mode === 'invite_only') await f.invoke({}, () => {});
+        else await f.api.handleGroupChatMessage(f.groupId, f.topicId,
+            { id: 'probe-fc', originalUserText: 'hello', content: { text: 'hello' } }, () => {},
+            async id => ({ id, name: 'Agent A', model: 'test', streamOutput: false }));
+        assert.equal(f.requests.length, 1);
+        const [body] = f.requests;
+        assert.equal(body.tools[0].function.description, description);
+        assert.equal(body.vcpchatExtensions.hostedNativeFc, 'vcptools-v1');
+        assert.ok(!JSON.stringify(body.messages).includes(description));
     });
 }

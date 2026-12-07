@@ -1,3 +1,4 @@
+const { vcpServerEndpoint } = require('../utils/vcpServerRoutes');
 // modules/ipc/groupChatHandlers.js
 const { ipcMain } = require('electron');
 const path = require('path');
@@ -120,8 +121,7 @@ function initialize(mainWindow, context) {
                         const settingsPath = path.join(path.dirname(USER_DATA_DIR), 'settings.json');
                         const settings = await fs.pathExists(settingsPath) ? await fs.readJson(settingsPath) : {};
                         if (settings?.vcpServerUrl) {
-                            const parsed = new URL(settings.vcpServerUrl);
-                            const modelsUrl = new URL('/v1/models', `${parsed.protocol}//${parsed.host}`).toString();
+                            const modelsUrl = vcpServerEndpoint(settings.vcpServerUrl, 'models');
                             const headers = settings.vcpApiKey
                                 ? { Authorization: `Bearer ${settings.vcpApiKey}` }
                                 : {};
@@ -255,7 +255,7 @@ function initialize(mainWindow, context) {
             return { success: true };
         } catch (error) {
             console.error(`[Main IPC] 保存群组 ${groupId} 话题 ${topicId} 聊天历史失败:`, error);
-            return { success: false, error: error.message };
+            return { success: false, error: error.message, code: error.code };
         }
     });
 
@@ -299,7 +299,8 @@ function initialize(mainWindow, context) {
                 );
             }
 
-            await groupChat.handleInviteAgentToSpeak(groupId, topicId, invitedAgentId, sendStreamChunkToRenderer, getAgentConfigById);
+            const result = await groupChat.handleInviteAgentToSpeak(groupId, topicId, invitedAgentId, sendStreamChunkToRenderer, getAgentConfigById);
+            if (result?.error) return { success: false, error: result.error, status: result.status };
             return { success: true, message: "Agent invitation processing started." };
         } catch (error) {
             console.error(`[Main IPC] Error in inviteAgentToSpeak handler for Group ${groupId}, Agent ${invitedAgentId}:`, error);

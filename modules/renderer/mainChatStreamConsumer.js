@@ -1,5 +1,6 @@
-import { normalizeStreamChunk } from '../chat/contentRuntime.js';
+import { createNativeToolCallStream } from '../chat/nativeToolCallStream.js';
 import { findToolReturnBoundary } from './toolReturnBoundary.js';
+import { splitLeadingReceipt } from '../chat/hostedToolHistory.js';
 
 const terminalTypes = new Set(['completed', 'failed', 'cancelled', 'discarded']);
 
@@ -13,7 +14,7 @@ const buildMessage = event => {
         admissionToken: context.admissionToken,
         avatarUrl: context.avatarUrl,
         avatarColor: context.avatarColor,
-        content: event.type === 'agent_thinking' ? '思考中...' : '',
+        content: event.type === 'agent_thinking' ? '思考中' : '',
         timestamp: Date.now(),
         isThinking: event.type === 'agent_thinking',
         isGroupMessage: context.isGroupMessage || false,
@@ -32,6 +33,16 @@ export function createMainChatStreamConsumer(initialEvent, capabilities) {
     let preparedType = null;
     const projection = capabilities.resolveProjection?.(messageId) || null;
     let accumulatedText = '';
+    const nativeCalls = createNativeToolCallStream();
+    let tool_calls = [];
+    let pendingHostedOffset = null;
+    let lastHostedReceiptEnd = 0;
+
+    function currentToolBoundary() {
+        if (pendingHostedOffset !== null || nativeCalls.hasPending()) return 0;
+        const boundary = findToolReturnBoundary(accumulatedText);
+        return boundary >= lastHostedReceiptEnd ? boundary : 0;
+    }
     let checkedBoundary = 0;
     let checkingBoundary = false;
     let active = true;
@@ -62,7 +73,9 @@ export function createMainChatStreamConsumer(initialEvent, capabilities) {
         Promise.resolve().then(() => {
             if (!active) return;
             return capabilities.onStreamContextGrowth({
-                messageId, context, text: accumulatedText, isActive: () => active,
+                messageId, context, text: accumulatedText,
+                tool_calls: nativeCalls.hasPending() ? [...tool_calls, ...nativeCalls.snapshotPending()] : tool_calls,
+                isActive: () => active,
             });
         }).catch(error => capabilities.reportError?.('[ContextCompaction] Ready check failed', error))
             .finally(() => {
@@ -73,15 +86,15 @@ export function createMainChatStreamConsumer(initialEvent, capabilities) {
 
     function checkToolReturn() {
         if (!active || checkingBoundary || context.isGroupMessage || context.groupId) return;
-        const boundary = findToolReturnBoundary(accumulatedText);
+        const boundary = currentToolBoundary();
         if (!boundary || boundary <= checkedBoundary) return;
         checkedBoundary = boundary;
         checkingBoundary = true;
-        const isCurrentBoundary = () => active && findToolReturnBoundary(accumulatedText) === boundary;
+        const isCurrentBoundary = () => active && currentToolBoundary() === boundary;
         Promise.resolve().then(() => {
             if (!isCurrentBoundary()) return;
             return capabilities.onToolReturnBoundary?.({
-                messageId, context, text: accumulatedText,
+                messageId, context, text: accumulatedText, tool_calls,
                 isActive: isCurrentBoundary,
             });
         }).catch(error => capabilities.reportError?.('[ContextCompaction] Boundary check failed', error))
@@ -94,7 +107,15 @@ export function createMainChatStreamConsumer(initialEvent, capabilities) {
 
     return Object.freeze({
         surfaceGeneration: capabilities.getSurfaceGeneration?.(),
-        normalizeChunk: normalizeStreamChunk,
+        normalizeChunks(chunk) {
+            const normalized = nativeCalls.push(chunk);
+            if (nativeCalls.hasPending()) {
+                demandVersion += 1;
+                checkDemand();
+            }
+            return normalized;
+        },
+        flushChunks: nativeCalls.flush,
         async prepare(event) {
             context = { ...context, ...(event.context || {}) };
             if (preparedType === null) {
@@ -109,9 +130,24 @@ export function createMainChatStreamConsumer(initialEvent, capabilities) {
                 if (terminal) projection.settle?.({ event, finalized: event.outcome?.persistence?.value, context, messageId });
                 return;
             }
+            if (event.type === 'hosted_tool_calls') {
+                tool_calls = [...tool_calls, ...event.tool_calls];
+                pendingHostedOffset = accumulatedText.length;
+                (projection?.append || capabilities.append)(messageId, { vcpHostedToolCalls: event.tool_calls }, context, operationId);
+                demandVersion += 1;
+                checkDemand();
+            }
             if (event.type === 'chunk') {
                 (projection?.append || capabilities.append)(messageId, event.text, context, operationId);
                 accumulatedText += event.text;
+                if (pendingHostedOffset !== null) {
+                    const sealed = splitLeadingReceipt(accumulatedText.slice(pendingHostedOffset));
+                    if (sealed) {
+                        lastHostedReceiptEnd = pendingHostedOffset + sealed.receipt.length
+                            + sealed.raw.indexOf(sealed.receipt);
+                        pendingHostedOffset = null;
+                    }
+                }
                 demandVersion += 1;
                 checkDemand();
                 checkToolReturn();
@@ -124,7 +160,7 @@ export function createMainChatStreamConsumer(initialEvent, capabilities) {
                 context,
                 error: event.outcome?.transport?.error || event.outcome?.persistence?.error || null,
             });
-            if (event.type === 'failed') capabilities.renderError?.({ event, finalized, context });
+            if (event.type === 'failed') capabilities.renderError?.({ event, finalized, context, messageId });
             projection?.settle?.({ event, finalized, context, messageId, streamOperationId: operationId });
             const settledEvent = event.type === 'end'
                 ? { ...event, type: event.finish_reason === 'cancelled' ? 'cancelled' : 'completed' }
@@ -138,17 +174,21 @@ export function createMainChatStreamConsumer(initialEvent, capabilities) {
             if (terminal.phase === 'projection') {
                 throw terminal.error || new Error(`Stream projection failed: ${messageId}`);
             }
-            let fullResponse = terminal.fullResponse || value.snapshot?.text || '';
+            let assistantSegments = value.snapshot?.assistantSegments;
+            let fullResponse = assistantSegments ? value.snapshot.text : (terminal.fullResponse || value.snapshot?.text || '');
             const error = terminal.error?.message || terminal.error || '';
-            if (terminal.kind === 'failed' && fullResponse.trim()) {
-                fullResponse += `\n\n> [!WARNING]\n> **流式响应中断**: ${error || '未知连接错误'}。已保存已接收的部分内容。`;
+            if (terminal.kind === 'failed' && (fullResponse.trim() || assistantSegments)) {
+                const warning = `\n\n> [!WARNING]\n> **流式响应中断**: ${error || '未知连接错误'}。已保存已接收的部分内容。`;
+                fullResponse += warning;
+                if (assistantSegments) assistantSegments = [...assistantSegments, { content: warning }];
             }
             const projectTerminal = projection?.projectTerminal || capabilities.projectTerminal;
             const projected = await projectTerminal(
                 messageId,
                 terminal.kind === 'completed' ? (terminal.finishReason || 'completed') : terminal.kind,
                 terminal.context || context,
-                { fullResponse, error, streamOperationId: operationId },
+                { fullResponse, error, streamOperationId: operationId, usage: terminal.kind === 'completed' ? terminal.usage : undefined,
+                    ...(assistantSegments ? { assistantSegments } : {}) },
             );
             if (!projected) throw new Error(`Stream terminal projection failed: ${messageId}`);
 

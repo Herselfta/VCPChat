@@ -18,6 +18,8 @@ document.addEventListener('DOMContentLoaded', () => {
     const AppDataPath = 'AppData/';
     let currentHistory = [];
     let currentHistoryPath = '';
+    let historyLoad = 0;
+    let historySaving = false;
     let allAgents = {};
     let allGroups = {};
     let allSettings = {};
@@ -37,26 +39,22 @@ document.addEventListener('DOMContentLoaded', () => {
             const agents = {};
             const groups = {};
 
-            // If combinedItemOrder doesn't exist, build it from existing directories
-            let combinedItemOrder = settings.combinedItemOrder;
-            if (!combinedItemOrder || !Array.isArray(combinedItemOrder)) {
-                combinedItemOrder = [];
-
-                // Scan Agents directory
-                const agentDirs = await window.api.listDir(`${AppDataPath}Agents`);
-                if (agentDirs && Array.isArray(agentDirs)) {
-                    for (const agentId of agentDirs) {
-                        combinedItemOrder.push({ type: 'agent', id: agentId });
-                    }
-                }
-
-                // Scan AgentGroups directory
-                const groupDirs = await window.api.listDir(`${AppDataPath}AgentGroups`);
-                if (groupDirs && Array.isArray(groupDirs)) {
-                    for (const groupId of groupDirs) {
-                        combinedItemOrder.push({ type: 'group', id: groupId });
-                    }
-                }
+            // 与主程序侧栏一致：combinedItemOrder 只记录用户拖动过的顺序，
+            // 新装或新建后未拖动的 Agent/群组不在其中，仍要从目录补全
+            const savedOrder = Array.isArray(settings.combinedItemOrder) ? settings.combinedItemOrder : [];
+            const scannedItems = [];
+            for (const [type, dir] of [['agent', 'Agents'], ['group', 'AgentGroups']]) {
+                const ids = await window.api.listDir(`${AppDataPath}${dir}`);
+                if (Array.isArray(ids)) ids.forEach(id => scannedItems.push({ type, id }));
+            }
+            const scannedKeys = new Set(scannedItems.map(item => `${item.type}_${item.id}`));
+            const placedKeys = new Set();
+            const combinedItemOrder = [];
+            for (const item of [...savedOrder, ...scannedItems]) {
+                const key = `${item?.type}_${item?.id}`;
+                if (!scannedKeys.has(key) || placedKeys.has(key)) continue;
+                placedKeys.add(key);
+                combinedItemOrder.push({ type: item.type, id: item.id });
             }
 
             for (const item of combinedItemOrder) {
@@ -84,7 +82,12 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
             }
 
-            // Update settings with the combinedItemOrder if it was constructed
+            // 从未拖动过时，主程序按名称排列
+            if (savedOrder.length === 0) {
+                const nameOf = item => (item.type === 'agent' ? agents[item.id] : groups[item.id])?.name || '';
+                combinedItemOrder.sort((a, b) => nameOf(a).localeCompare(nameOf(b), 'zh-Hans-CN'));
+            }
+            // 仅用于本窗口显示，不写回 settings.json
             settings.combinedItemOrder = combinedItemOrder;
 
             allSettings = settings;
@@ -138,11 +141,11 @@ document.addEventListener('DOMContentLoaded', () => {
                 groupsListEl.appendChild(listItem);
             }
             
-            listItem.addEventListener('click', () => handleSidebarClick(itemData));
+            listItem.addEventListener('click', () => handleSidebarClick(itemData, item.type));
         });
     }
 
-    function handleSidebarClick(itemData) {
+    function handleSidebarClick(itemData, itemType) {
         switchTab('chat-history');
         chatHistoryEl.innerHTML = '';
         jsonEditorEl.innerHTML = '';
@@ -154,40 +157,150 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
 
+        // topics 数组的顺序就是主程序侧栏的顺序（新话题在前，拖动后保存），照原样显示。
+        // 话题很多时在主程序侧栏里拖动不便，这里可以拖动或置顶/置底后整体保存。
+        const toolbar = document.createElement('div');
+        toolbar.classList.add('topic-order-toolbar');
+        const status = document.createElement('span');
+        status.classList.add('topic-order-status');
+        status.textContent = 'Drag topics or use Top / Bottom, then save the order.';
+        const makeButton = (label, className) => {
+            const button = document.createElement('button');
+            button.textContent = label;
+            button.className = className;
+            return button;
+        };
+        const saveButton = makeButton('Save Order', 'action-button primary topic-order-save');
+        const revertButton = makeButton('Revert', 'action-button topic-order-revert');
+        toolbar.append(status, revertButton, saveButton);
+
         const topicsList = document.createElement('ul');
         topicsList.classList.add('topics-list');
-        
-        // Sort topics by createdAt timestamp, newest first
-        const sortedTopics = [...itemData.topics].sort((a, b) => b.createdAt - a.createdAt);
 
-        sortedTopics.forEach(topic => {
-            const topicItem = document.createElement('li');
-            topicItem.textContent = `${topic.name} (${topic.id})`;
-            topicItem.addEventListener('click', (e) => {
-                e.stopPropagation();
-                loadChatHistory(itemData.id, topic.id);
+        const topicById = new Map(itemData.topics.map(topic => [topic.id, topic]));
+        let savedOrder = itemData.topics.map(topic => topic.id);
+        let order = [...savedOrder];
+        let draggedId = null;
+
+        const moveTopic = (id, toIndex) => {
+            const from = order.indexOf(id);
+            if (from === -1) return;
+            order.splice(from, 1);
+            order.splice(Math.max(0, Math.min(toIndex, order.length)), 0, id);
+            renderTopics();
+        };
+
+        function renderTopics() {
+            topicsList.innerHTML = '';
+            order.forEach(id => {
+                const topic = topicById.get(id);
+                const topicItem = document.createElement('li');
+                topicItem.dataset.topicId = id;
+                topicItem.draggable = true;
+                const label = document.createElement('span');
+                label.classList.add('topic-label');
+                label.textContent = `${topic.name} (${topic.id})`;
+                const topButton = makeButton('Top', 'topic-move-button topic-move-top');
+                const bottomButton = makeButton('Bottom', 'topic-move-button topic-move-bottom');
+                topButton.addEventListener('click', e => { e.stopPropagation(); moveTopic(id, 0); });
+                bottomButton.addEventListener('click', e => { e.stopPropagation(); moveTopic(id, order.length); });
+                topicItem.append(label, topButton, bottomButton);
+                topicItem.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    loadChatHistory(itemData.id, topic.id);
+                });
+                topicItem.addEventListener('dragstart', e => {
+                    draggedId = id;
+                    if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move';
+                });
+                topicItem.addEventListener('dragover', e => {
+                    if (draggedId && draggedId !== id) e.preventDefault();
+                });
+                topicItem.addEventListener('drop', e => {
+                    e.preventDefault();
+                    if (!draggedId || draggedId === id) return;
+                    const rect = topicItem.getBoundingClientRect();
+                    const after = e.clientY > rect.top + rect.height / 2;
+                    const source = draggedId;
+                    draggedId = null;
+                    order.splice(order.indexOf(source), 1);
+                    order.splice(order.indexOf(id) + (after ? 1 : 0), 0, source);
+                    renderTopics();
+                });
+                topicItem.addEventListener('dragend', () => { draggedId = null; });
+                topicsList.appendChild(topicItem);
             });
-            topicsList.appendChild(topicItem);
+            const changed = order.some((id, index) => id !== savedOrder[index]);
+            saveButton.disabled = !changed;
+            revertButton.disabled = !changed;
+        }
+
+        revertButton.addEventListener('click', () => {
+            order = [...savedOrder];
+            renderTopics();
+        });
+        saveButton.addEventListener('click', async () => {
+            saveButton.disabled = true;
+            try {
+                const topics = await saveTopicOrder(itemData.id, itemType, order);
+                itemData.topics = topics;
+                topics.forEach(topic => topicById.set(topic.id, topic));
+                savedOrder = topics.map(topic => topic.id);
+                order = [...savedOrder];
+                renderTopics();
+                status.textContent = 'Order saved. Reselect this item in VCPChat to see it.';
+            } catch (error) {
+                console.error('Failed to save topic order:', error);
+                status.textContent = `Could not save order: ${error.message}`;
+                saveButton.disabled = false;
+            }
         });
 
-        chatHistoryEl.appendChild(topicsList);
+        renderTopics();
+        chatHistoryEl.append(toolbar, topicsList);
+    }
+
+    // 与主程序 save-topic-order 相同：保存时重读配置，只按 id 重排 topics，话题对象原样保留。
+    // 本窗口打开后才新建的话题不在 order 里，按主程序新话题在前的约定放到最前。
+    async function saveTopicOrder(itemId, itemType, orderedIds) {
+        const configPath = itemType === 'group'
+            ? `${AppDataPath}AgentGroups/${itemId}/config.json`
+            : `${AppDataPath}Agents/${itemId}/config.json`;
+        const configStr = await window.api.readFile(configPath);
+        if (!configStr) throw new Error('Could not read config file');
+        const config = JSON.parse(configStr);
+        if (!Array.isArray(config.topics)) throw new Error("'topics' is not an array");
+        const remaining = new Map(config.topics.map(topic => [topic.id, topic]));
+        const ordered = [];
+        orderedIds.forEach(id => {
+            if (remaining.has(id)) {
+                ordered.push(remaining.get(id));
+                remaining.delete(id);
+            }
+        });
+        config.topics = [...remaining.values(), ...ordered];
+        const result = await window.api.writeFile(configPath, JSON.stringify(config, null, 2));
+        if (!result.success) throw new Error(result.error || 'Failed to write config');
+        return config.topics;
     }
 
     async function loadChatHistory(itemId, topicId) {
-        chatHistoryEl.innerHTML = `<p>Loading history for ${topicId}...</p>`;
-        currentHistoryPath = `${AppDataPath}UserData/${itemId}/topics/${topicId}/history.json`;
-        
+        const load = ++historyLoad;
+        const file = `${AppDataPath}UserData/${itemId}/topics/${topicId}/history.json`;
+        currentHistoryPath = '';
+        chatHistoryEl.textContent = 'Loading history…';
+        jsonEditorEl.textContent = '';
         try {
-            const historyStr = await window.api.readFile(currentHistoryPath);
-            if (!historyStr) throw new Error('History file is empty or could not be read.');
-            
-            currentHistory = JSON.parse(historyStr);
-            renderChatHistory(currentHistory);
-            renderJsonEditor(currentHistory);
+            const history = JSON.parse(await window.api.readFile(file));
+            if (!Array.isArray(history)) throw new Error('History must be a JSON array.');
+            if (load !== historyLoad) return;
+            currentHistoryPath = file;
+            currentHistory = history;
+            renderChatHistory(history);
+            renderJsonEditor();
         } catch (error) {
-            console.error(`Error loading history for ${itemId}/${topicId}:`, error);
-            chatHistoryEl.innerHTML = `<p style="color: red;">Could not load chat history: ${error.message}</p>`;
-            jsonEditorEl.innerHTML = '';
+            if (load !== historyLoad) return;
+            chatHistoryEl.textContent = `Could not load chat history: ${error.message}`;
         }
     }
 
@@ -221,7 +334,19 @@ document.addEventListener('DOMContentLoaded', () => {
         // Set initial text content
         updateMessageContent(contentDiv, message.content);
 
-        contentDiv.addEventListener('click', () => enterEditMode(contentDiv));
+        if (message.role === 'assistant' && Array.isArray(message.assistantSegments)) {
+            if (message.assistantSegments.some(segment => Array.isArray(segment?.tool_calls))) {
+                const button = document.createElement('button');
+                button.textContent = 'Edit FC JSON';
+                button.addEventListener('click', () => {
+                    renderJsonEditor(message);
+                    switchTab('json-editor');
+                });
+                headerDiv.append(button);
+            }
+        } else {
+            contentDiv.addEventListener('click', () => enterEditMode(contentDiv));
+        }
 
         messageEl.appendChild(headerDiv);
         messageEl.appendChild(contentDiv);
@@ -277,27 +402,25 @@ document.addEventListener('DOMContentLoaded', () => {
 
     async function saveEdit(contentDiv, newText) {
         const message = contentDiv.messageData;
-
-        // Update the in-memory history object carefully
-        if (typeof message.content === 'object' && message.content.hasOwnProperty('text')) {
-            message.content.text = newText;
-        } else {
-            message.content = newText;
-        }
-
-        // Persist changes to the file
-        const result = await window.api.writeFile(currentHistoryPath, JSON.stringify(currentHistory, null, 2));
-        if (result.success) {
-            console.log('History saved successfully.');
-            // Update the UI
-            updateMessageContent(contentDiv, message.content);
-            // Also update the JSON editor view
-            renderJsonEditor(currentHistory);
-        } else {
-            console.error('Failed to save history:', result.error);
-            // Revert UI on failure
-            cancelEdit(contentDiv, message.content); 
-            alert(`Error saving file: ${result.error}`);
+        const file = currentHistoryPath;
+        const load = historyLoad;
+        if (!file || historySaving || !currentHistory.includes(message)) return;
+        const content = typeof message.content?.text === 'string' ? { ...message.content, text: newText } : newText;
+        const next = currentHistory.map(entry => entry === message ? { ...message, content } : entry);
+        historySaving = true;
+        try {
+            const result = await window.api.writeFile(file, JSON.stringify(next, null, 2));
+            if (!result.success) throw new Error(result.error);
+            if (load !== historyLoad) return;
+            message.content = content;
+            updateMessageContent(contentDiv, content);
+        } catch (error) {
+            if (load === historyLoad) {
+                cancelEdit(contentDiv, message.content);
+                alert(`Error saving file: ${error.message}`);
+            }
+        } finally {
+            historySaving = false;
         }
     }
 
@@ -305,14 +428,81 @@ document.addEventListener('DOMContentLoaded', () => {
          updateMessageContent(contentDiv, originalContent);
     }
 
-   function renderJsonEditor(history) {
-       jsonEditorEl.innerHTML = '<h3>JSON Editor</h3>';
-       const pre = document.createElement('pre');
-       const code = document.createElement('code');
-       code.textContent = JSON.stringify(history, null, 2);
-       pre.appendChild(code);
-       jsonEditorEl.appendChild(pre);
-   }
+    function renderJsonEditor(message) {
+        const heading = document.createElement('h3');
+        heading.textContent = 'FC JSON Editor';
+        const body = document.createElement('div');
+        jsonEditorEl.replaceChildren(heading, body);
+        if (!message) {
+            const hint = document.createElement('p');
+            hint.textContent = 'Choose Edit FC JSON on a message to edit its native call arrays.';
+            const raw = document.createElement('details');
+            const summary = document.createElement('summary');
+            summary.textContent = 'Raw history JSON (read-only)';
+            raw.append(summary);
+            raw.addEventListener('toggle', () => {
+                if (!raw.open) { raw.lastElementChild?.matches('pre') && raw.lastElementChild.remove(); return; }
+                const pre = document.createElement('pre');
+                pre.textContent = JSON.stringify(currentHistory, null, 2);
+                raw.append(pre);
+            });
+            body.append(hint, raw);
+            return;
+        }
+        const status = document.createElement('p');
+        status.setAttribute('role', 'status');
+        body.append(status);
+        const file = currentHistoryPath;
+        const load = historyLoad;
+        const editor = document.createElement('div');
+        message.assistantSegments.forEach((segment, index) => {
+            if (!Array.isArray(segment?.tool_calls)) return;
+            const open = document.createElement('button');
+            open.textContent = `assistantSegments[${index}].tool_calls (${segment.tool_calls.length})`;
+            open.addEventListener('click', () => {
+                if (historySaving) return;
+                const textarea = document.createElement('textarea');
+                textarea.className = 'edit-textarea';
+                textarea.rows = 14;
+                textarea.spellcheck = false;
+                textarea.setAttribute('aria-label', open.textContent);
+                textarea.value = JSON.stringify(segment.tool_calls, null, 2);
+                const save = document.createElement('button');
+                save.textContent = 'Save FC array';
+                const cancel = document.createElement('button');
+                cancel.textContent = 'Cancel';
+                cancel.addEventListener('click', () => editor.replaceChildren());
+                save.addEventListener('click', async () => {
+                    if (historySaving || !file || load !== historyLoad || !currentHistory.includes(message)) return;
+                    historySaving = true;
+                    save.disabled = cancel.disabled = textarea.disabled = true;
+                    try {
+                        const result = await window.api.editFc(file, message.id, JSON.stringify(message), index, textarea.value);
+                        if (!result.success) throw new Error(result.error);
+                        if (load !== historyLoad) return;
+                        currentHistory = result.history;
+                        renderChatHistory(currentHistory);
+                        const saved = currentHistory.find(entry => entry.id === message.id);
+                        renderJsonEditor(saved);
+                        switchTab('json-editor');
+                        jsonEditorEl.querySelector('[role="status"]').textContent = 'Saved. Tool results were not modified.';
+                    } catch (error) {
+                        status.textContent = error.message;
+                    } finally {
+                        historySaving = false;
+                        save.disabled = cancel.disabled = textarea.disabled = false;
+                    }
+                });
+                status.textContent = '';
+                editor.replaceChildren(textarea, save, cancel);
+                textarea.focus();
+            });
+            const row = document.createElement('div');
+            row.append(open);
+            body.append(row);
+        });
+        body.append(editor);
+    }
 
     // --- Other UI Functions (Tabs, Attachments, etc.) ---
     // ... (previous functions for tabs, attachments, theme, resizer remain here) ...

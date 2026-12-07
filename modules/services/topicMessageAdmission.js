@@ -13,7 +13,7 @@ const copy = value => structuredClone(value);
  * store.save is an atomic durable replacement; store.load returns an array.
  */
 class TopicMessageAdmission {
-    constructor({ commit, advance, validate, store, publish = () => {}, logger = console,
+    constructor({ commit, advance, validate, store, publish = null, logger = console,
         maxAutoRounds = 8, verifyTerminal = null } = {}) {
         if (typeof commit !== 'function' || typeof validate !== 'function'
             || !store?.load || !store?.save) {
@@ -29,6 +29,7 @@ class TopicMessageAdmission {
         this.maxAutoRounds = Math.max(1, Number(maxAutoRounds) || 8);
         this.entries = [];
         this.standaloneLeases = [];
+        this.dispatchReceipts = new Map();
         this.leases = new Map();
         this.waiters = new Set();
         this.listeners = new Set();
@@ -48,6 +49,18 @@ class TopicMessageAdmission {
         return task;
     }
 
+    // Must wrap the config/history locks, not run while holding either of them.
+    withIdleTopic(scope, operation) {
+        const key = conversationKey(scope);
+        if (typeof operation !== 'function') throw new TypeError('Topic operation required');
+        return this.run(() => {
+            if (!this.ready || this.leases.has(key) || this.relayAttempts.has(key)
+                || this.entries.some(entry => conversationKey(entry.scope) === key)) {
+                throw Object.assign(new Error('话题正在生成或有待处理消息'), { code: 'TOPIC_BUSY' });
+            }
+            return operation();
+        });
+    }
     async initialize() {
         return this.run(async () => {
             if (this.ready) return;
@@ -57,6 +70,20 @@ class TopicMessageAdmission {
             const saved = state?.entries;
             if (!Array.isArray(saved) || !Array.isArray(state.standaloneLeases)) {
                 throw new TypeError('Invalid admission store');
+            }
+            const receipts = state.dispatchReceipts ?? [];
+            if (!Array.isArray(receipts)) throw new TypeError('Invalid dispatch receipt journal');
+            this.dispatchReceipts.clear();
+            for (const receipt of receipts) {
+                conversationKey(receipt?.scope || {});
+                if (!/^[a-f0-9]{64}$/.test(receipt.key)
+                    || !/^[a-f0-9]{64}$/.test(receipt.fingerprint)
+                    || typeof receipt.messageId !== 'string' || !receipt.messageId
+                    || typeof receipt.entryId !== 'string' || !receipt.entryId
+                    || this.dispatchReceipts.has(receipt.key)) {
+                    throw new TypeError('Invalid or duplicate dispatch receipt');
+                }
+                this.dispatchReceipts.set(receipt.key, receipt);
             }
             const leaseKeys = new Set();
             for (const lease of state.standaloneLeases) {
@@ -81,7 +108,7 @@ class TopicMessageAdmission {
             // Drop the entire interrupted topic's staging, not durable chat history.
             this.entries = saved.filter(entry => !interrupted.has(conversationKey(entry.scope)))
                 .map(entry => ({ ...copy(entry), state: 'recovered', error: null }));
-            if (interrupted.size) await this.store.save(copy(this.entries), []);
+            if (interrupted.size) await this.writeJournal(this.entries, [], [...this.dispatchReceipts.values()]);
             this.ready = true;
             this.notify();
         });
@@ -103,7 +130,7 @@ class TopicMessageAdmission {
             catch (error) { this.logger.warn?.('[Admission] subscriber failed', error); }
         }
         for (const wake of [...this.waiters]) wake();
-        try { this.publish(this.snapshot()); }
+        try { this.publish?.(this.queuePreview()); }
         catch (error) { this.logger.warn?.('[Admission] publish failed', error); }
     }
 
@@ -112,10 +139,58 @@ class TopicMessageAdmission {
         return copy(this.entries.filter(entry => !key || conversationKey(entry.scope) === key));
     }
 
-    async save(next, standaloneLeases = this.standaloneLeases) {
+    // List/push expose the same control-plane view. Do not clone the data plane
+    // first: embedded PDF frames may outweigh the rest of the journal by orders of magnitude.
+    queuePreview(scope) {
+        const key = scope ? conversationKey(scope) : null;
+        const clip = (value, limit) => typeof value !== 'string' ? undefined
+            : value.length <= limit ? value : `${value.slice(0, limit - 1)}…`;
+        const result = [];
+        for (const entry of this.entries) {
+            if (key && conversationKey(entry.scope) !== key) continue;
+            const { entryId, kind, state, committed, commitStarted, deferred, message } = entry;
+            result.push({ entryId, kind, state, committed, commitStarted, deferred,
+                scope: copy(entry.scope), error: clip(entry.error, 1024),
+                message: {
+                    name: clip(message?.name, 256),
+                    avatarUrl: message?.avatarUrl,
+                    content: clip(typeof message?.content === 'string' ? message.content : message?.content?.text, 512) || '',
+                },
+            });
+        }
+        return result;
+    }
+
+    hasActiveWork() {
+        if (!this.ready || this.closed) return false;
+        if (this.leases.size > 0 || this.relayAttempts.size > 0) return true;
+        const pausedKeys = new Set();
+        for (const entry of this.entries) {
+            if (['recovered', 'failed', 'uncertain'].includes(entry.state)) {
+                pausedKeys.add(conversationKey(entry.scope));
+            }
+        }
+        for (const entry of this.entries) {
+            if (entry.state === 'advancing') return true;
+            if (entry.state === 'queued' && !pausedKeys.has(conversationKey(entry.scope))) return true;
+        }
+        return false;
+    }
+
+    writeJournal(entries, leases, receipts) {
+        // A store may opt in only if it captures an isolated snapshot synchronously.
+        // Other stores still get their own detached copy; never lend out mutable state.
+        if (this.store.snapshotsBeforeAwait === true) return this.store.save(entries, leases, receipts);
+        return this.store.save(copy(entries), copy(leases), copy(receipts));
+    }
+
+    async save(next, standaloneLeases = this.standaloneLeases, dispatchReceipt = null) {
+        const receipts = [...this.dispatchReceipts.values()];
+        if (dispatchReceipt) receipts.push(dispatchReceipt);
         this.savingEntries = next;
-        try { await this.store.save(copy(next), copy(standaloneLeases)); }
+        try { await this.writeJournal(next, standaloneLeases, receipts); }
         finally { this.savingEntries = null; }
+        if (dispatchReceipt) this.dispatchReceipts.set(dispatchReceipt.key, dispatchReceipt);
         this.entries = next;
         this.standaloneLeases = standaloneLeases;
         const retainedIds = new Set(next.map(entry => entry.entryId));
@@ -135,6 +210,7 @@ class TopicMessageAdmission {
             return { success: false, code: 'MESSAGES_PENDING' };
         }
         if (!existing) {
+            await this.validate(copy(scope));
             const lease = { scope: copy(scope), token, acquiredAt: Date.now() };
             try {
                 await this.save(this.entries, [...this.standaloneLeases, lease]);
@@ -251,7 +327,18 @@ class TopicMessageAdmission {
         }
         return null;
     }
-    submit({ scope, message, requestId, triggerPolicy = 'none', invitePrompt = '' }) {
+    getDispatchReceipt(key, fingerprint) {
+        this.assertReady();
+        const receipt = this.dispatchReceipts.get(key);
+        if (!receipt) return null;
+        if (receipt.fingerprint !== fingerprint) throw new Error('派工请求 ID 已用于不同的任务');
+        return {
+            ...copy(receipt), success: true, accepted: true, replayed: true,
+            queued: this.entries.some(entry => entry.entryId === receipt.entryId && entry.state === 'queued'),
+        };
+    }
+
+    submit({ scope, message, requestId, triggerPolicy = 'none', invitePrompt = '' }, dispatch = null) {
         return this.run(async () => {
             this.assertReady();
             conversationKey(scope);
@@ -259,6 +346,12 @@ class TopicMessageAdmission {
                 throw new TypeError('Message id and role required');
             }
             if (!['none', 'reply'].includes(triggerPolicy)) throw new TypeError('Invalid trigger policy');
+            if (dispatch) {
+                if (!/^[a-f0-9]{64}$/.test(dispatch.key) || !/^[a-f0-9]{64}$/.test(dispatch.fingerprint)
+                    || scope.itemType !== 'agent') throw new TypeError('Invalid dispatch identity');
+                const receipt = this.getDispatchReceipt(dispatch.key, dispatch.fingerprint);
+                if (receipt) return receipt;
+            }
             const existing = this.entries.find(entry =>
                 conversationKey(entry.scope) === conversationKey(scope)
                 && (entry.message.id === message.id || (requestId && entry.requestId === requestId)));
@@ -276,9 +369,14 @@ class TopicMessageAdmission {
                 deferred: this.leases.has(conversationKey(scope))
                     || this.entries.some(item => conversationKey(item.scope) === conversationKey(scope)),
             };
-            await this.save([...this.entries, entry]);
+            const receipt = dispatch ? {
+                key: dispatch.key, fingerprint: dispatch.fingerprint,
+                entryId: entry.entryId, messageId: message.id, scope: copy(scope),
+            } : null;
+            await this.save([...this.entries, entry], this.standaloneLeases, receipt);
             this.schedule(scope);
-            return { success: true, queued: true, entryId: entry.entryId };
+            return { success: true, queued: true, entryId: entry.entryId,
+                ...(receipt ? { accepted: true, messageId: receipt.messageId, scope: copy(scope) } : {}) };
         });
     }
 
@@ -422,11 +520,11 @@ class TopicMessageAdmission {
                 conversationKey(entry.scope) === key && entry.leaseToken === token
                     ? { ...entry, leaseToken: candidate.token } : entry);
             // Do not publish/wake during the tentative journal write.
-            await this.store.save(copy(next), copy(nextLeases));
+            await this.writeJournal(next, nextLeases);
             const current = this.findWaitingHandoff(scope, handoffOwner);
             if (!current || current.token !== candidate.token) {
                 // Recovery is paused on restart even if this restoration itself fails.
-                await this.store.save(copy(previous), copy(previousLeases));
+                await this.writeJournal(previous, previousLeases);
                 return { success: false, code: 'HANDOFF_CANCELLED' };
             }
             this.entries = next;
@@ -687,6 +785,73 @@ class TopicMessageAdmission {
         this.listeners.clear();
         for (const wake of [...this.waiters]) wake(new Error('Admission disposed'));
         await this.tail.catch(() => {});
+    }
+
+    /**
+     * 在 Admission 串行锁内原地更新尚未提交进 history.json 的在途排队消息附件（支持单点匹配与 Hash 级联）。
+     * 绝不修改已提交（committed === true）或处于诊断/不完整状态的条目。
+     */
+    mutateQueuedMessageAttachments({ mode = 'single', target = null, oldHash = '', mapAttachment } = {}) {
+        if (typeof mapAttachment !== 'function') {
+            return Promise.resolve({ updatedEntries: 0, updatedAttachments: 0, touchedScopes: [] });
+        }
+        return this.run(async () => {
+            if (!this.ready || !Array.isArray(this.entries) || this.entries.length === 0) {
+                return { updatedEntries: 0, updatedAttachments: 0, touchedScopes: [] };
+            }
+            const normalizedOldHash = typeof oldHash === 'string' ? oldHash.trim().toLowerCase() : '';
+            const targetScopeKey = target?.scope?.itemId && target?.scope?.topicId
+                ? conversationKey({ itemType: target.scope.itemType || 'agent', itemId: target.scope.itemId, topicId: target.scope.topicId })
+                : '';
+
+            let updatedEntries = 0;
+            let updatedAttachments = 0;
+            const touchedScopes = [];
+
+            const nextEntries = this.entries.map(entry => {
+                if (entry.committed === true || !Array.isArray(entry.message?.attachments) || entry.message.attachments.length === 0) {
+                    return entry;
+                }
+                if (mode === 'single') {
+                    if (targetScopeKey && conversationKey(entry.scope) !== targetScopeKey) return entry;
+                    if (target?.messageId && entry.message.id !== target.messageId) return entry;
+                }
+
+                let entryChanged = false;
+                const nextAttachments = entry.message.attachments.map((att, idx) => {
+                    if (mode === 'single' && entryChanged) return att;
+                    if (mode === 'cascade') {
+                        const isLive = att?.isLiveReference === true || att?._fileManagerData?.isLiveReference === true;
+                        if (isLive) return att;
+                        const attHash = String(att?.hash || att?._fileManagerData?.hash || '').toLowerCase();
+                        if (!normalizedOldHash || attHash !== normalizedOldHash) return att;
+                    }
+                    const nextAtt = mapAttachment(att, idx, entry);
+                    if (nextAtt && nextAtt !== att) {
+                        entryChanged = true;
+                        updatedAttachments += 1;
+                        return nextAtt;
+                    }
+                    return att;
+                });
+
+                if (!entryChanged) return entry;
+                updatedEntries += 1;
+                touchedScopes.push(copy(entry.scope));
+                return {
+                    ...entry,
+                    message: {
+                        ...entry.message,
+                        attachments: nextAttachments,
+                    },
+                };
+            });
+
+            if (updatedEntries > 0) {
+                await this.save(nextEntries);
+            }
+            return { updatedEntries, updatedAttachments, touchedScopes };
+        });
     }
 }
 

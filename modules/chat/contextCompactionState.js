@@ -2,6 +2,8 @@ import { readToolRequestField, replaceToolRequestBlocks, findUnclosedToolRequest
 import { collectToolResultRanges, collectCodeDomainsOutsideToolResults, isToolResultHidden } from '../renderer/toolResultRegions.js';
 import { extractAnchors, flattenContent } from './contextCompactionFidelity.js';
 import { extractOpenIssueWindows } from './contextCompactionContinuity.js';
+import { expandHostedHistoryMessage } from './hostedToolHistory.js';
+import { hostedToolName, readHostedToolFields } from './hostedToolFields.js';
 
 export const COMPACTION_KIND = 'vchat-context-checkpoint';
 
@@ -12,16 +14,30 @@ export function isContextCheckpoint(message) {
         && typeof message.contextCompaction.checkpoint === 'string';
 }
 
-/** UI history remains complete; only outbound history starts at the newest checkpoint. */
+function checkpointFailure(value) {
+    if (typeof value !== 'string' || !value.trim()) return '压缩模型未返回有效文本，原历史未修改';
+    const text = value.trimStart();
+    if (/^(?:\[UPSTREAM_ERROR\]|upstream_stalled(?=$|[\s:：]))/i.test(text)
+        || /^\{\s*"error"\s*:/.test(text)) {
+        return '压缩模型返回上游错误信封，未保存快照';
+    }
+    return null;
+}
+
+function isBrokenCheckpoint(message) {
+    return isContextCheckpoint(message) && checkpointFailure(message.contextCompaction.checkpoint) !== null;
+}
+
+/** UI history remains complete; outbound history starts at the newest usable checkpoint. */
 export function effectiveContextHistory(history = []) {
     let start = 0;
     for (let index = history.length - 1; index >= 0; index--) {
-        if (isContextCheckpoint(history[index])) {
+        if (isContextCheckpoint(history[index]) && !isBrokenCheckpoint(history[index])) {
             start = index;
             break;
         }
     }
-    return history.slice(start).filter(message => message && !message.isThinking);
+    return history.slice(start).filter(message => message && !message.isThinking && !isBrokenCheckpoint(message));
 }
 
 function removeRanges(text, ranges) {
@@ -169,15 +185,38 @@ export function prepareCompactionState(history = []) {
     const previous = isContextCheckpoint(effective[0]) ? effective[0] : null;
     const diaries = (previous?.contextCompaction.diaries || []).map(diary => ({ ...diary }));
     const warnings = [...(previous?.contextCompaction.warnings || [])];
-    const messages = effective.map(message => {
+    const hostedAuditSources = [];
+    const messages = effective.flatMap(message => {
         if (isContextCheckpoint(message)) {
-            return { role: 'user', content: message.contextCompaction.checkpoint };
+            return [{ role: 'user', content: message.contextCompaction.checkpoint }];
         }
-        const copy = { role: message.role, content: transformContent(message.content, text => extractDiaryText(text, diaries, warnings)) };
-        for (const key of ['name', 'tool_calls', 'tool_call_id', 'attachments']) {
-            if (message[key] !== undefined) copy[key] = message[key];
-        }
-        return copy;
+        const callsByReceipt = new Map();
+        const projected = expandHostedHistoryMessage(message, {
+            onSealedCalls: (calls, receipt) => callsByReceipt.set(receipt, calls),
+        });
+        return projected.map(entry => {
+            for (const call of callsByReceipt.get(entry) ?? []) {
+                const args = readHostedToolFields(call);
+                if (hostedToolName(args) !== 'dailynote') {
+                    if (typeof call?.function?.arguments === 'string') hostedAuditSources.push({ content: call.function.arguments });
+                    continue;
+                }
+                const pick = (...keys) => keys.map(key => args[key]).find(value => typeof value === 'string') ?? null;
+                const fields = {
+                    content: pick('Content', 'content'), target: pick('target'), replace: pick('replace'),
+                    fileName: pick('fileName'), folder: pick('folder'),
+                    agent: pick('maid', 'maidName', 'valet', 'valetName'), date: pick('Date', 'date'), tag: pick('Tag', 'tag'),
+                };
+                const command = pick('command')?.trim().toLowerCase();
+                const update = command === 'update' || (!command && fields.target !== null && fields.replace !== null);
+                applyDiaryEvent({ fields, command: update ? 'update' : 'create', raw: call.function.arguments }, diaries, warnings);
+            }
+            const copy = { role: entry.role, content: transformContent(entry.content, text => extractDiaryText(text, diaries, warnings)) };
+            for (const key of ['name', 'tool_calls', 'tool_call_id', 'attachments']) {
+                if (entry[key] !== undefined) copy[key] = entry[key];
+            }
+            return copy;
+        });
     });
     // Closed loop: the previous checkpoint's audit misses are surfaced to the
     // next compression request, so the model is told exactly what it dropped.
@@ -188,7 +227,7 @@ export function prepareCompactionState(history = []) {
         ...((previous.contextCompaction.continuity?.anchors?.missing) || []),
     ].filter(Boolean))].slice(0, 16) : [];
     return {
-        messages, diaries, warnings: [...new Set(warnings)], sourceCount: effective.length,
+        messages, diaries, hostedAuditSources, warnings: [...new Set(warnings)], sourceCount: effective.length,
         previousCheckpoint: previous ? previous.contextCompaction.checkpoint : null,
         previousAuditMissing,
     };
@@ -201,7 +240,8 @@ export function validateCheckpoint(value) {
         }
         value = value.map(part => part.text).join('');
     }
-    if (typeof value !== 'string' || !value.trim()) throw new Error('压缩模型未返回有效文本，原历史未修改');
+    const failure = checkpointFailure(value);
+    if (failure) throw new Error(failure);
     // Report quality belongs to the prompt. Metadata, not model-authored tags,
     // owns the context boundary. Preserve every character of the returned report.
     return value;

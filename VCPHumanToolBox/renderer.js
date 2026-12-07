@@ -20,8 +20,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const resultContainer = document.getElementById('result-container');
 
     // --- 全局变量 ---
-    let VCP_SERVER_URL = '';
-    let VCP_API_KEY = '';
+
     let USER_NAME = 'Human';
     let settings = {};
     let MAX_FILENAME_LENGTH = 400;
@@ -82,15 +81,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     async function initializeApp() {
         await loadSettings();
 
-        if (settings.vcpServerUrl) {
-            try {
-                const url = new URL(settings.vcpServerUrl);
-                url.pathname = '/v1/human/tool';
-                VCP_SERVER_URL = url.toString();
-            } catch (e) {
-                console.error("Invalid vcpServerUrl in settings:", settings.vcpServerUrl);
-            }
-        }VCP_API_KEY = settings.vcpApiKey || '';
+
         USER_NAME = settings.userName || 'Human';
         MAX_FILENAME_LENGTH = settings.maxFilenameLength || 400;
     // 恢复执行历史
@@ -100,8 +91,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         
         canvasHandler.setMaxFilenameLength(MAX_FILENAME_LENGTH);
 
-        if (!VCP_SERVER_URL || !VCP_API_KEY) {
-            toolGrid.innerHTML = `<div class="info-box"><p><strong>错误：无法加载配置文件 (settings.json)。请确保文件存在且格式正确。</strong></p><p>未能从settings.json 中找到 vcpServerUrl 或 vcpApiKey</p></div>`;
+        if (!settings.vcpServerUrl || !settings.vcpToolKey?.trim()) {
+            toolGrid.innerHTML = `<div class="info-box"><p>请在 VChat 的「VCP 连接」中配置服务器地址和 VcpToolKey。</p></div>`;
             return;
         }
 
@@ -333,6 +324,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     function restoreFormState(toolName) {
         const state = formStateCache.get(toolName);
         if (!state) return;
+        // 先恢复操作并重建参数，避免下拉框已恢复为 A/B，但仍使用 query 的表单。
+        const commandSelect = toolForm.querySelector('#command-select');
+        if (commandSelect && state.command !== undefined && commandSelect.value !== state.command) {
+            commandSelect.value = state.command;
+            commandSelect.dispatchEvent(new Event('change', { bubbles: true }));
+        }
         const inputs = toolForm.querySelectorAll('input, textarea, select');
         inputs.forEach(el => {
             if (!el.name) return;
@@ -556,7 +553,8 @@ document.addEventListener('DOMContentLoaded', async () => {
             const checkbox = document.createElement('input');
             checkbox.type = 'checkbox';
             checkbox.name = param.name;
-            checkbox.checked = param.default || false;
+            checkbox.checked = param.default === true || param.default === 'true';
+            checkbox.defaultChecked = checkbox.checked;
             
             const checkboxText = document.createElement('span');
             checkboxText.textContent = param.description || param.name;
@@ -620,14 +618,20 @@ document.addEventListener('DOMContentLoaded', async () => {
                 if (param.name === 'maid' && !input.value) input.value = USER_NAME;
             }
             if (param.required) input.required = true;
-        } else if (param.type !== 'checkbox_group') {
-            const hiddenInput = document.createElement('input');
-            hiddenInput.type = 'hidden';
-            hiddenInput.name = param.name;
-            paramGroup.appendChild(hiddenInput);}
+        }
 
         paramGroup.appendChild(label);
         paramGroup.appendChild(input);
+
+        if (param.type === 'textarea' && window.VCPTextZoom) {
+            const isJsonParam = /json/i.test(param.name || '') || /json/i.test(labelText || '');
+            const isCodeParam = /code|script|css|sql|powershell|bash/i.test(param.name || '');
+            window.VCPTextZoom.attach(input, {
+                title: labelText,
+                badge: toolName || '',
+                mode: isJsonParam ? 'json' : (isCodeParam ? 'code' : 'prose')
+            });
+        }
 
         if (param.dependsOn) {
             const dependencyCheck = () => {
@@ -789,6 +793,12 @@ document.addEventListener('DOMContentLoaded', async () => {
         container.appendChild(translatedPromptLabel);
         container.appendChild(translatedPromptArea);
         container.appendChild(buttonGroup);
+
+        if (window.VCPTextZoom) {
+            window.VCPTextZoom.attach(translatedPromptArea, {
+                title: '翻译后的提示词'
+            });
+        }
         
         return container;
     }
@@ -818,12 +828,12 @@ document.addEventListener('DOMContentLoaded', async () => {
                 { role: 'user', content: text }
             ];
             
-            const chatUrl = VCP_SERVER_URL.replace('/v1/human/tool', '/v1/chat/completions');
+            const chatUrl = globalThis.vcpServerRoutes.vcpChatUrl(settings.vcpServerUrl);
             const response = await fetch(chatUrl, {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
-                    'Authorization': `Bearer ${VCP_API_KEY}`
+                    'Authorization': `Bearer ${settings.vcpApiKey}`
                 },
                 body: JSON.stringify({
                     messages: messages,
@@ -1023,6 +1033,12 @@ document.addEventListener('DOMContentLoaded', async () => {
             }
         }
 
+        // FormData 不包含未勾选项；必须显式提交 false，不能让后端回退到默认开启。
+        // 直接读取复选框，不按名称查找，避免同名字段遮蔽真实控件。
+        toolForm.querySelectorAll('input[type="checkbox"]:not([data-checkbox-group])').forEach(input => {
+            if (input.name && !input.disabled) args[input.name] = input.checked;
+        });
+
         const requiresExplicitScope = toolName === 'LightMemo'
             && args.command === 'memory_ab';
 
@@ -1072,11 +1088,8 @@ document.addEventListener('DOMContentLoaded', async () => {
 
         try {
             const result = await window.electronAPI.invoke('vcp-ht-execute-tool-proxy', {
-                url: VCP_SERVER_URL,
-                apiKey: VCP_API_KEY,
                 toolName: finalToolName,
-                userName: USER_NAME,
-                args: args
+                args
             });
 
             clearInterval(timerInterval);

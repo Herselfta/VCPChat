@@ -7,6 +7,7 @@ const { clearTrajectoriesOfOwner } = require('../modelTrajectory');
 const { getAgentMoodStore } = require('../agentMood');
 const { resolvePortraitDisplayPath, forgetPortraitDisplayImages } = require('../services/agentPortraitImages');
 const { hostHooks } = require('../hostHooks');
+const { getGroupchatCast } = require('../services/groupchatCast');
 const { optimizePortraitBuffer, withPortraitLock, migratePortraitsUnlocked } = require('../services/portraitOptimizer');
 
 let AGENT_DIR_CACHE; // Cache the agent directory path
@@ -174,8 +175,9 @@ async function getAgentConfigById(agentId) {
 
         config.avatarUrl = await findAvatarUrl(agentDir, true);
         config.id = agentId;
-        // 注入正确的用户数据目录路径，而不是Agent定义目录
-        config.agentDataPath = path.join(AGENT_DIR_CACHE.replace('Agents', 'UserData'), agentId);
+        // 注入正确的用户数据目录路径，而不是Agent定义目录（避免 replace 误改上级路径中的 "Agents" 字段）
+        const userDataRoot = USER_DATA_DIR_CACHE || path.resolve(AGENT_DIR_CACHE, '..', 'UserData');
+        config.agentDataPath = path.join(userDataRoot, agentId);
         return config;
     }
     return { error: `Agent config for ${agentId} not found.` };
@@ -250,7 +252,7 @@ function initialize(context) {
                     
                     // Inject correct paths
                     agentData.config.id = folderName;
-                    agentData.config.agentDataPath = path.join(AGENT_DIR, '..', 'UserData', folderName);
+                    agentData.config.agentDataPath = path.join(USER_DATA_DIR || path.resolve(AGENT_DIR, '..', 'UserData'), folderName);
                 } else {
                     // Default config for missing config.json
                     agentData.topics = [{ id: "default", name: "主要对话", createdAt: Date.now() }];
@@ -260,8 +262,8 @@ function initialize(context) {
                         systemPrompt: `你是 ${folderName}。`,
                         model: '',
                         temperature: 0.7,
-                        contextTokenLimit: 4000,
-                        maxOutputTokens: 1000,
+                        contextTokenLimit: 1000000,
+                        maxOutputTokens: 60000,
                         disableCustomColors: true,
                         useThemeColorsInChat: true
                     };
@@ -306,11 +308,11 @@ function initialize(context) {
 
     ipcMain.handle('get-agents-metadata', async () => {
         if (cachedMetadata) return cachedMetadata;
-        
+
         try {
             const agents = await getAgentsList();
             if (agents.error) return agents;
-            
+
             cachedMetadata = agents.map(a => ({
                 id: a.id,
                 name: a.name,
@@ -321,6 +323,18 @@ function initialize(context) {
         } catch (error) {
             return { error: error.message };
         }
+    });
+
+    ipcMain.handle('get-music-groupchat-cast', async () => {
+        const [agents, avatar] = await Promise.all([
+            getAgentsList(),
+            fs.stat(USER_AVATAR_FILE).catch(() => null)
+        ]);
+        const cast = await getGroupchatCast(Array.isArray(agents) ? agents : [], USER_DATA_DIR);
+        const selfAvatarUrl = avatar?.isFile()
+            ? `${pathToFileURL(USER_AVATAR_FILE).href}?v=${Math.round(avatar.mtimeMs)}`
+            : null;
+        return { ...cast, selfAvatarUrl };
     });
 
     ipcMain.handle('get-agents', getAgentsList);
@@ -753,7 +767,8 @@ function getAgentConfigManager() {
 module.exports = {
     initialize,
     getAgentConfigById,
-    getAgentConfigManager
+    getAgentConfigManager,
+    findAvatarUrl
 };
 
 // recoverSettingsFromCorruptedFile 已由 SettingsManager 处理，无需此函数

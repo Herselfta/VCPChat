@@ -2,7 +2,7 @@
 
 // 剪贴板、图片/文本查看器、外部链接、本地文件读取、拖拽文件真实路径、Python 执行。
 // 主进程：modules/ipc/fileDialogHandlers.js、modules/ipc/windowHandlers.js（image-viewer:*）、main.js（execute-python-code）
-const { invoke, send, custom } = require('../core/define');
+const { invoke, send, on, custom } = require('../core/define');
 
 module.exports = {
     handlers: ['modules/ipc/fileDialogHandlers.js', 'modules/ipc/windowHandlers.js', 'main.js'],
@@ -21,14 +21,34 @@ module.exports = {
         // 大体积图片 payload 经主进程内存缓存中转，避免把 dataURL 塞进窗口 URL
         registerImageViewerPayload: invoke('image-viewer:register-payload', 'payload').roles('utility'),
         consumeImageViewerPayload: invoke('image-viewer:consume-payload', 'token').roles('utility'),
+        setImageViewerOcrOpen: invoke('image-viewer:set-ocr-open', 'open').roles('utility'),
         copyGifToClipboard: invoke('image-viewer:copy-gif', 'gifBytes').roles('utility'),
-        openTextInNewWindow: invoke('display-text-content-in-viewer', 'textContent', 'windowTitle', 'theme'),
+        openTextInNewWindow: invoke('display-text-content-in-viewer', 'textContent', 'windowTitle', 'theme', 'assistantSegments'),
+        consumeTextViewerPayload: invoke('text-viewer:consume-payload').roles('utility'),
+        readDocumentAnimationLibrary: custom('query', null, () => {
+            const cache = new Map();
+            const names = { anime: ['anime.min.js'], pixi: ['pixi.min.js', 'pixi-unsafe-eval.min.js'], three: ['three.min.js'] };
+            return name => {
+                if (!Object.hasOwn(names, name)) return '';
+                if (!cache.has(name)) {
+                    const fs = require('node:fs');
+                    const path = require('node:path');
+                    cache.set(name, names[name].map(file => fs.readFileSync(path.join(__dirname, '../../vendor', file), 'utf8')).join('\n;\n'));
+                }
+                return cache.get(name);
+            };
+        }).roles('utility'),
 
         sendOpenExternalLink: send('open-external-link', 'url').roles('chat', 'utility', 'desktop'),
 
         getTextContent: invoke('get-text-content', 'filePath', 'fileType'),
+        readLiveReference: invoke('read-live-reference', 'attachmentData').roles('chat', 'utility'),
         getFileAsBase64: invoke('get-file-as-base64', 'filePath').roles('chat'),
         openPythonAttachmentInTextEditor: invoke('open-python-attachment-in-text-editor', 'fileUrl').roles('chat'),
+        queryAttachmentReferences: invoke('query-attachment-references', 'payload').roles('chat', 'utility'),
+        openAttachmentForEdit: invoke('open-attachment-for-edit', 'payload').roles('chat'),
+        commitImageViewerAttachmentEdit: invoke('commit-image-viewer-attachment-edit', 'payload').roles('utility', 'chat'),
+        onAttachmentEditCommitted: on('attachment-edit-committed').roles('chat'),
         executePythonCode: invoke('execute-python-code', 'code').roles('utility'),
 
         // 同步返回拖拽 File 对应的本地路径；非本地文件（如浏览器拖入的数据）返回 ''。不经过 IPC。
@@ -38,6 +58,6 @@ module.exports = {
             } catch {
                 return '';
             }
-        }).roles('chat'),
+        }).roles('chat', 'utility'),
     },
 };

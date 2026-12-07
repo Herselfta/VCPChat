@@ -1,7 +1,7 @@
 /**
  * uiManager.js
  *
- * Manages general UI functionalities like the title bar, resizers, theme, and clock.
+ * Manages general UI functionalities like resizers, theme, and sidebar navigation.
  */
 const uiManager = (() => {
     // --- Private Variables ---
@@ -11,7 +11,6 @@ const uiManager = (() => {
 
     // DOM Elements (will be initialized in init)
     let leftSidebar, rightNotificationsSidebar, resizerLeft, resizerRight, vcpSidePane;
-    let digitalClockElement, dateDisplayElement, notificationTitleElement;
     let sidebarTabButtons, sidebarTabContents;
     let lifecycleOwner = null;
     let settingsManagerCapability = null;
@@ -23,6 +22,11 @@ const uiManager = (() => {
         __vcpSettingsOps: Object.entries(patch || {}).map(([key, value]) => ({ op: 'set', path: [key], value })),
     });
     let themeDisposer = null;
+    let hasAppliedInitialTheme = false;
+    let themeSwitchOwner = null;
+    let pendingTransitionCommit = null;
+    let pendingThemeTarget = null;
+    let activeViewTransition = null;
     const tasks = new Set();
     const fallbackTimers = new Set();
     const resizers = new Set();
@@ -171,11 +175,118 @@ const uiManager = (() => {
         }
     }
 
+    function beginThemeSwitch() {
+        const owner = Symbol('theme-switch');
+        themeSwitchOwner = owner;
+        if (hasAppliedInitialTheme) {
+            document.documentElement?.classList?.add('theme-switching');
+        }
+        return owner;
+    }
+
+    function finishThemeSwitch(owner) {
+        if (owner === null || themeSwitchOwner !== owner) return;
+        themeSwitchOwner = null;
+        document.documentElement?.classList?.remove('theme-switching');
+    }
+
+    function canUseThemeViewTransition() {
+        if (!hasAppliedInitialTheme || typeof document === 'undefined' || typeof window === 'undefined') {
+            return false;
+        }
+        if (typeof document.startViewTransition !== 'function') {
+            return false;
+        }
+        if (document.visibilityState === 'hidden') {
+            return false;
+        }
+        if (window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches) {
+            return false;
+        }
+        return true;
+    }
+
+    function flushPendingViewTransition() {
+        if (pendingTransitionCommit) {
+            const commit = pendingTransitionCommit;
+            pendingTransitionCommit = null;
+            pendingThemeTarget = null;
+            commit();
+        } else {
+            pendingThemeTarget = null;
+        }
+        if (activeViewTransition) {
+            try {
+                activeViewTransition.skipTransition?.();
+            } catch {
+                // Ignore if transition already finished
+            }
+            activeViewTransition = null;
+        }
+    }
+
+    function runWithThemeViewTransition(targetTheme, commit, animate = true) {
+        flushPendingViewTransition();
+
+        let owner = null;
+        let committed = false;
+        const executeCommit = () => {
+            if (committed) return;
+            committed = true;
+            pendingTransitionCommit = null;
+            pendingThemeTarget = null;
+            owner = beginThemeSwitch();
+            commit();
+        };
+
+        const commitWithoutSnapshot = () => {
+            try {
+                executeCommit();
+            } finally {
+                try {
+                    document.documentElement?.getBoundingClientRect?.();
+                } finally {
+                    finishThemeSwitch(owner);
+                }
+            }
+        };
+
+        if (!animate || !canUseThemeViewTransition()) {
+            commitWithoutSnapshot();
+            return;
+        }
+
+        pendingThemeTarget = targetTheme;
+        pendingTransitionCommit = executeCommit;
+
+        try {
+            const transition = document.startViewTransition(() => {
+                executeCommit();
+            });
+            activeViewTransition = transition;
+            transition.ready?.catch?.(() => {});
+            transition.updateCallbackDone?.catch?.(() => {
+                executeCommit();
+            });
+            transition.finished?.catch?.(() => {}).finally(() => {
+                if (activeViewTransition === transition) {
+                    activeViewTransition = null;
+                }
+                finishThemeSwitch(owner);
+            });
+        } catch {
+            pendingTransitionCommit = null;
+            pendingThemeTarget = null;
+            commitWithoutSnapshot();
+        }
+    }
+
     /**
      * Applies the specified theme (light/dark) to the document body and updates the toggle button.
      * @param {string} theme - The theme to apply ('light' or 'dark').
+     * @param {object} [options] - Optional transition settings.
      */
-    function applyTheme(theme) {
+    function applyTheme(theme, options = {}) {
         if (disposed) return false;
         if (!theme || (theme !== 'light' && theme !== 'dark')) {
             console.warn(`[UIManager] Invalid theme specified: ${theme}. Defaulting to system or light.`);
@@ -185,6 +296,10 @@ const uiManager = (() => {
 
         const body = document.body;
         if (!body) return false;
+
+        if (pendingThemeTarget === theme) {
+            return false;
+        }
 
         const shouldUseLight = theme === 'light';
         const domAlreadyApplied = body.classList.contains('light-theme') === shouldUseLight
@@ -206,35 +321,40 @@ const uiManager = (() => {
         // process broadcasts the persisted value afterwards. Keep this operation
         // idempotent so that the echo cannot invalidate and repaint the whole tree.
         if (domAlreadyApplied && channelAlreadyApplied && !rootNeedsSync) {
+            hasAppliedInitialTheme = true;
             return false;
         }
 
-        // Express the final state directly. Removing both classes before adding the
-        // target class creates an avoidable unthemed intermediate style state.
-        if (!domAlreadyApplied) {
-            body.classList.toggle('light-theme', shouldUseLight);
-            body.classList.toggle('dark-theme', !shouldUseLight);
-        }
-        // Theme selectors and the UI-system token contract both consume this
-        // attribute. Keep it in lockstep with the legacy classes so a theme
-        // update cannot leave Web Awesome scopes resolving the previous
-        // palette while the document visually reports the new mode.
-        if (body.dataset.vcpTheme !== theme) body.dataset.vcpTheme = theme;
+        const commitTheme = () => {
+            const latestBody = document.body;
+            const latestRoot = document.documentElement;
+            if (latestBody) {
+                // Express the final state directly. Removing both classes before adding the
+                // target class creates an avoidable unthemed intermediate style state.
+                latestBody.classList.toggle('light-theme', shouldUseLight);
+                latestBody.classList.toggle('dark-theme', !shouldUseLight);
+                // Theme selectors and the UI-system token contract both consume this
+                // attribute. Keep it in lockstep with the legacy classes so a theme
+                // update cannot leave Web Awesome scopes resolving the previous
+                // palette while the document visually reports the new mode.
+                if (latestBody.dataset.vcpTheme !== theme) latestBody.dataset.vcpTheme = theme;
+            }
 
-        if (root) {
-            root.classList.toggle('light-theme', shouldUseLight);
-            root.classList.toggle('dark-theme', !shouldUseLight);
-            if (root.dataset.vcpTheme !== theme) root.dataset.vcpTheme = theme;
-        }
+            if (latestRoot) {
+                latestRoot.classList.toggle('light-theme', shouldUseLight);
+                latestRoot.classList.toggle('dark-theme', !shouldUseLight);
+                if (latestRoot.dataset.vcpTheme !== theme) latestRoot.dataset.vcpTheme = theme;
+            }
 
-        if (!channelAlreadyApplied) {
             themeChannel?.publish(
                 Object.freeze({ ready: true, effective: theme }),
                 { source: 'ui-manager' }
             );
-        }
+            hasAppliedInitialTheme = true;
+            console.log(`[UIManager] Theme applied: ${theme}`);
+        };
 
-        console.log(`[UIManager] Theme applied: ${theme}`);
+        runWithThemeViewTransition(theme, commitTheme, options?.animate !== false);
         return true;
     }
 
@@ -276,49 +396,6 @@ const uiManager = (() => {
                     applyTheme('light'); // Final fallback
                 }
             }
-        }
-    }
-
-    /**
-     * Updates the digital clock and date display.
-     */
-    function updateDateTimeDisplay() {
-        const now = new Date();
-        if (digitalClockElement) {
-            const hours = String(now.getHours()).padStart(2, '0');
-            const minutes = String(now.getMinutes()).padStart(2, '0');
-            if (!digitalClockElement.querySelector('.colon')) {
-                digitalClockElement.innerHTML = `<span class="hours">${hours}</span><span class="colon">:</span><span class="minutes">${minutes}</span>`;
-            } else {
-                const hoursSpan = digitalClockElement.querySelector('.hours');
-                const minutesSpan = digitalClockElement.querySelector('.minutes');
-                if (hoursSpan) hoursSpan.textContent = hours;
-                if (minutesSpan) minutesSpan.textContent = minutes;
-            }
-        }
-        if (dateDisplayElement) {
-            const month = String(now.getMonth() + 1).padStart(2, '0');
-            const day = String(now.getDate()).padStart(2, '0');
-            const dayOfWeek = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'][now.getDay()];
-            dateDisplayElement.textContent = `${month}-${day} ${dayOfWeek}`;
-        }
-    }
-
-    /**
-     * Initializes the digital clock display.
-     */
-    function initializeDigitalClock() {
-        if (digitalClockElement && notificationTitleElement && dateDisplayElement) {
-            notificationTitleElement.style.display = 'none';
-            updateDateTimeDisplay();
-            // 每分钟更新一次时间显示，减少不必要的每秒刷新
-            const scheduleClock = () => {
-                updateDateTimeDisplay();
-                scheduleTimeout(scheduleClock, 60000);
-            };
-            scheduleTimeout(scheduleClock, 60000);
-        } else {
-            console.error('Digital clock, notification title, or date display element not found.');
         }
     }
 
@@ -432,6 +509,7 @@ const uiManager = (() => {
             leftSidebar.classList.remove('compact-topics-open');
             topicsPanel.classList.remove('compact-drawer-open');
             topicsPanel.setAttribute('aria-hidden', 'true');
+            window.topicListManager?.syncSurfaceVisibility?.();
             compactItems.forEach(item => {
                 item.classList.toggle('active', item.dataset.compactAction === 'agents');
             });
@@ -447,7 +525,8 @@ const uiManager = (() => {
                 item.classList.toggle('active', item.dataset.compactAction === 'topics');
             });
 
-            window.topicListManager?.loadTopicList?.();
+            if (window.topicListManager?.syncSurfaceVisibility) window.topicListManager.syncSurfaceVisibility();
+            else window.topicListManager?.loadTopicList?.();
             window.topicListManager?.setupTopicSearch?.();
             refreshUnreadCounts();
             setCompactMenuOpen(false);
@@ -504,7 +583,14 @@ const uiManager = (() => {
 
         document.addEventListener('pointerdown', (event) => {
             if (!leftSidebar.classList.contains('compact-topics-open')) return;
-            if (topicsPanel.contains(event.target) || navigation.contains(event.target)) return;
+            // The topic context menu and modal overlays are mounted under body, outside the drawer DOM.
+            const topicContextMenu = document.getElementById('topicContextMenu');
+            const topicMarkerModalEl = document.getElementById('topicMarkerModal');
+            const confirmDialogEl = document.getElementById('confirm-dialog-overlay');
+            if (topicsPanel.contains(event.target) || navigation.contains(event.target) ||
+                topicContextMenu?.contains(event.target) ||
+                topicMarkerModalEl?.contains(event.target) ||
+                confirmDialogEl?.contains(event.target)) return;
             closeTopicDrawer();
         });
 
@@ -570,7 +656,9 @@ const uiManager = (() => {
                 if (isActive) {
                     if (targetTab === 'topics') {
                         if (window.topicListManager) {
-                            window.topicListManager.loadTopicList(); // This might create/re-render the topic list and search input
+                            // The surface owner restores its bounded window, reloading
+                            // only when mutations invalidated the hidden snapshot.
+                            if (!window.topicListManager.syncSurfaceVisibility) window.topicListManager.loadTopicList();
                             window.topicListManager.setupTopicSearch(); // Explicitly set up search listeners after the tab is active and list loaded
                         }
                         // 刷新计数
@@ -608,6 +696,7 @@ const uiManager = (() => {
                 }
             });
         }
+        window.topicListManager?.syncSurfaceVisibility?.();
     }
 
     /**
@@ -618,7 +707,7 @@ const uiManager = (() => {
         if (!isCurrent(token)) return;
         try {
             const manager = itemListManagerCapability || window.itemListManager;
-            await manager?.refreshUnreadCounts?.({ isCurrent: () => isCurrent(token) });
+            await manager?.refreshUnreadCounts?.({ isCurrent: () => isCurrent(token), maxAgeMs: 2000 });
         } catch (error) {
             console.error('[UIManager][refreshUnreadCounts] Error:', error);
         }
@@ -643,9 +732,6 @@ const uiManager = (() => {
             vcpSidePane = options.elements.vcpSidePane || null;
             resizerLeft = options.elements.resizerLeft;
             resizerRight = options.elements.resizerRight;
-            digitalClockElement = options.elements.digitalClockElement;
-            dateDisplayElement = options.elements.dateDisplayElement;
-            notificationTitleElement = options.elements.notificationTitleElement;
             sidebarTabButtons = options.elements.sidebarTabButtons;
             sidebarTabContents = options.elements.sidebarTabContents;
 
@@ -655,7 +741,6 @@ const uiManager = (() => {
                 initializeResizers();
                 await track(initializeTheme(token)); // Replaces loadAndApplyThemePreference
                 if (!isCurrent(token)) return false;
-                initializeDigitalClock();
                 setupSidebarTabs();
                 setupCompactSidebarNavigation();
                 if (!document.querySelector('.sidebar-tab-button.active[data-tab="settings"]')) {
@@ -675,6 +760,8 @@ const uiManager = (() => {
             if (disposed) return;
             disposed = true;
             generation += 1;
+            flushPendingViewTransition();
+            finishThemeSwitch(themeSwitchOwner);
             disposeResizers();
             themeDisposer?.();
             themeDisposer = null;
@@ -686,7 +773,6 @@ const uiManager = (() => {
             itemListManagerCapability = null;
             uiHelperCapability = null;
             leftSidebar = rightNotificationsSidebar = resizerLeft = resizerRight = vcpSidePane = null;
-            digitalClockElement = dateDisplayElement = notificationTitleElement = null;
             sidebarTabButtons = sidebarTabContents = null;
         }
     };

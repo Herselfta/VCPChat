@@ -13,6 +13,7 @@
 'use strict';
 
 import { bindChatNavigationIdle } from './chat-navigation-idle.js';
+import { readMessagePreviewText } from '../renderer/messagePreviewText.js';
 
 
 export const TURN_NAVIGATOR_MIN_WIDTH_PX = 400; // 左侧导轨仅占 48px，通知栏展开后仍可使用；只在极窄聊天区隐藏
@@ -161,22 +162,20 @@ export function resolveBarVisualState({ itemIndex, visualFocusItemIndex }) {
 
 // ------------------------------------------------------------------ DOM reading
 
-function readMessageText(messageItem) {
-    const content = messageItem.querySelector('.md-content');
-    if (!content) return '';
-    const clone = content.cloneNode(true);
-    clone.querySelectorAll('.thinking-indicator, style, script, .vcp-tool-use-bubble, details').forEach(node => node.remove());
-    return clone.textContent || '';
-}
+const readMessageText = readMessagePreviewText;
 
 /**
  * 把消息列表读成 buildTurnNavigatorItems 需要的 entries。
  * textCache（WeakMap）+ dirty（WeakSet，不留住已经移出列表的消息）让没有变化的消息不必每次都克隆一遍 DOM：
  * 只有被标记为 dirty 的消息才会重新读取文字。
  */
-export function collectTurnEntries(messagesRoot, { textCache = null, dirty = null } = {}) {
+export function collectTurnEntries(messagesRoot, { textCache = null, dirty = null, saved = null, live = null } = {}) {
     const textOf = (element) => {
-        if (!textCache) return readMessageText(element);
+        const row = saved?.get(element.dataset.messageId);
+        if (row && element.classList.contains(row.role) && !live?.has(element) && !element.classList.contains('streaming')) return row.text;
+        // Cold bodies own a bounded snapshot even if this navigator mounted late.
+        // Never keep a former full-body cache entry merely because eviction is quiet.
+        if (!textCache || element.dataset.vcpDomEvicted === 'true') return readMessageText(element);
         if (!dirty?.has(element) && textCache.has(element)) return textCache.get(element);
         const text = readMessageText(element);
         textCache.set(element, text);
@@ -204,6 +203,48 @@ export function collectTurnEntries(messagesRoot, { textCache = null, dirty = nul
     return entries;
 }
 
+function mergeOutlineTurns(rows, mounted) {
+    const byId = new Map();
+    const domIds = new Map();
+    for (const turn of mounted) {
+        const id = turn.element.dataset.messageId;
+        if (id) domIds.set(id, domIds.has(id) ? null : turn);
+    }
+    const canonical = [];
+    let current;
+    for (const [i, row] of rows.entries()) {
+        if (row.role === 'user') {
+            const id = row.id == null ? null : String(row.id);
+            current = { id: id || `outline:${i}`, element: null, userText: row.text,
+                assistantTexts: [], running: false };
+            canonical.push(current);
+            if (!id) continue;
+            const prior = byId.get(id);
+            if (byId.has(id)) {
+                if (prior) prior.id = `outline:${canonical.indexOf(prior)}:${id}`;
+                current.id = `outline:${i}:${id}`;
+                byId.set(id, null);
+            } else byId.set(id, current);
+        } else if (row.role === 'assistant' && current) current.assistantTexts.push(row.text);
+    }
+    const additions = new Map();
+    let pending = [];
+    for (const [i, turn] of mounted.entries()) {
+        const id = turn.element.dataset.messageId;
+        const target = id && domIds.get(id) === turn ? byId.get(id) : null;
+        if (!target) {
+            // Ambiguous persisted IDs remain preview-only; never jump to a guessed floor.
+            if (!id || !byId.has(id)) pending.push(domIds.get(id) === null ? { ...turn, id: `mounted:${i}:${id}` } : turn);
+            continue;
+        }
+        if (pending.length) { additions.set(target, pending); pending = []; }
+        target.element = turn.element;
+        target.userText = turn.userText;
+        target.running = turn.running;
+        if (turn.running || turn.assistantTexts.length >= target.assistantTexts.length) target.assistantTexts = turn.assistantTexts;
+    }
+    return [...canonical.flatMap(turn => [...(additions.get(turn) || []), turn]), ...pending];
+}
 // ------------------------------------------------------------------ controller
 
 export function createConversationTurnNavigator({
@@ -211,7 +252,9 @@ export function createConversationTurnNavigator({
     messagesRoot = null,
     scrollRoot = null,
     minWidthPx = TURN_NAVIGATOR_MIN_WIDTH_PX,
-    releaseFollow = null // 主聊天传 uiHelperFunctions.releaseChatScrollFollow
+    outlineScope = null, readOutline = null,
+    releaseFollow = null, // 主聊天传 uiHelperFunctions.releaseChatScrollFollow
+    onJumpUnavailable = null
 } = {}) {
     const win = doc.defaultView;
     const cleanups = [];
@@ -227,6 +270,8 @@ export function createConversationTurnNavigator({
     let messages = messagesRoot;
     let scroller = scrollRoot;
     let entries = [];
+    let measuredEntries = [];
+    let pendingJump;
     let items = [];
     let signature = '';
     let buttons = [];
@@ -417,10 +462,10 @@ export function createConversationTurnNavigator({
         const scrollTop = scroller.scrollTop;
         const measured = new Map();
         const index = resolveActiveTurnIndex({
-            count: entries.length,
+            count: measuredEntries.length,
             measure: (i) => {
                 if (!measured.has(i)) {
-                    const rect = entries[i].element.getBoundingClientRect();
+                    const rect = measuredEntries[i].element.getBoundingClientRect();
                     const start = rect.top - scrollerTop + scrollTop;
                     measured.set(i, { start, end: start + rect.height });
                 }
@@ -429,7 +474,7 @@ export function createConversationTurnNavigator({
             scrollOffsetPx: scrollTop,
             viewportHeightPx: visibleHeight()
         });
-        const next = items[index]?.key;
+        const next = measuredEntries[index]?.id;
         if (next === activeKey) return;
         activeKey = next;
         applyVisuals();
@@ -441,13 +486,62 @@ export function createConversationTurnNavigator({
         frame = win.requestAnimationFrame(updateActive);
     }
 
+    let scopeKey, epoch = 0, waiting = false, saved = new Map(), live = new WeakSet(), outlineRows = null;
+    function syncOutline(force = false) {
+        if (!readOutline || !outlineScope) return;
+        const scope = outlineScope();
+        const key = JSON.stringify(scope);
+        const switching = key !== scopeKey;
+        if (!switching && !force) return;
+        scopeKey = key;
+        const token = ++epoch;
+        if (switching) {
+            clearPendingJump();
+            stopJumpHold();
+            saved = new Map(); live = new WeakSet(); waiting = false; outlineRows = null;
+        }
+        if (!scope?.every(Boolean)) return;
+        if (switching) waiting = true;
+        const valid = () => !disposed && epoch === token && JSON.stringify(outlineScope()) === key;
+        const apply = doc => {
+            if (!valid()) return;
+            const next = new Map();
+            for (const row of doc?.rows || []) {
+                if (row?.id == null || typeof row.text !== 'string' || !['user','assistant'].includes(row.role)) continue;
+                const id = String(row.id);
+                next.set(id, next.has(id) ? null : row); // ambiguous IDs fall back to this element's own text
+            }
+            saved = next;
+            if (Array.isArray(doc?.rows) && doc.version === 1) outlineRows = doc.rows;
+            else outlineRows = null;
+            if (doc && !doc.stale) live = new WeakSet();
+            waiting = false;
+            refresh();
+        };
+        void (async () => {
+            const doc = await readOutline(...scope, 'snapshot');
+            if (!valid()) return;
+            if (doc) apply(doc);
+            if (!doc || doc.stale) apply(await readOutline(...scope));
+        })().catch(() => { if (valid()) { waiting = false; refresh(); } });
+    }
+
     function refresh() {
         refreshTimer = null;
         if (disposed || !mounted) return;
         const cardKey = items[cardIndex]?.key;
         const interactionKey = items[interactionIndex]?.key;
-        entries = collectTurnEntries(messages, { textCache, dirty });
+        syncOutline();
+        const mountedTurns = waiting ? [] : collectTurnEntries(messages, { textCache, dirty, saved, live });
+        entries = outlineRows ? mergeOutlineTurns(outlineRows, mountedTurns) : mountedTurns;
+        const byElement = new Map(entries.filter(entry => entry.element).map(entry => [entry.element, entry]));
+        measuredEntries = mountedTurns.map(turn => byElement.get(turn.element)).filter(Boolean);
         items = buildItems(entries);
+        if (pendingJump) {
+            const index = entries.findIndex(entry => entry.id === pendingJump.key);
+            if (index < 0) { clearPendingJump(); onJumpUnavailable?.(); }
+            else if (entries[index].element) jumpTo(index, pendingJump.behavior, true);
+        }
         const nextSignature = items.map(item => item.key).join('|');
         const show = items.length >= 2;
         nav.hidden = !show;
@@ -483,7 +577,10 @@ export function createConversationTurnNavigator({
         for (const record of records) {
             const node = record.target?.nodeType === 1 ? record.target : record.target?.parentElement;
             const item = node?.closest?.('.message-item');
-            if (item) dirty.add(item);
+            if (item) {
+                dirty.add(item);
+                if (record.type !== 'attributes' || item.classList.contains('streaming')) live.add(item);
+            }
         }
     }
 
@@ -527,13 +624,25 @@ export function createConversationTurnNavigator({
      * 落地后消息列表每次变高都在绘制前把这条提问拉回原位（目标上方紧挨着的长回答渲染出来会把它往下挤，
      * 浏览器的滚动锚定管不到），直到稳定一段时间或用户自己滚动。
      */
-    function jumpTo(index, behavior) {
+    function clearPendingJump() {
+        if (!pendingJump) return;
+        win.clearTimeout(pendingJump.timer);
+        pendingJump = null;
+    }
+    function jumpTo(index, behavior, fromPending = false) {
+        clearPendingJump();
         const entry = entries[index];
-        if (!entry?.element || !scroller) return;
+        if (!entry || !scroller) return;
+        if (!entry.element?.isConnected) {
+            if (entry.id.startsWith('outline:')) { onJumpUnavailable?.(); return; }
+            const timer = win.setTimeout(() => { clearPendingJump(); onJumpUnavailable?.(); }, 12000);
+            pendingJump = { key: entry.id, behavior, timer };
+            return;
+        }
         stopJumpHold();
         const top = jumpTargetTop(entry);
         const maxTop = scroller.scrollHeight - scroller.clientHeight;
-        const released = maxTop - top > JUMP_RELEASE_FOLLOW_MIN_PX;
+        const released = fromPending || maxTop - top > JUMP_RELEASE_FOLLOW_MIN_PX;
         if (released) releaseFollow?.();
         const smooth = behavior === 'smooth'
             && Math.abs(top - scroller.scrollTop) <= scroller.clientHeight * JUMP_SMOOTH_MAX_VIEWPORTS;
@@ -608,9 +717,13 @@ export function createConversationTurnNavigator({
 
         if (typeof win.MutationObserver === 'function') {
             const observer = new win.MutationObserver(onMutations);
-            observer.observe(messages, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['class'] });
+            observer.observe(messages, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['class', 'data-vcp-dom-evicted'] });
             cleanups.push(() => observer.disconnect());
         }
+        on(messages, 'vcp:history-render-settled', () => {
+            win.clearTimeout(refreshTimer);
+            refresh();
+        });
         if (typeof win.ResizeObserver === 'function') {
             const resizeObserver = new win.ResizeObserver(() => { measureOverlay(); scheduleActiveUpdate(); });
             resizeObserver.observe(scroller);
@@ -638,6 +751,7 @@ export function createConversationTurnNavigator({
         win.clearTimeout(openTimer);
         win.clearTimeout(closeTimer);
         win.clearTimeout(refreshTimer);
+        clearPendingJump();
         stopJumpHold();
         if (frame !== null) win.cancelAnimationFrame(frame);
         while (cleanups.length) cleanups.pop()();
@@ -650,6 +764,7 @@ export function createConversationTurnNavigator({
         dispose,
         refresh: () => { win.clearTimeout(refreshTimer); refresh(); },
         jumpTo,
+        invalidateOutline: () => syncOutline(true),
         getItems: () => items.slice()
     };
 }

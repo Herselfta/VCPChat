@@ -1098,8 +1098,32 @@ body[data-vcp-theme="light"] .md-content .highlighted-alert-tag {
 
 /* AI 发送的链接样式 */
 .md-content a {
-    color: #87CEEB !important;
-    /* 柔和的天蓝色 */
+    color: var(--link-color, #87CEEB);
+    --vcp-inline-code-text: currentColor;
+    text-decoration: underline;
+    text-decoration-thickness: 1px;
+    text-underline-offset: 3px;
+    text-decoration-color: color-mix(in srgb, currentColor 45%, transparent);
+    transition: color 0.15s ease, text-decoration-color 0.15s ease;
+}
+
+.md-content a:hover {
+    color: var(--link-hover-color, color-mix(in srgb, currentColor 82%, var(--primary-text)));
+    text-decoration-color: currentColor;
+}
+
+body[data-vcp-theme="light"] .md-content a,
+body.light-theme .md-content a {
+    color: var(--link-color, #1B5E91);
+}
+
+body[data-vcp-theme="light"] .md-content a:hover,
+body.light-theme .md-content a:hover {
+    color: var(--link-hover-color, #12436B);
+}
+
+.md-content a > code {
+    color: inherit;
 }
 
 /* Markdown Table Styles (Theme Aware) */
@@ -1983,6 +2007,55 @@ body[data-vcp-theme="dark"] .mermaid-error {
     border-radius: 4px;
 }
 
+.mermaid-error-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+
+.mermaid-error-text {
+    font-weight: 600;
+}
+
+.mermaid-repair-btn {
+    padding: 4px 10px;
+    border-radius: 6px;
+    border: 1px solid rgba(216, 0, 12, 0.35);
+    background-color: rgba(255, 255, 255, 0.85);
+    color: #a8000a;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.15s ease, opacity 0.15s ease;
+}
+
+.mermaid-repair-btn:hover:not(:disabled) {
+    background-color: #ffffff;
+}
+
+.mermaid-repair-btn:disabled {
+    opacity: 0.65;
+    cursor: wait;
+}
+
+body[data-vcp-theme="dark"] .mermaid-repair-btn {
+    border-color: rgba(239, 154, 154, 0.4);
+    background-color: rgba(0, 0, 0, 0.25);
+    color: #ffcdd2;
+}
+
+body[data-vcp-theme="dark"] .mermaid-repair-btn:hover:not(:disabled) {
+    background-color: rgba(0, 0, 0, 0.45);
+}
+
+.mermaid-repair-status {
+    margin-top: 6px;
+    font-size: 12px;
+    opacity: 0.9;
+}
+
 
 /* --- Configurable Stream Element Animation --- */
 @keyframes vcp-stream-slide-left {
@@ -2251,6 +2324,16 @@ body[data-vcp-theme="dark"] .mermaid-error {
 }
 
 /* Light theme code blocks and syntax highlighting. */
+body[data-vcp-theme="light"] .message-item .md-content :not(pre) > code,
+body.light-theme .message-item .md-content :not(pre) > code {
+    background-color: color-mix(in srgb, var(--primary-text, #1B211F) 5.5%, transparent);
+    border: 1px solid color-mix(in srgb, var(--border-color, #D2CBC0) 48%, transparent);
+    border-radius: 5px;
+    padding: 0.12em 0.42em;
+    color: var(--vcp-inline-code-text, color-mix(in srgb, var(--primary-text, #1B211F) 92%, transparent));
+    overflow-wrap: anywhere;
+}
+
 body[data-vcp-theme="light"] .message-item .md-content pre {
     background-color: rgba(255, 250, 240, 0.5);
     color: #333333;
@@ -3109,4 +3192,39 @@ body[data-vcp-theme="light"] .vcp-flowlock-bubble.state-prompt .vcp-flowlock-ico
 
 .vcp-chart-embed.is-playing .vcp-chart-poster {
     visibility: hidden;
+}
+
+.vcp-topic-river {
+    margin-block-start: 0.75em;
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    color: var(--secondary-text);
+    text-align: left;
+}
+
+.vcp-topic-river-summary,
+.vcp-topic-river-row-summary {
+    padding: 0.5em 0.75em;
+    cursor: pointer;
+    overflow-wrap: anywhere;
+}
+
+.vcp-topic-river-summary {
+    font-weight: 600;
+}
+
+.vcp-topic-river-body {
+    max-height: 28rem;
+    overflow: auto;
+}
+
+.vcp-topic-river-row {
+    border-top: 1px solid var(--border-color);
+}
+
+.vcp-topic-river-text {
+    padding: 0.25em 0.75em 0.75em;
+    color: var(--primary-text);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
 }

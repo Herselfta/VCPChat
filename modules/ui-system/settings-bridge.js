@@ -33,6 +33,10 @@ import {
     mountTypedAgentModelPicker,
     mountTypedGroupModelPicker,
     mountTypedTopicSummaryModelPicker,
+    mountTypedMermaidRepairModelPicker,
+    mountTypedInputOptimizationModelPicker,
+    mountTypedMusicLyricsTranslateModelPicker,
+    mountTypedDesktopWidgetModelPicker,
     cleanupDisconnectedAgentModelPickers,
     releaseAllAgentModelPickers,
 } from './settings/agent-model-picker.js';
@@ -322,6 +326,10 @@ function enhanceGlobalSettings(root, form) {
                 // M5-c pass2：步进器行结构已由渲染器直出，这里只激活行为。
                 mountGlobalSteppers(form, api(), scope());
                 mountTypedTopicSummaryModelPicker(form);
+                mountTypedMermaidRepairModelPicker(form);
+                mountTypedInputOptimizationModelPicker(form);
+                mountTypedMusicLyricsTranslateModelPicker(form);
+                mountTypedDesktopWidgetModelPicker(form);
             },
         },
         { name: 'forum-field-owner', run: () => mountTypedForumFieldOwner(root, form) },

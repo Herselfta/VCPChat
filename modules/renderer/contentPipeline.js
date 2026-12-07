@@ -13,20 +13,15 @@
  * - 业务细节（特殊块转换、HTML fenced 等）通过依赖注入提供
  */
 
-import { collectToolBatchRanges } from './toolBatchRegions.js';
+import { createVcpParseContext } from './vcpParseContext.js';
+import { normalizeDivIslandTagLiterals } from './streamStableBoundary.js';
 import { PIPELINE_MODES } from '../chat/contentModes.js';
-import { replaceMarkdownCodeDomains } from './markdownCodeDomainScanner.js';
 import { stripEmotionTags } from '../emotion/emotionTags.js';
 import {
-    collectToolResultRanges,
     collectClosedToolResultRanges,
     maskToolResults,
     transformOutsideToolResults,
 } from './toolResultRegions.js';
-
-function noop(value) {
-    return value;
-}
 
 // OpenHerPersona 回填注释（persona_delta / persona_expression）需要从渲染中剥离。
 // 不能简单"从开标记删到文末"——VCP 工具循环会把工具调用等后续内容追加在同一条
@@ -103,8 +98,54 @@ function stripPersonaBackfillSegment(text) {
     return result;
 }
 
+// 行首开始、已经闭合、内部有空行的整段 <svg>（嵌套 <svg> 按层数配对）。没写完的（流式中）、
+// 句中提到的、不含空行的（marked 本来就整段保留）和位于 <script> 里的都不处理。
+const RAW_SVG_START = /(^|\n)[ \t]*<svg\b/gi;
+const SVG_TAG = /<(\/?)svg\b[^>]*?(\/?)>/gi;
+const RAW_SCRIPT = /<script\b[^>]*>[\s\S]*?<\/script\s*>/gi;
+
+function sealRawSvgBlocks(text, seal) {
+    if (typeof text !== 'string' || !/<svg\b/i.test(text)) return text;
+    const scripts = [...text.matchAll(RAW_SCRIPT)].map(match => [match.index, match.index + match[0].length]);
+    const starts = new RegExp(RAW_SVG_START.source, 'gi');
+    let result = '';
+    let cursor = 0;
+    for (let match = starts.exec(text); match; match = starts.exec(text)) {
+        const start = match.index + match[0].indexOf('<');
+        const tags = new RegExp(SVG_TAG.source, 'gi');
+        tags.lastIndex = start;
+        let depth = 0;
+        let end = -1;
+        for (let tag = tags.exec(text); tag; tag = tags.exec(text)) {
+            if (tag[2]) {
+                if (depth === 0) { end = tags.lastIndex; break; }
+                continue;
+            }
+            depth += tag[1] ? -1 : 1;
+            if (depth === 0) { end = tags.lastIndex; break; }
+        }
+        if (end < 0) break;
+        starts.lastIndex = end;
+        const source = text.slice(start, end);
+        if (!/\n[ \t]*\n/.test(source) || scripts.some(([from, to]) => start >= from && start < to)) continue;
+        result += text.slice(cursor, start) + seal(source);
+        cursor = end;
+    }
+    return cursor ? result + text.slice(cursor) : text;
+}
+
+// 粗体不跨空行（CommonMark 的强调只在同一段落内配对），所以开、关按段落分别计数。
+// 从整条回复开头计数时，正文里一处不成对的 `**`（如 **kwargs、2**10）会让之后所有段落的
+// 开关都判反，分隔注释插错位置，marked 认不出粗体，后文成段显示成 **文字**。
 function normalizeAdjacentBoldBoundaries(text) {
     if (typeof text !== 'string' || !text.includes('**')) return text;
+    return text.split(/(\n[ \t]*\n)/).map(normalizeParagraphBoldBoundaries).join('');
+}
+
+function normalizeParagraphBoldBoundaries(text) {
+    if (!text.includes('**')) return text;
+    // 本段 `**` 为单数，说明含有字面星号，无法判断哪一处是开、哪一处是关，原样交给 marked。
+    if ((text.split('**').length - 1) % 2) return text;
 
     // marked/CommonMark 的 emphasis 边界算法在中文/引号无空格相邻时会把
     // **“文字a”**文字b**""文字c""**
@@ -148,14 +189,6 @@ function normalizeAdjacentBoldBoundaries(text) {
     return result;
 }
 
-function createMapPlaceholderReplacer(map) {
-    if (!map || map.size === 0) {
-        return noop;
-    }
-
-    return text => text.replace(/<!--VCP_TOOL_REQUEST_\d+-->/g, token => map.get(token) ?? token);
-}
-
 function createContentPipeline(deps = {}) {
     const {
         escapeHtml = (text) => text,
@@ -180,8 +213,13 @@ function createContentPipeline(deps = {}) {
     } = deps;
 
     function createContext(inputText, options = {}) {
+        const mode = options.mode || PIPELINE_MODES.FULL_RENDER;
+        const parse = createVcpParseContext(typeof inputText === 'string' ? inputText : '', {
+            mode: mode === PIPELINE_MODES.STREAM_FAST ? 'stream' : 'final',
+        });
         return {
-            mode: options.mode || PIPELINE_MODES.FULL_RENDER,
+            parse,
+            mode,
             text: typeof inputText === 'string' ? inputText : '',
             options,
             meta: {
@@ -192,10 +230,7 @@ function createContentPipeline(deps = {}) {
                 toolResultMap: null,
                 toolRequestMap: null,
                 codeBlockMap: null,
-                thoughtChainPlaceholderId: 0,
-                toolResultPlaceholderId: 0,
-                toolRequestPlaceholderId: 0,
-                codeBlockPlaceholderId: 0
+                placeholders: parse.placeholders
             }
         };
     }
@@ -207,11 +242,17 @@ function createContentPipeline(deps = {}) {
     }
 
     function toolRanges(text, ctx) {
-        if (ctx.state.toolRangesText !== text) {
-            ctx.state.toolRangesText = text;
-            ctx.state.toolResultRanges = collectToolResultRanges(text);
-        }
-        return ctx.state.toolResultRanges;
+        return ctx.parse.index(text).toolResults();
+    }
+
+    function normalizeProseUrls(text, ctx) {
+        if (!/!\[|<img\b/i.test(text)) return text;
+        return ctx.parse.index(text).regions().map(region => {
+            const raw = text.slice(region.start, region.end);
+            return region.kind === 'markdown'
+                || (region.kind === 'html-tag' && /^<img\b/i.test(raw))
+                ? fixEmoticonUrlsInMarkdown(raw) : raw;
+        }).join('');
     }
 
     function protectThoughtChains(text, ctx) {
@@ -222,7 +263,7 @@ function createContentPipeline(deps = {}) {
             return text;
         }
 
-        ctx.state.thoughtChainMap = new Map();
+        ctx.state.thoughtChainMap = ctx.state.placeholders.map('thought');
 
         // 工具结果优先级高于思维链：先以等长空白遮蔽（保持偏移与换行），
         // 其内部的 <think> / 元思考链 / 围栏都不参与扫描；并以工具结果为硬边界，
@@ -325,9 +366,7 @@ function createContentPipeline(deps = {}) {
         for (let i = ranges.length - 1; i >= 0; i--) {
             const range = ranges[i];
             const original = text.slice(range.start, range.end);
-            const placeholder = `<!--VCP_THOUGHT_CHAIN_${ctx.state.thoughtChainPlaceholderId}-->`;
-            ctx.state.thoughtChainMap.set(placeholder, original);
-            ctx.state.thoughtChainPlaceholderId += 1;
+            const placeholder = ctx.state.placeholders.register('thought', original);
             result = result.slice(0, range.start) + placeholder + result.slice(range.end);
         }
 
@@ -345,16 +384,14 @@ function createContentPipeline(deps = {}) {
         ctx.state.toolResultsProtected = !toolRanges(text, ctx).some(range => !range.closed);
         if (ranges.length === 0) return text;
 
-        ctx.state.toolResultMap ||= new Map();
+        ctx.state.toolResultMap ||= ctx.state.placeholders.map('result');
         let result = '';
         let cursor = 0;
         for (const range of ranges) {
             // 🟢 架构级修复：工具结果块保持原始内容不做任何转义
             // 占位符将贯穿整个 Markdown 解析过程，在 parse() 之后才恢复为渲染好的 HTML
             // 🔴 关键：使用 HTML 注释格式，避免 __ 被 Markdown 解释为粗体
-            const placeholder = `<!--VCP_TOOL_RESULT_${ctx.state.toolResultPlaceholderId}-->`;
-            ctx.state.toolResultMap.set(placeholder, text.slice(range.start, range.end));
-            ctx.state.toolResultPlaceholderId += 1;
+            const placeholder = ctx.state.placeholders.register('result', text.slice(range.start, range.end));
             result += text.slice(cursor, range.start) + placeholder;
             cursor = range.end;
         }
@@ -368,30 +405,27 @@ function createContentPipeline(deps = {}) {
         const hasToolRequests = text.includes('<<<[TOOL_REQUEST]>>>');
         if (!hasToolRequests) return text;
 
-        ctx.state.toolRequestMap = new Map();
+        ctx.state.toolRequestMap = ctx.state.placeholders.map('request');
         ctx.state.toolRequestSourceMap = new Map();
 
         const protectMatch = (match, content) => {
             // 「始/末」标记是 Tool Request 字段语法的一部分，只应在工具请求围栏内部生效。
             // 因此在保护工具请求时局部处理字段内容，后续全局流水线不再扫描裸「始/末」。
-            const placeholder = `<!--VCP_TOOL_REQUEST_${ctx.state.toolRequestPlaceholderId}-->`;
             const deferredHtml = deferToolRequest?.(match, content);
             if (typeof deferredHtml === 'string') {
-                ctx.state.toolRequestMap.set(placeholder, deferredHtml);
-                ctx.state.toolRequestPlaceholderId += 1;
-                return placeholder;
+                return ctx.state.placeholders.register('request', deferredHtml);
             }
             const escapedMatch = processStartEndMarkers(match);
-            ctx.state.toolRequestMap.set(placeholder, escapedMatch);
+            const placeholder = ctx.state.placeholders.register('request', escapedMatch);
             // 工具气泡在输出处自己转义一次，需要字段转义之前的原文；按转义后的整块查回。
             if (typeof content === 'string') ctx.state.toolRequestSourceMap.set(escapedMatch, content);
-            ctx.state.toolRequestPlaceholderId += 1;
             return placeholder;
         };
 
         if (typeof replaceToolRequestBlocks === 'function') {
             return replaceToolRequestBlocks(text, protectMatch, {
                 toolResultRanges: ctx.state.toolResultsProtected ? [] : toolRanges(text, ctx),
+                sourceIndex: ctx.parse.index(text),
             });
         }
 
@@ -402,25 +436,26 @@ function createContentPipeline(deps = {}) {
     }
 
     function restoreToolRequests(text, ctx) {
-        return createMapPlaceholderReplacer(ctx.state.toolRequestMap)(text);
+        return ctx.state.placeholders.replace(text, 'request');
     }
 
     function protectCodeBlocks(text, ctx) {
         if (typeof text !== 'string' || (!text.includes('`') && !text.includes('~~~'))) return text;
 
-        ctx.state.codeBlockMap = new Map();
-        return replaceMarkdownCodeDomains(text, (match) => {
-            const placeholder = `__VCP_CODE_BLOCK_PLACEHOLDER_${ctx.state.codeBlockPlaceholderId}__`;
-            ctx.state.codeBlockMap.set(placeholder, match);
-            ctx.state.codeBlockPlaceholderId += 1;
-            return placeholder;
-        });
+        ctx.state.codeBlockMap = ctx.state.placeholders.map('code');
+        const ranges = ctx.parse.index(text).codes('markdown');
+        let result = '';
+        let cursor = 0;
+        for (const range of ranges) {
+            const placeholder = ctx.state.placeholders.register('code', text.slice(range.start, range.end));
+            result += text.slice(cursor, range.start) + placeholder;
+            cursor = range.end;
+        }
+        return result + text.slice(cursor);
     }
 
     function restoreCodeBlocks(text, ctx) {
-        const map = ctx.state.codeBlockMap;
-        if (!map || map.size === 0) return text;
-        return text.replace(/__VCP_CODE_BLOCK_PLACEHOLDER_\d+__/g, token => map.get(token) ?? token);
+        return ctx.state.placeholders.replace(text, 'code');
     }
 
     function transformDesktopPush(text, ctx) {
@@ -469,14 +504,14 @@ function createContentPipeline(deps = {}) {
         const ctx = createContext(inputText, { ...options, mode: PIPELINE_MODES.FULL_RENDER });
 
         // 后端批次先于所有内容修正封存，原始字节与边界不被内部语法改变。
-        const batches = collectToolBatchRanges(ctx.text);
+        const batches = ctx.text.includes('<<<[VCP_TOOL_BATCH_START:')
+            ? ctx.parse.index(ctx.text).batches() : [];
         if (batches.length) {
-            ctx.state.toolResultMap = new Map();
+            ctx.state.toolResultMap = ctx.state.placeholders.map('result');
             let cursor = 0;
             let sealed = '';
             for (const batch of batches) {
-                const placeholder = `<!--VCP_TOOL_RESULT_${ctx.state.toolResultPlaceholderId++}-->`;
-                ctx.state.toolResultMap.set(placeholder, {
+                const placeholder = ctx.state.placeholders.register('result', {
                     type: 'batch',
                     body: ctx.text.slice(batch.contentStart, batch.contentEnd),
                     results: collectClosedToolResultRanges(ctx.text.slice(batch.start, batch.end))
@@ -497,7 +532,7 @@ function createContentPipeline(deps = {}) {
             step(ctx, 'strip-emotion-tags', text =>
                 stripEmotionTagsOutsideToolResults(text, false, text.includes('<!') ? toolRanges(text, ctx) : undefined));
         }
-        step(ctx, 'normalize-emoticon-urls', (text) => fixEmoticonUrlsInMarkdown(text));
+        step(ctx, 'normalize-emoticon-urls', normalizeProseUrls);
 
         // 顺序协议：
         // 1. 最先隔离完整思维链。其内部只允许专用渲染器处理 Markdown 与 LaTeX，
@@ -514,20 +549,25 @@ function createContentPipeline(deps = {}) {
         // 3. 工具请求之外不再扫描裸「始/末」标记。
         step(ctx, 'transform-mermaid-placeholders', (text) => transformMermaidPlaceholders(text));
 
+        // Compile just the HTML text-node examples; leave the DIV in the HTML domain.
+        ctx.text = normalizeDivIslandTagLiterals(ctx.text);
+
         // 4. 保护代码块
         step(ctx, 'protect-code-blocks', protectCodeBlocks);
 
         // 裸 HTML 岛可被空行终止，后续缩进 JS 会被 Markdown 解释为代码块。
         // 代码/工具/思维链已隔离后，仅封存真正的完整 script 原文，贯穿 marked。
-        ctx.state.rawScriptMap = new Map();
+        ctx.state.rawScriptMap = ctx.state.placeholders.map('script');
+        // 正文里直接写的 <svg> 同理：内部有空行时，空行后以 <text>文字</text> 开头的一段会被包进 <p>，
+        // 浏览器解析时 <p> 跳出 svg，后半截图形丢失、文字掉到图外。整段封存后与 script 一样原样还原。
+        step(ctx, 'protect-raw-svgs', text => sealRawSvgBlocks(text, source =>
+            ctx.state.placeholders.register('script', restoreCodeBlocks(source, ctx))));
         step(ctx, 'protect-raw-scripts', text => text.replace(
             /<script\b[^>]*>[\s\S]*?<\/script\s*>/gi,
             source => {
-                const token = `<!--VCP_RAW_SCRIPT_${ctx.state.rawScriptMap.size}-->`;
                 // Code protection ran first and may have replaced JS template
                 // literals. Restore inside the sealed payload, not only ctx.text.
-                ctx.state.rawScriptMap.set(token, restoreCodeBlocks(source, ctx));
-                return token;
+                return ctx.state.placeholders.register('script', restoreCodeBlocks(source, ctx));
             }
         ));
 
@@ -570,7 +610,8 @@ function createContentPipeline(deps = {}) {
             text,
             ctx.state.codeBlockMap,
             ctx.state.thoughtChainMap,
-            ctx.state.toolRequestSourceMap
+            ctx.state.toolRequestSourceMap,
+            ctx.state.placeholders
         ));
         step(ctx, 'ensure-html-fenced', (text) => ensureHtmlFenced(text, { codeDomainsProtected: true }));
         step(ctx, 'apply-common-content-processors', (text) => applyContentProcessors(text));
@@ -581,11 +622,7 @@ function createContentPipeline(deps = {}) {
         // 11. 最后恢复代码块
         step(ctx, 'restore-code-blocks', restoreCodeBlocks);
 
-        return {
-            text: ctx.text,
-            meta: ctx.meta,
-            state: ctx.state
-        };
+        return finish(ctx);
     }
 
     function runStreamFastPipeline(inputText, options = {}) {
@@ -594,20 +631,25 @@ function createContentPipeline(deps = {}) {
         // 流式快路径只保留轻量、幂等、低风险修正。
         // 注意：「始/末」仅属于工具请求围栏内部字段语法；流式尾部不做全局扫描，
         // 防止普通正文提及该语法时被提前转义或造成排版抖动。
-        step(ctx, 'strip-persona-backfill-tail', (text) => stripPersonaBackfillTail(text));
-        step(ctx, 'strip-emotion-tags', (text) => stripEmotionTagsOutsideToolResults(text, true));
-        step(ctx, 'normalize-emoticon-urls', (text) => fixEmoticonUrlsInMarkdown(text));
+        step(ctx, 'strip-persona-backfill-tail', text =>
+            stripPersonaBackfillTail(text, text.includes('persona_') ? ctx.parse.index(text).toolData() : undefined));
+        step(ctx, 'strip-emotion-tags', text =>
+            stripEmotionTagsOutsideToolResults(text, true, text.includes('<!') ? ctx.parse.index(text).toolData() : undefined));
+        step(ctx, 'normalize-emoticon-urls', normalizeProseUrls);
+        ctx.text = normalizeDivIslandTagLiterals(ctx.text, { stream: true });
         step(ctx, 'protect-code-blocks', protectCodeBlocks);
         step(ctx, 'deindent-misinterpreted-code-blocks', (text) => deIndentMisinterpretedCodeBlocks(text));
         step(ctx, 'apply-common-content-processors', (text) => applyContentProcessors(text));
         step(ctx, 'normalize-adjacent-bold-boundaries', normalizeAdjacentBoldBoundaries);
         step(ctx, 'restore-code-blocks', restoreCodeBlocks);
 
-        return {
-            text: ctx.text,
-            meta: ctx.meta,
-            state: ctx.state
-        };
+        return finish(ctx);
+    }
+
+    function finish(ctx) {
+        ctx.parse.release();
+        ctx.meta.recognition = ctx.parse.getDiagnostics();
+        return { text: ctx.text, meta: ctx.meta, state: ctx.state };
     }
 
     function process(inputText, options = {}) {

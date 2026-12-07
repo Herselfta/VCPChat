@@ -38,101 +38,139 @@
 }
 
 
-/*
- * =======================================================
- * 小吉的魔法时间：气泡边框流光动画 (Bubble Border Flow)
- * 替代原有的文字流光，以保证流式输出时的阅读体验
- * =======================================================
- */
-
-@keyframes vcp-border-flow {
-  0% {
-    background-position: 0% 50%;
-  }
-  100% {
-    background-position: 200% 50%;
-  }
+/* Main chat activity belongs to the composer, not the growing message. */
+.chat-input-area .chat-input-card {
+  position: relative;
 }
 
-.message-item.streaming .md-content::after {
+.chat-input-card.has-streaming-reply::before {
   content: "";
   position: absolute;
-  /* Draw the animated border inside the bubble to avoid containment clipping. */
-  inset: 0;
-  padding: 1px;
-  border-radius: 10px;
-  
-  /* 使用高亮色定义的流光渐变，移除深色背景干扰 */
-  background: linear-gradient(90deg,
-    transparent 0%,
-    var(--highlight-text) 50%,
-    transparent 100%
-  );
-  background-size: 200% 100%;
-  
-  /* 核心：使用 mask 技巧只显示边框部分，不遮挡气泡内容 */
-  -webkit-mask:
-    linear-gradient(#fff 0 0) content-box,
-    linear-gradient(#fff 0 0);
-  -webkit-mask-composite: xor;
-  mask-composite: exclude;
-  
-  animation: vcp-border-flow 3s linear infinite;
+  inset-block-start: 0;
+  inset-inline: 7%;
+  height: 2px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, transparent, var(--highlight-text) 45%, var(--highlight-text) 55%, transparent);
+  pointer-events: none;
+  opacity: .8;
+  animation: vcp-composer-breathe 2.8s ease-in-out infinite;
+}
+
+@keyframes vcp-composer-breathe {
+  0%, 100% { opacity: .32; }
+  50% { opacity: .92; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-input-card.has-streaming-reply::before { animation: none; }
+}
+
+.chat-input-card.has-parked-stream::before {
+  display: none;
+}
+
+.composer-tool-light {
+  display: none;
+  position: absolute;
+  inset: 0 7% auto;
+  height: 7px;
   pointer-events: none;
   z-index: 1;
-  opacity: 0.8;
 }
 
-/* 针对用户侧气泡的适配 */
-.message-item.streaming.user .md-content::after {
-  border-bottom-right-radius: 4px;
+.chat-input-card.has-parked-stream > .composer-tool-light {
+  display: block;
 }
 
-/* 针对 AI 侧气泡的适配 */
-.message-item.streaming.assistant .md-content::after {
-  border-bottom-left-radius: 4px;
+.composer-tool-light-half {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  width: 50%;
+  height: 100%;
 }
 
-/*
- * Panel / immersive modes use a continuous document surface rather than
- * standalone bubbles. Replace the enclosing animated frame with a restrained
- * theme-colored activity rail beside the streaming content.
- */
-@keyframes vcp-stream-activity-rail {
-  0%, 100% {
-    opacity: 0.28;
-    transform: scaleY(0.72);
-  }
-  50% {
-    opacity: 0.82;
-    transform: scaleY(1);
-  }
+.composer-tool-light-mirror {
+  left: 0;
+  transform: scaleX(-1);
 }
 
-body.chat-presentation-panel .message-item.streaming .md-content::after,
-body.chat-presentation-immersive .message-item.streaming .md-content::after {
-  top: 0.2em;
-  right: auto;
-  bottom: 0.2em;
-  left: -9px;
-  width: 2px;
-  height: auto;
-  padding: 0;
+.composer-tool-light-travel {
+  position: absolute;
+  inset: 0;
+  transform: translateX(46%);
+}
+
+.composer-tool-light-drop {
+  position: absolute;
+  top: 2px;
+  left: 0;
+  width: clamp(14px, 5vw, 32px);
+  height: 3px;
   border-radius: 999px;
-  background: linear-gradient(
-    180deg,
-    transparent,
-    color-mix(in srgb, var(--highlight-text) 72%, var(--border-color)) 24%,
-    var(--highlight-text) 50%,
-    color-mix(in srgb, var(--highlight-text) 72%, var(--border-color)) 76%,
-    transparent
-  );
-  background-size: auto;
-  -webkit-mask: none;
-  mask: none;
-  animation: vcp-stream-activity-rail 1.8s ease-in-out infinite;
-  transform-origin: center;
-  opacity: 0.55;
+  transform-origin: left center;
+  transform: scale(.56, .68);
+  opacity: .7;
+  background: linear-gradient(90deg, transparent, var(--highlight-text) 77%, transparent);
+  filter: drop-shadow(0 0 3px var(--highlight-text));
+}
+
+.composer-tool-light-seed {
+  position: absolute;
+  left: 50%;
+  top: 2px;
+  width: 34px;
+  height: 3px;
+  border-radius: 50%;
+  background: radial-gradient(ellipse, var(--highlight-text), transparent 72%);
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .composer-tool-light-travel { animation: vcp-composer-split-out 2.5s cubic-bezier(.22, .58, .35, 1) infinite; }
+  .composer-tool-light-drop { animation: vcp-composer-split-taper 2.5s ease-out infinite; }
+  .composer-tool-light-seed { animation: vcp-composer-split-seed 2.5s ease-in-out infinite; }
+}
+
+@keyframes vcp-composer-split-out {
+  0%, 14% { transform: translateX(0); }
+  73%, 100% { transform: translateX(88%); }
+}
+
+@keyframes vcp-composer-split-taper {
+  0%, 8% {
+    opacity: 0;
+    transform: scale(1.12, 1.05);
+  }
+  17% { opacity: .96; }
+  48% {
+    opacity: .75;
+    transform: scale(.6, .72);
+  }
+  73%, 100% {
+    opacity: 0;
+    transform: scale(.19, .4);
+  }
+}
+
+@keyframes vcp-composer-split-seed {
+  0% {
+    opacity: 0;
+    transform: translateX(-50%) scaleX(.45);
+  }
+  12% {
+    opacity: .95;
+    transform: translateX(-50%) scaleX(1);
+  }
+  28%, 100% {
+    opacity: 0;
+    transform: translateX(-50%) scaleX(.65);
+  }
+}
+
+/* Themes can pulse the bubble itself; keep child content animations intact. */
+body main [id="chatMessages"] .message-item.streaming:is(.agent, .assistant) .md-content {
+  animation: none;
 }
 
 /*
@@ -312,19 +350,6 @@ body.chat-presentation-immersive .message-item.streaming .md-content::after {
   min-width: 16px;
   height: 16px;
   padding: 0;
-}
-
-/* 话题列表中的未锁定指示器 */
-.unlocked-indicator {
-  display: inline-block;
-  padding: 2px 6px;
-  background: rgba(76, 175, 80, 0.2);
-  color: #4caf50;
-  border-radius: 4px;
-  font-size: 10px;
-  font-weight: bold;
-  margin-right: 8px;
-  border: 1px solid rgba(76, 175, 80, 0.3);
 }
 
 /* 消息计数样式 */

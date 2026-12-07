@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
 import { schemaSurfaceSections } from '../modules/settings/schema-surface.js';
 import { renderSchemaSection } from '../modules/settings/render/field-renderer.js';
-import { collectSettings, clampBubbleWidthPercent } from '../modules/settings/value-semantics.js';
+import { applySettings, collectSettings, clampBubbleWidthPercent } from '../modules/settings/value-semantics.js';
 
 // —— 黄金参照：旧保存链载荷构造（逐行转写，勿"顺手修正"任何怪癖） —//
 function legacyCollect({ doc, currentSettings, settingsManager, getAppearance, normalizeChatPresentationMode }) {
@@ -64,7 +64,7 @@ function legacyCollect({ doc, currentSettings, settingsManager, getAppearance, n
         userAvatarBorderColor: getElementById('userAvatarBorderColor')?.value || '#3d5a80',
         userNameTextColor: getElementById('userNameTextColor')?.value || '#ffffff',
         userUseThemeColorsInChat: getElementById('userUseThemeColorsInChat')?.checked || false,
-        continueWritingPrompt: getElementById('continueWritingPrompt').value.trim() || '请继续',
+        continueWritingPrompt: getElementById('continueWritingPrompt').value.trim() || '[系统提示:] 请继续。若当前已无值得继续推进的任务或话题，请输出 [[Flowlock::Stop]] 关闭心流锁心跳。',
         flowlockContinueDelay: parseInt(getElementById('flowlockContinueDelay').value, 10) || 5,
         enableMiddleClickQuickAction: getElementById('enableMiddleClickQuickAction').checked,
         middleClickQuickAction: getElementById('middleClickQuickAction').value,
@@ -73,6 +73,8 @@ function legacyCollect({ doc, currentSettings, settingsManager, getAppearance, n
         enableRegenerateConfirmation: getElementById('enableRegenerateConfirmation').checked,
         vcpServerUrl: settingsManager.completeVcpUrl(getElementById('vcpServerUrl').value.trim()),
         vcpApiKey: getElementById('vcpApiKey').value,
+        vcpToolKey: getElementById('vcpToolKey').value.trim(),
+        vcpToolUrl: getElementById('vcpToolUrl').value.trim(),
         jevEnabled: getElementById('jevEnabled').checked,
         jevProvider: ['typesafe', 'openrouter'].includes(getElementById('jevProvider').value)
             ? getElementById('jevProvider').value
@@ -92,6 +94,7 @@ function legacyCollect({ doc, currentSettings, settingsManager, getAppearance, n
         vcpLogUrl: getElementById('vcpLogUrl').value.trim(),
         vcpLogKey: getElementById('vcpLogKey').value.trim(),
         topicSummaryModel: getElementById('topicSummaryModel').value.trim(),
+        inputOptimizationModel: getElementById('inputOptimizationModel').value.trim(),
         networkNotesPaths: networkNotesPaths,
         sidebarWidth: currentSettings.sidebarWidth,
         notificationsSidebarWidth: currentSettings.notificationsSidebarWidth,
@@ -254,6 +257,8 @@ function pick(rng, pool) {
 function fillFormRandomly(form, rng) {
     const inputs = form.querySelectorAll('input, textarea, select');
     for (const control of inputs) {
+        // The new fields are covered separately; preserve the historical seed sequence.
+        if (['contextCompactionFallbackModel', 'mermaidRepairModel', 'enableInputOptimization', 'inputOptimizationModel', 'musicLyricsTranslateModel', 'desktopWidgetModel', 'gpuPreference'].includes(control.id)) continue;
         const type = control.type;
         if (type === 'file' || type === 'button' || type === 'submit' || control.disabled) continue;
         if (type === 'checkbox') {
@@ -318,11 +323,25 @@ function historicalPayload(payload) {
     delete profile.toolExpansion;
     delete profile.toolBubbleMotion;
     const historical = {...payload, appearanceProfile: profile};
-    for (const key of ['enableContextCompaction', 'contextCompactionModel', 'contextCompactionPrompt', 'contextCompactionSendPrompt', 'contextCompactionMainPrompt']) {
+    delete historical.gpuPreference;
+    delete historical.showTopbarWeather;
+    for (const key of ['mermaidRepairModel', 'enableInputOptimization', 'musicLyricsTranslateModel', 'desktopWidgetModel', 'enableContextCompaction', 'contextCompactionModel', 'contextCompactionFallbackModel', 'contextCompactionPrompt', 'contextCompactionSendPrompt', 'contextCompactionMainPrompt']) {
         delete historical[key];
     }
     return historical;
 }
+
+test('顶栏天气默认开启，且关闭可以回填和保存', () => {
+    const isolated = new JSDOM('<form></form>').window.document;
+    const form = isolated.querySelector('form');
+    const sections = schemaSurfaceSections().filter(section => section.key === 'appearance-settings');
+    form.append(...renderSchemaSection(sections[0], isolated));
+    const control = form.querySelector('#showTopbarWeather');
+    assert.equal(control.checked, true);
+    applySettings(sections, form, { showTopbarWeather: false });
+    assert.equal(control.checked, false);
+    assert.equal(collectSettings(sections, { ...makeScope(baseCurrentSettings()), doc: isolated, form }).showTopbarWeather, false);
+});
 
 test('金测：随机灌值五轮，新收集器与旧收集器载荷逐键等价', () => {
     for (const seed of [11, 2024, 33333, 777777, 909090909]) {
@@ -498,9 +517,10 @@ test('值语义通道：rust/论坛/头像字段不进全量载荷，通道清�
 });
 
 
-test('上下文压缩设置独立保存模型、引擎提示词与两类发送提示词', () => {
+test('上下文压缩设置独立保存主备模型、引擎提示词与两类发送提示词', () => {
     form.querySelector('#enableContextCompaction').checked = true;
     form.querySelector('#contextCompactionModel').value = '  compressor-model  ';
+    form.querySelector('#contextCompactionFallbackModel').value = '  long-context-model  ';
     const values = {
         contextCompactionPrompt: '  引擎职责\n只输出快照  ',
         contextCompactionSendPrompt: '  压缩模型专用 {{conversation_history}}  ',
@@ -510,5 +530,48 @@ test('上下文压缩设置独立保存模型、引擎提示词与两类发送�
     const payload = collectSettings(schemaSurfaceSections(), { form, ...makeScope(baseCurrentSettings()) });
     assert.equal(payload.enableContextCompaction, true);
     assert.equal(payload.contextCompactionModel, 'compressor-model');
+    assert.equal(payload.contextCompactionFallbackModel, 'long-context-model');
     for (const [key, value] of Object.entries(values)) assert.equal(payload[key], value);
+});
+
+test('图表修复模型设置默认留空并按 trim 语义独立保存', () => {
+    form.querySelector('#mermaidRepairModel').value = '  gpt-4o-mini  ';
+    const payload = collectSettings(schemaSurfaceSections(), { form, ...makeScope(baseCurrentSettings()) });
+    assert.equal(payload.mermaidRepairModel, 'gpt-4o-mini');
+});
+
+test('三态 GPU 调度策略选择行支持 auto / high-performance / low-power 回填与白名单归一化', () => {
+    const sections = schemaSurfaceSections().filter(section => section.key === 'render-settings');
+    const control = form.querySelector('#gpuPreference');
+    assert.ok(control, 'render-settings 应渲染 #gpuPreference 三态选择控件');
+    assert.deepEqual([...control.options].map(opt => opt.value), ['auto', 'high-performance', 'low-power']);
+    const saved = currentSettings => collectSettings(sections, { form, currentSettings }).gpuPreference;
+
+    assert.equal(control.value, 'auto');
+    assert.equal(saved({}), 'auto');
+
+    for (const mode of ['high-performance', 'low-power', 'auto']) {
+        applySettings(sections, form, { gpuPreference: mode });
+        assert.equal(control.value, mode);
+        assert.equal(saved({}), mode);
+    }
+
+    control.value = 'invalid-mode';
+    assert.equal(saved({}), 'auto');
+});
+
+test('外语歌词翻译模型与 V桌面挂件默认模型默认留空并按 trim 语义独立保存', () => {
+    form.querySelector('#musicLyricsTranslateModel').value = '  gemini-3.1-pro  ';
+    form.querySelector('#desktopWidgetModel').value = '  gemini-2.5-flash  ';
+    const payload = collectSettings(schemaSurfaceSections(), { form, ...makeScope(baseCurrentSettings()) });
+    assert.equal(payload.musicLyricsTranslateModel, 'gemini-3.1-pro');
+    assert.equal(payload.desktopWidgetModel, 'gemini-2.5-flash');
+});
+
+test('输入优化开关关闭时仍独立保存已选模型', () => {
+    form.querySelector('#enableInputOptimization').checked = false;
+    form.querySelector('#inputOptimizationModel').value = '  polish-model  ';
+    const payload = collectSettings(schemaSurfaceSections(), { form, ...makeScope(baseCurrentSettings()) });
+    assert.equal(payload.enableInputOptimization, false);
+    assert.equal(payload.inputOptimizationModel, 'polish-model');
 });

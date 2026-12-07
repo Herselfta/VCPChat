@@ -1,12 +1,15 @@
 // modules/ipc/notesHandlers.js
 
-const { ipcMain, BrowserWindow, shell, dialog, clipboard } = require('electron');
+const electron = require('electron');
+const { ipcMain, BrowserWindow, shell, dialog, clipboard } = electron;
 const path = require('path');
+const { createHash } = require('node:crypto');
 const fs = require('fs-extra');
 const windowService = require('../services/windowService');
 const WINDOW_APP_IDS = require('../services/windowAppIds');
 const { PRELOAD_ROLES, resolveProjectPreload } = require('../services/preloadPaths');
 const NetworkNotesCacheStore = require('../services/networkNotesCacheStore');
+const windowBounds = require('../musicWindowBounds');
 
 let notesWindow = null;
 let noteMiniWindow = null;
@@ -14,13 +17,27 @@ let openChildWindows = []; // To keep track of open windows for broadcasting
 let APP_DATA_ROOT_IN_PROJECT;
 let NOTES_DIR;
 let SETTINGS_FILE;
+let NOTES_WINDOW_BOUNDS_FILE;
+let notesBoundsSaveTimer = null;
 let NETWORK_NOTES_CACHE_FILE;
 let NETWORK_NOTES_CACHE_DB_FILE;
 let networkNotesCacheStore = null;
 let networkNotesTreeCache = null; // In-memory cache
+const localNotesReaders = new Set();
 let localNotesWatcher = null;
 let localNotesWatchRefreshTimer = null;
 const LOCAL_NOTES_WATCH_DEBOUNCE_MS = 250;
+const noteRevision = bytes => createHash('sha256').update(bytes).digest('hex');
+const noteConflict = () => ({ success: false, code: 'NOTE_CONFLICT', error: '笔记的磁盘版本已变化' });
+
+async function readNoteForUpdate(filePath) {
+    try {
+        return await fs.readFile(filePath);
+    } catch (error) {
+        if (error.code === 'ENOENT') return null;
+        throw error;
+    }
+}
 
 function getConfiguredNetworkPaths(settings = {}) {
     const rawPaths = Array.isArray(settings.networkNotesPaths)
@@ -174,8 +191,10 @@ function notifyLocalNotesChanged() {
 
     localNotesWatchRefreshTimer = setTimeout(() => {
         localNotesWatchRefreshTimer = null;
-        if (notesWindow && !notesWindow.isDestroyed()) {
-            notesWindow.webContents.send('local-notes-changed');
+        const windowContents = notesWindow && !notesWindow.isDestroyed() ? notesWindow.webContents : null;
+        windowContents?.send('local-notes-changed');
+        for (const contents of localNotesReaders) {
+            if (contents !== windowContents && !contents.isDestroyed()) contents.send('local-notes-changed');
         }
     }, LOCAL_NOTES_WATCH_DEBOUNCE_MS);
 }
@@ -200,6 +219,9 @@ function startLocalNotesWatcher() {
             .on('add', async (changedPath) => {
                 await ensureNewItemNearTop(changedPath);
                 notifyLocalNotesChanged();
+            })
+            .on('change', changedPath => {
+                if (/\.(md|txt)$/i.test(changedPath)) notifyLocalNotesChanged();
             })
             .on('unlink', notifyLocalNotesChanged)
             .on('addDir', notifyLocalNotesChanged)
@@ -313,7 +335,8 @@ async function readDirectoryStructure(dirPath, options = {}) {
                     continue;
                 }
 
-                const content = await fs.readFile(fullPath, 'utf8');
+                const bytes = await fs.readFile(fullPath);
+                const content = bytes.toString('utf8');
                 const lines = content.split('\n');
                 const id = itemIdFromPath(fullPath, false);
 
@@ -351,6 +374,7 @@ async function readDirectoryStructure(dirPath, options = {}) {
                     username,
                     timestamp,
                     content: noteContent,
+                    ...(!skipMusicDiaryDirs && { revision: noteRevision(bytes) }),
                     fileName: file.name,
                     path: fullPath,
                     mtimeMs,
@@ -500,6 +524,17 @@ function createOrFocusNoteMiniWindow() {
     return noteMiniWindow;
 }
 
+function restoreNotesWindowBounds(limits) {
+    if (!NOTES_WINDOW_BOUNDS_FILE) return null;
+    const saved = windowBounds.readSavedBounds(NOTES_WINDOW_BOUNDS_FILE);
+    if (!saved) return null;
+    let workAreas = [];
+    try {
+        workAreas = (electron.screen?.getAllDisplays?.() || []).map((d) => d.workArea);
+    } catch (_) { /* 屏幕信息获取失败时回退默认位置与尺寸 */ }
+    return windowBounds.restoreBounds(saved, workAreas, limits);
+}
+
 // --- Singleton Notes Window Creation Function ---
 function createOrFocusNotesWindow() {
     if (notesWindow && !notesWindow.isDestroyed()) {
@@ -514,9 +549,11 @@ function createOrFocusNotesWindow() {
 
     console.log('[Main Process] Creating new notes window instance.');
     startLocalNotesWatcher();
+    const restored = restoreNotesWindowBounds({ minWidth: 800, minHeight: 600 });
     notesWindow = new BrowserWindow({
-        width: 1120,
-        height: 760,
+        width: restored?.width || 1120,
+        height: restored?.height || 760,
+        ...(restored ? { x: restored.x, y: restored.y } : {}),
         minWidth: 800,
         minHeight: 600,
         title: '我的笔记',
@@ -541,11 +578,33 @@ function createOrFocusNotesWindow() {
     openChildWindows.push(notesWindow); // Add to the broadcast list
     notesWindow.setMenu(null);
 
+    const schedulePersistNotesBounds = () => {
+        if (!NOTES_WINDOW_BOUNDS_FILE || !notesWindow || notesWindow.isDestroyed()) return;
+        if (notesBoundsSaveTimer) clearTimeout(notesBoundsSaveTimer);
+        notesBoundsSaveTimer = setTimeout(() => {
+            notesBoundsSaveTimer = null;
+            if (NOTES_WINDOW_BOUNDS_FILE && notesWindow && !notesWindow.isDestroyed()) {
+                windowBounds.writeSavedBounds(NOTES_WINDOW_BOUNDS_FILE, notesWindow, 'Notes');
+            }
+        }, 300);
+    };
+
+    notesWindow.on('resize', schedulePersistNotesBounds);
+    notesWindow.on('move', schedulePersistNotesBounds);
+
     notesWindow.once('ready-to-show', () => {
+        if (restored?.maximized) notesWindow.maximize();
         notesWindow.show();
     });
 
     notesWindow.on('close', (event) => {
+        if (notesBoundsSaveTimer) {
+            clearTimeout(notesBoundsSaveTimer);
+            notesBoundsSaveTimer = null;
+        }
+        if (NOTES_WINDOW_BOUNDS_FILE) {
+            windowBounds.writeSavedBounds(NOTES_WINDOW_BOUNDS_FILE, notesWindow, 'Notes');
+        }
         if (process.platform === 'darwin' && !require('electron').app.isQuitting) {
             event.preventDefault();
             notesWindow.hide();
@@ -554,7 +613,11 @@ function createOrFocusNotesWindow() {
 
     notesWindow.on('closed', () => {
         console.log('[Main Process] Notes window has been closed.');
-        stopLocalNotesWatcher();
+        if (notesBoundsSaveTimer) {
+            clearTimeout(notesBoundsSaveTimer);
+            notesBoundsSaveTimer = null;
+        }
+        if (localNotesReaders.size === 0) stopLocalNotesWatcher();
         openChildWindows = openChildWindows.filter(win => win !== notesWindow); // Remove from broadcast list
         notesWindow = null; // Clear the reference
     });
@@ -567,6 +630,7 @@ function initialize(options) {
     APP_DATA_ROOT_IN_PROJECT = options.APP_DATA_ROOT_IN_PROJECT;
     NOTES_DIR = path.join(APP_DATA_ROOT_IN_PROJECT, 'Notemodules');
     SETTINGS_FILE = options.SETTINGS_FILE;
+    NOTES_WINDOW_BOUNDS_FILE = path.join(APP_DATA_ROOT_IN_PROJECT, 'notes-window-bounds.json');
     NETWORK_NOTES_CACHE_FILE = path.join(APP_DATA_ROOT_IN_PROJECT, 'network-notes-cache.json');
     NETWORK_NOTES_CACHE_DB_FILE = path.join(APP_DATA_ROOT_IN_PROJECT, 'network-notes-cache.sqlite');
     // SQLite cache is initialized lazily only after a non-empty network notes path is configured.
@@ -577,7 +641,16 @@ function initialize(options) {
     // --- Start of New/Updated Notes IPC Handlers ---
 
     // IPC handler to read only the LOCAL note tree structure for fast initial load
-    ipcMain.handle('read-notes-tree', async () => {
+    ipcMain.handle('read-notes-tree', async (event) => {
+        const sender = event?.sender;
+        if (sender && sender !== notesWindow?.webContents && !localNotesReaders.has(sender)) {
+            localNotesReaders.add(sender);
+            sender.once('destroyed', () => {
+                localNotesReaders.delete(sender);
+                if (localNotesReaders.size === 0 && (!notesWindow || notesWindow.isDestroyed())) stopLocalNotesWatcher();
+            });
+        }
+        if (sender) startLocalNotesWatcher();
         try {
             return await readDirectoryStructure(NOTES_DIR);
         } catch (error) {
@@ -618,12 +691,12 @@ function initialize(options) {
     // IPC handler to write a note file
     ipcMain.handle('write-txt-note', async (event, noteData) => {
         try {
-            const { title, username, timestamp, content, oldFilePath, directoryPath, ext } = noteData;
+            const { title, username, timestamp, content, oldFilePath, directoryPath, ext, expectedRevision } = noteData;
             
             let filePath;
             let isNewNote = false;
 
-            if (oldFilePath && await fs.pathExists(oldFilePath)) {
+            if (oldFilePath && (expectedRevision != null || await fs.pathExists(oldFilePath))) {
                 // This is an existing note. Use its path. DO NOT RENAME.
                 filePath = oldFilePath;
             } else {
@@ -641,7 +714,11 @@ function initialize(options) {
             }
 
             const fileContent = `${title}-${username}-${timestamp}\n${content}`;
-            await fs.writeFile(filePath, fileContent, 'utf8');
+            if (expectedRevision != null && oldFilePath) {
+                const current = await readNoteForUpdate(oldFilePath);
+                if (!current || noteRevision(current) !== expectedRevision) return noteConflict();
+            }
+            await fs.writeFile(filePath, fileContent, { encoding: 'utf8', flag: isNewNote ? 'wx' : 'w' });
             console.log(`Note content saved to: ${filePath}`);
 
             // If it's a network note, trigger a background rescan
@@ -656,7 +733,8 @@ function initialize(options) {
                 filePath: filePath,
                 fileName: path.basename(filePath),
                 id: newId,
-                isNewNote: isNewNote // Let the frontend know if it was a creation
+                isNewNote,
+                revision: noteRevision(fileContent)
             };
         } catch (error) {
             console.error('[Main Process - write-txt-note] Failed to save note:', error);
@@ -720,11 +798,13 @@ function initialize(options) {
     });
 
     // IPC handler to rename a file or folder
-    ipcMain.handle('rename-item', async (event, { oldPath, newName, newContentBody, ext }) => {
+    ipcMain.handle('rename-item', async (event, { oldPath, newName, newContentBody, ext, expectedRevision }) => {
         try {
             const parentDir = path.dirname(oldPath);
             const stat = await fs.stat(oldPath);
             const isDirectory = stat.isDirectory();
+            if (isDirectory && expectedRevision != null) return noteConflict();
+            let revision;
             
             const sanitizedNewName = newName.replace(/[\\/:*?"<>|]/g, '');
             if (!sanitizedNewName) {
@@ -768,9 +848,13 @@ function initialize(options) {
                 }
             } else {
                 // For notes, we need to update the content AND potentially the filename.
-                const content = await fs.readFile(oldPath, 'utf8');
+                const bytes = await readNoteForUpdate(oldPath);
+                if (!bytes || (expectedRevision != null && noteRevision(bytes) !== expectedRevision)) {
+                    return noteConflict();
+                }
+                const content = bytes.toString('utf8');
                 const lines = content.split('\n');
-                let newFileContent = content; // Default to old content if header is malformed
+                let newFileContent = newContentBody ?? content;
 
                 if (lines.length > 0) {
                     const header = lines[0];
@@ -778,7 +862,7 @@ function initialize(options) {
                     const contentBody = newContentBody !== undefined ? newContentBody : oldContentBody;
                     
                     const parts = header.split('-');
-                    if (parts.length >= 3) {
+                    if (parts.length >= 3 && parseInt(parts.at(-1), 10) > 0) {
                         const timestampStr = parts.pop();
                         const username = parts.pop();
                         // The original title is parts.join('-'), but we don't need it.
@@ -789,7 +873,8 @@ function initialize(options) {
                 }
                 
                 // If the path is the same, just overwrite. If different, write new and remove old.
-                await fs.writeFile(newPath, newFileContent, 'utf8');
+                await fs.writeFile(newPath, newFileContent, { encoding: 'utf8', flag: oldPath === newPath ? 'w' : 'wx' });
+                revision = noteRevision(newFileContent);
                 if (oldPath !== newPath) {
                     await fs.remove(oldPath);
                 }
@@ -822,8 +907,9 @@ function initialize(options) {
             
             const type = isDirectory ? 'folder' : 'note';
             const newId = `${type}-${Buffer.from(newPath).toString('hex')}`;
-            return { success: true, newPath, newId };
+            return { success: true, newPath, newId, revision, title: sanitizedNewName };
         } catch (error) {
+            if (error.code === 'ENOENT' && expectedRevision != null) return noteConflict();
             console.error('Rename failed:', error);
             return { success: false, error: error.message };
         }

@@ -1,3 +1,4 @@
+const { normalizeVcpServerUrl, vcpChatUrl } = require('../utils/vcpServerRoutes');
 /**
  * modules/ipc/desktopHandlers.js
  * VCPdesktop IPC 处理模块
@@ -25,6 +26,7 @@ let pendingAutoSpawnQueue = []; // 🌟 开门迎客离线挂件待上屏队列
 
 // --- 独立 Electron App 子进程引用（防止重复启动） ---
 const standaloneAppProcesses = new Map(); // appDir -> child_process
+let componentShowcaseWindow = null;
 let standaloneProcessCleanupRegistered = false;
 
 // --- VChat 内部子窗口单例引用 ---
@@ -38,6 +40,7 @@ let vchatTaskWindow = null;
 let vchatPluginManagerWindow = null;
 let vchatProjectForgeWindow = null;
 let vchatGameWindow = null;
+let vchatMijiaWindow = null;
 
 // --- 收藏系统路径 - 使用项目根目录的 AppData ---
 const PROJECT_ROOT = path.resolve(__dirname, '..', '..');
@@ -537,6 +540,7 @@ function createOrFocusChildWindow(existingWindow, options) {
         if (win === vchatPluginManagerWindow) vchatPluginManagerWindow = null;
         if (win === vchatProjectForgeWindow) vchatProjectForgeWindow = null;
         if (win === vchatGameWindow) vchatGameWindow = null;
+        if (win === vchatMijiaWindow) vchatMijiaWindow = null;
     });
 
     console.log(`[DesktopHandlers] Created child window: ${options.title}`);
@@ -708,22 +712,10 @@ function registerManagedWindows() {
         owner: 'desktopHandlers',
         getWindow: () => vchatTranslatorWindow,
         open: async () => {
-            let settings = {};
-            try {
-                const settingsPath = path.join(PROJECT_ROOT, 'AppData', 'settings.json');
-                if (await fs.pathExists(settingsPath)) {
-                    settings = await fs.readJson(settingsPath);
-                }
-            } catch (e) { /* ignore */ }
-
-            const vcpServerUrl = settings.vcpServerUrl || '';
-            const vcpApiKey = settings.vcpApiKey || '';
-
             vchatTranslatorWindow = createOrFocusChildWindow(vchatTranslatorWindow, {
                 width: 1000, height: 700, minWidth: 800, minHeight: 600,
                 title: 'Translator',
                 htmlPath: path.join(app.getAppPath(), 'Translatormodules', 'translator.html'),
-                queryParams: `vcpServerUrl=${encodeURIComponent(vcpServerUrl)}&vcpApiKey=${encodeURIComponent(vcpApiKey)}`,
             });
             return vchatTranslatorWindow;
         },
@@ -864,6 +856,8 @@ function resolveAppActionToAppId(appAction) {
             return WINDOW_APP_IDS.THEMES;
         case 'open-game-window':
             return WINDOW_APP_IDS.GAME;
+        case 'open-mijia-window':
+            return WINDOW_APP_IDS.MIJIA;
         case 'open-task-window':
             return WINDOW_APP_IDS.TASK;
         case 'open-plugin-manager-window':
@@ -887,6 +881,37 @@ async function launchVchatApp(appAction) {
         if (appId) {
             await windowService.open(appId);
             return { success: true, appId };
+        }
+
+        if (appAction === 'open-component-showcase-window') {
+            if (componentShowcaseWindow && !componentShowcaseWindow.isDestroyed()) {
+                if (componentShowcaseWindow.isMinimized()) componentShowcaseWindow.restore();
+                componentShowcaseWindow.show();
+                componentShowcaseWindow.focus();
+                return { success: true };
+            }
+            const win = new BrowserWindow({
+                width: 1140, height: 800, minWidth: 640, minHeight: 480,
+                title: 'UI 组件库', show: false,
+                webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false },
+            });
+            componentShowcaseWindow = win;
+            openChildWindows.push(win);
+            win.setMenu(null);
+            win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+            win.webContents.on('will-navigate', event => event.preventDefault());
+            win.on('closed', () => {
+                removeFromOpenChildWindows(win);
+                if (componentShowcaseWindow === win) componentShowcaseWindow = null;
+            });
+            try {
+                await win.loadFile(path.join(app.getAppPath(), 'modules', 'ui-system', 'component-showcase.html'));
+                if (!win.isDestroyed()) win.show();
+            } catch (error) {
+                if (!win.isDestroyed()) win.destroy();
+                throw error;
+            }
+            return { success: true };
         }
 
         if (appAction === 'launch-human-toolbox') {
@@ -1065,6 +1090,22 @@ function initialize(params) {
     CATALOG_PATH = path.join(DESKTOP_WIDGETS_DIR, 'CATALOG.md');
     registerManagedWindows();
     registerGameWindow();
+    require('./mijiaHandlers').initialize();
+    windowService.register(WINDOW_APP_IDS.MIJIA, {
+        owner: 'desktopHandlers',
+        getWindow: () => vchatMijiaWindow,
+        open: async () => {
+            if (vchatMijiaWindow && !vchatMijiaWindow.isDestroyed() && vchatMijiaWindow.isMinimized()) {
+                vchatMijiaWindow.restore();
+            }
+            vchatMijiaWindow = createOrFocusChildWindow(vchatMijiaWindow, {
+                width: 620, height: 660, minWidth: 340, minHeight: 400,
+                title: '米家 · VChat',
+                htmlPath: path.join(app.getAppPath(), 'Mijiamodules', 'mijia.html'),
+            });
+            return vchatMijiaWindow;
+        },
+    });
 
     if (!standaloneProcessCleanupRegistered) {
         app.once('will-quit', cleanupStandaloneAppProcesses);
@@ -1645,16 +1686,15 @@ function initialize(params) {
             let username = '';
             let password = '';
 
-            if (await fs.pathExists(settingsPath)) {
-                try {
-                    const settings = await fs.readJson(settingsPath);
-                    vcpServerUrl = settings.vcpServerUrl || '';
-                    vcpApiKey = settings.vcpApiKey || '';
-                    // 可选：桌面挂件 vcpAPI.post 未指定 model 时使用的默认模型
-                    if (typeof settings.desktopWidgetModel === 'string') {
-                        desktopWidgetModel = settings.desktopWidgetModel.trim();
-                    }
-                } catch (e) { /* ignore */ }
+            const loadedSettings = appSettingsManager
+                ? await appSettingsManager.readSettings().catch(() => null)
+                : (await fs.pathExists(settingsPath) ? await fs.readJson(settingsPath).catch(() => null) : null);
+            if (loadedSettings && typeof loadedSettings === 'object') {
+                vcpServerUrl = loadedSettings.vcpServerUrl || '';
+                vcpApiKey = loadedSettings.vcpApiKey || '';
+                if (typeof loadedSettings.desktopWidgetModel === 'string') {
+                    desktopWidgetModel = loadedSettings.desktopWidgetModel.trim();
+                }
             }
 
             if (await fs.pathExists(forumConfigPath)) {
@@ -1665,19 +1705,12 @@ function initialize(params) {
                 } catch (e) { /* ignore */ }
             }
 
-            // 从 vcpServerUrl 推导出 admin API base URL
-            let apiBaseUrl = '';
-            if (vcpServerUrl) {
-                try {
-                    const urlObj = new URL(vcpServerUrl);
-                    apiBaseUrl = `${urlObj.protocol}//${urlObj.host}`;
-                } catch (e) { /* ignore */ }
-            }
+            const apiBaseUrl = normalizeVcpServerUrl(vcpServerUrl);
 
             return {
                 success: true,
                 apiBaseUrl,
-                vcpServerUrl,
+                vcpChatUrl: apiBaseUrl ? vcpChatUrl(apiBaseUrl) : '',
                 vcpApiKey,
                 desktopWidgetModel,
                 username,
@@ -1685,6 +1718,28 @@ function initialize(params) {
             };
         } catch (err) {
             console.error('[DesktopHandlers] Get credentials error:', err);
+            return { success: false, error: err.message };
+        }
+    });
+
+    ipcMain.removeHandler('desktop-save-widget-default-model');
+    ipcMain.handle('desktop-save-widget-default-model', async (_event, model) => {
+        try {
+            const normalized = typeof model === 'string' ? model.trim() : '';
+            if (appSettingsManager) {
+                const res = await appSettingsManager.updateSettings(prev => ({
+                    ...prev,
+                    desktopWidgetModel: normalized,
+                }));
+                return { success: Boolean(res?.success), desktopWidgetModel: normalized, error: res?.error };
+            }
+            const settingsPath = path.join(PROJECT_ROOT, 'AppData', 'settings.json');
+            const current = (await fs.pathExists(settingsPath)) ? await fs.readJson(settingsPath) : {};
+            current.desktopWidgetModel = normalized;
+            await fs.writeJson(settingsPath, current, { spaces: 2 });
+            return { success: true, desktopWidgetModel: normalized };
+        } catch (err) {
+            console.error('[DesktopHandlers] Save widget default model error:', err);
             return { success: false, error: err.message };
         }
     });

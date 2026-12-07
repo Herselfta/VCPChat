@@ -5,36 +5,8 @@
  * Handles displaying, populating, saving, and deleting items.
  */
 const settingsManager = (() => {
-    /**
-     * Completes a VCP Server URL to the full completions endpoint.
-     * @param {string} url - The URL to complete.
-     * @returns {string} The completed URL.
-     */
     function completeVcpUrl(url) {
-        if (!url) return '';
-        let trimmedUrl = url.trim();
-        if (trimmedUrl === '') return '';
-
-        // If it doesn't have a protocol, add http://
-        if (!/^https?:\/\//i.test(trimmedUrl)) {
-            trimmedUrl = 'http://' + trimmedUrl;
-        }
-
-        try {
-            const urlObject = new URL(trimmedUrl);
-            const requiredPath = '/v1/chat/completions';
-
-            // For any other case (e.g., root path '/', or some other path),
-            // we set the path to the required one.
-            urlObject.pathname = requiredPath;
-            return urlObject.toString();
-
-        } catch (e) {
-            // If URL parsing fails, it's likely an invalid URL.
-            // We return the original input for the user to see and correct.
-            console.warn(`Could not parse and complete URL: ${url}`, e);
-            return url;
-        }
+        return globalThis.vcpServerRoutes.normalizeVcpServerUrl(url) || String(url ?? '').trim();
     }
 
     // --- Private Variables ---
@@ -59,6 +31,7 @@ const settingsManager = (() => {
     let promptManager = null; // PromptManager instance
     let openModelSelectBtn, modelSelectModal, modelList, modelSearchInput, refreshModelsBtn;
     let topicSummaryModelInput, openTopicSummaryModelSelectBtn; // New elements for topic summary model
+    let mermaidRepairModelInput, openMermaidRepairModelSelectBtn;
     let agentTtsVoicePrimarySelect, agentTtsRegexPrimaryInput, agentTtsVoiceSecondarySelect, agentTtsRegexSecondaryInput, refreshTtsModelsBtn, agentTtsSpeedSlider;
     let currentAgentTtsDirectorPrompts = [];
     const TTS_DIRECTOR_TEMPLATE = `【角色】
@@ -379,10 +352,12 @@ const settingsManager = (() => {
 
         if (agentModelInput) agentModelInput.value = agentConfig.model || '';
         if (agentTemperatureInput) agentTemperatureInput.value = agentConfig.temperature === null ? '' : (agentConfig.temperature !== undefined ? agentConfig.temperature : 0.7);
-        if (agentContextTokenLimitInput) agentContextTokenLimitInput.value = agentConfig.contextTokenLimit === null ? '' : (agentConfig.contextTokenLimit !== undefined ? agentConfig.contextTokenLimit : 4000);
-        if (agentMaxOutputTokensInput) agentMaxOutputTokensInput.value = agentConfig.maxOutputTokens === null ? '' : (agentConfig.maxOutputTokens !== undefined ? agentConfig.maxOutputTokens : 1000);
+        if (agentContextTokenLimitInput) agentContextTokenLimitInput.value = agentConfig.contextTokenLimit === null ? '' : (agentConfig.contextTokenLimit ?? '');
+        if (agentMaxOutputTokensInput) agentMaxOutputTokensInput.value = agentConfig.maxOutputTokens === null ? '' : (agentConfig.maxOutputTokens ?? '');
         if (agentTopPInput) agentTopPInput.value = agentConfig.top_p === null ? '' : (agentConfig.top_p !== undefined ? agentConfig.top_p : '');
         if (agentTopKInput) agentTopKInput.value = agentConfig.top_k === null ? '' : (agentConfig.top_k !== undefined ? agentConfig.top_k : '');
+        const windowSizeInput = getAgentControl('agentContextMessageWindowSize');
+        if (windowSizeInput) windowSizeInput.value = agentConfig.contextMessageWindowSize ?? '';
 
         const streamOutput = agentConfig.streamOutput !== undefined ? agentConfig.streamOutput : true;
         const streamOutputTrue = getAgentControl('agentStreamOutputTrue');
@@ -566,6 +541,7 @@ const settingsManager = (() => {
             model: resolvedModel || 'gemini-pro',
             temperature: parseOptionalNumberInput(agentTemperatureInput, Number.parseFloat),
             contextTokenLimit: parseOptionalNumberInput(agentContextTokenLimitInput, value => Number.parseInt(value, 10)),
+            contextMessageWindowSize: parseOptionalNumberInput(getAgentControl('agentContextMessageWindowSize'), Number),
             maxOutputTokens: parseOptionalNumberInput(agentMaxOutputTokensInput, value => Number.parseInt(value, 10)),
             top_p: parseOptionalNumberInput(agentTopPInput, Number.parseFloat),
             top_k: parseOptionalNumberInput(agentTopKInput, value => Number.parseInt(value, 10)),
@@ -631,6 +607,16 @@ const settingsManager = (() => {
             uiHelper.showToastNotification("Agent名称不能为空！", 'error');
             reportSettingsSaveResult(agentSettingsForm, false, 'missing-name');
             return { success: false, error: 'missing-name' };
+        }
+
+        const windowSizeInput = getAgentControl('agentContextMessageWindowSize');
+        const windowSize = newConfig.contextMessageWindowSize;
+        if (windowSizeInput?.validity?.badInput
+            || (windowSize !== null && (!Number.isInteger(windowSize) || windowSize < 1 || windowSize > 10000))) {
+            uiHelper.showToastNotification('单聊上下文楼层上限必须留空，或填写 1 到 10000 的整数。', 'error');
+            windowSizeInput?.focus?.();
+            reportSettingsSaveResult(agentSettingsForm, false, 'invalid-context-message-window-size');
+            return { success: false, error: 'invalid-context-message-window-size' };
         }
 
         const croppedFile = mainRendererFunctions.getCroppedFile('agent');
@@ -867,6 +853,7 @@ const settingsManager = (() => {
             }
 
             if (result && result.success) {
+                const deletedItem = { itemId: currentSelectedItem.id, itemType: currentSelectedItem.type };
                 if (currentSelectedItem.type === 'agent') {
                     unsavedAgentDrafts.delete(currentSelectedItem.id);
                     if (settledAgentId === currentSelectedItem.id) settledAgentId = '';
@@ -879,7 +866,7 @@ const settingsManager = (() => {
 
                 // Call back to renderer to update UI
                 if (mainRendererFunctions.onItemDeleted) {
-                    mainRendererFunctions.onItemDeleted();
+                    mainRendererFunctions.onItemDeleted(deletedItem);
                 }
             } else {
                 reportSettingsDeleteResult(agentSettingsForm, false, { error: result?.error || 'unknown-error' });
@@ -1197,9 +1184,14 @@ const settingsManager = (() => {
                 if (modalId === 'globalSettingsModal') {
                     topicSummaryModelInput = document.getElementById('topicSummaryModel');
                     openTopicSummaryModelSelectBtn = document.getElementById('openTopicSummaryModelSelectBtn');
+                    mermaidRepairModelInput = document.getElementById('mermaidRepairModel');
+                    openMermaidRepairModelSelectBtn = document.getElementById('openMermaidRepairModelSelectBtn');
 
                     if (openTopicSummaryModelSelectBtn) {
                         openTopicSummaryModelSelectBtn.addEventListener('click', () => handleOpenModelSelect(topicSummaryModelInput));
+                    }
+                    if (openMermaidRepairModelSelectBtn) {
+                        openMermaidRepairModelSelectBtn.addEventListener('click', () => handleOpenModelSelect(mermaidRepairModelInput));
                     }
                 }
             });
@@ -1207,12 +1199,47 @@ const settingsManager = (() => {
             if (!globalThis.vcpTopicSummaryClickDelegated) {
                 globalThis.vcpTopicSummaryClickDelegated = true;
                 document.addEventListener('click', (ev) => {
-                    const btn = ev.target?.closest?.('#openTopicSummaryModelSelectBtn');
-                    if (!btn) return;
-                    ev.preventDefault();
-                    ev.stopPropagation();
-                    const input = document.getElementById('topicSummaryModel');
-                    handleOpenModelSelect(input);
+                    const topicBtn = ev.target?.closest?.('#openTopicSummaryModelSelectBtn');
+                    if (topicBtn) {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        handleOpenModelSelect(document.getElementById('topicSummaryModel'));
+                        return;
+                    }
+                    const mermaidBtn = ev.target?.closest?.('#openMermaidRepairModelSelectBtn');
+                    if (mermaidBtn) {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        handleOpenModelSelect(document.getElementById('mermaidRepairModel'));
+                        return;
+                    }
+                    const optimizeBtn = ev.target?.closest?.('#openInputOptimizationModelSelectBtn');
+                    if (optimizeBtn && optimizeBtn.dataset.vcpTypedInputOptimizationModelPicker !== 'true') {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        handleOpenModelSelect(document.getElementById('inputOptimizationModel'));
+                        return;
+                    }
+                    const lyricsModelBtn = ev.target?.closest?.('#openMusicLyricsTranslateModelSelectBtn');
+                    if (lyricsModelBtn && lyricsModelBtn.dataset.vcpTypedMusicLyricsTranslateModelPicker !== 'true') {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        handleOpenModelSelect(document.getElementById('musicLyricsTranslateModel'));
+                        return;
+                    }
+                    const desktopWidgetModelBtn = ev.target?.closest?.('#openDesktopWidgetModelSelectBtn');
+                    if (desktopWidgetModelBtn && desktopWidgetModelBtn.dataset.vcpTypedDesktopWidgetModelPicker !== 'true') {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        handleOpenModelSelect(document.getElementById('desktopWidgetModel'));
+                        return;
+                    }
+                    const refreshRowBtn = ev.target?.closest?.('#refreshTopicSummaryModelsBtn, #refreshMermaidRepairModelsBtn, #refreshInputOptimizationModelsBtn, #refreshMusicLyricsTranslateModelsBtn, #refreshDesktopWidgetModelsBtn');
+                    if (refreshRowBtn && refreshRowBtn.dataset.vcpModelRefreshBound !== 'true') {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        void handleRefreshModels();
+                    }
                 });
             }
 
@@ -1454,8 +1481,8 @@ const settingsManager = (() => {
             const vcpServerUrlInput = document.getElementById('vcpServerUrl');
             if (vcpServerUrlInput) {
                 vcpServerUrlInput.addEventListener('blur', () => {
-                    const completedUrl = completeVcpUrl(vcpServerUrlInput.value);
-                    vcpServerUrlInput.value = completedUrl;
+                    const rootUrl = completeVcpUrl(vcpServerUrlInput.value);
+                    vcpServerUrlInput.value = rootUrl;
                 });
             }
         },
@@ -2339,6 +2366,7 @@ function resolveRegexSlots() {
                 agentNameInput,
                 agentTemperatureInput,
                 agentContextTokenLimitInput,
+                getAgentControl('agentContextMessageWindowSize'),
                 agentMaxOutputTokensInput,
                 agentTopPInput,
                 agentTopKInput,

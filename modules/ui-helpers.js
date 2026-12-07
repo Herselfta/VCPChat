@@ -264,6 +264,21 @@
         return document.querySelector('.chat-messages-container');
     }
 
+    // Keep the first visible batch's layout origin on the device pixel grid
+    // as older messages grow above it. This does not pin a changing bubble height.
+    function alignHistoryPhase(root, { anchor, spacer }) {
+        if (anchor.parentElement !== root || spacer.parentElement !== root) return;
+        const dpr = root.ownerDocument.defaultView.devicePixelRatio || 1;
+        // Read the actual layout height, not the CSS value requested last time.
+        const current = spacer.getBoundingClientRect().height;
+        const above = anchor.getBoundingClientRect().top - root.getBoundingClientRect().top - current;
+        if (above <= 0) return;
+        const epsilon = 1 / 64;
+        const next = Math.max(0, Math.ceil((above - epsilon) * dpr) / dpr - above);
+        // Do not feed sub-layout-unit differences back into ResizeObserver.
+        if (Math.abs(next - current) > epsilon) spacer.style.height = `${next}px`;
+    }
+
     function getDistanceFromChatBottom(container) {
         return Math.max(0, container.scrollHeight - container.clientHeight - container.scrollTop);
     }
@@ -294,6 +309,7 @@
             generation: 0,
             programmatic: false,
             userScrollActive: false,
+            lastScrollTop: container.scrollTop,
             frameId: 0,
             layoutFrameId: 0,
             requestedGeneration: null,
@@ -329,17 +345,70 @@
             });
         };
 
+        const releaseFollow = () => {
+            state.generation += 1;
+            state.userScrollActive = false;
+            cancelPendingScroll();
+            if (state.layoutFrameId) {
+                cancelAnimationFrame(state.layoutFrameId);
+                state.layoutFrameId = 0;
+            }
+            setChatFollowBottom(container, state, false);
+        };
+
         container.addEventListener('wheel', (event) => {
-            markUserIntent();
             if (event.deltaY < 0) {
+                markUserIntent();
                 // 向上滚轮是明确的解锁意图。保持 userScrollActive，直到后续
                 // 向下滚动结算；这样该滚轮默认行为产生的近底部 scroll 事件
                 // 不会在同一轮事件中立刻把 followBottom 改回 true。
                 setChatFollowBottom(container, state, false);
-            } else {
+            } else if (event.deltaY > 0) {
+                markUserIntent();
                 settleUserScrollIntent();
             }
+            // deltaY === 0 是纯横向滚动（触控板常在同一手势里带出），
+            // 不能当作“向下滚动”去结算，否则会冲掉刚才的向上解锁。
         }, { passive: true });
+
+        const IN_PLACE_EXPAND_IGNORE_SELECTOR = [
+            '.vcp-tool-result-delete-btn',
+            '.vcp-tool-result-toggle-btn',
+            '.vcp-code-copy-button',
+            '.vcp-code-sideview-button',
+            '.code-copy-btn',
+            '.mermaid-viewer-btn',
+            '.chat-avatar',
+            '.message-avatar'
+        ].join(', ');
+        const IN_PLACE_EXPAND_TARGET_SELECTOR = [
+            'button',
+            'summary',
+            'details',
+            '[role="button"]',
+            '[role="tab"]',
+            '[aria-expanded]',
+            '.vcp-tool-summary',
+            '.vcp-tool-result-header',
+            '.vcp-thought-chain-header',
+            '.vcp-tool-result-truncated-notice'
+        ].join(', ');
+
+        // 在已完成的消息里点展开类控件（工具行、折叠块、传统卡片折叠头）时，用户期望
+        // 被点的控件和上方内容不动、展开部分向下长。跟随开着时，内容增高会被下面的
+        // ResizeObserver 补滚到底，把刚点的控件推出视口，所以点击时先释放跟随。
+        // 明确不展开内容的动作按钮（如复制代码、切换工具结果显隐、快捷发送）不打断跟随。
+        const isInPlaceExpandTarget = (target) => {
+            if (!target?.closest) return false;
+            const messageItem = target.closest('.message-item');
+            if (!messageItem || messageItem.classList.contains('streaming') || messageItem.classList.contains('thinking')) {
+                return false;
+            }
+            if (target.closest(IN_PLACE_EXPAND_IGNORE_SELECTOR)) {
+                return false;
+            }
+            return Boolean(target.closest(IN_PLACE_EXPAND_TARGET_SELECTOR));
+        };
 
         container.addEventListener('touchstart', markUserIntent, { passive: true });
         container.addEventListener('touchend', settleUserScrollIntent, { passive: true });
@@ -350,8 +419,13 @@
             const rect = container.getBoundingClientRect();
             if (scrollbarWidth > 0 && event.clientX >= rect.right - scrollbarWidth - 2) {
                 markUserIntent();
+                return;
             }
-        }, { passive: true });
+            if (isInPlaceExpandTarget(event.target)) releaseFollow();
+        }, { capture: true, passive: true });
+        container.addEventListener('click', (event) => {
+            if (isInPlaceExpandTarget(event.target)) releaseFollow();
+        }, { capture: true, passive: true });
         container.addEventListener('pointerup', () => {
             if (state.userScrollActive) settleUserScrollIntent();
         }, { passive: true });
@@ -360,6 +434,9 @@
         }, { passive: true });
 
         container.addEventListener('scroll', () => {
+            const currentScrollTop = container.scrollTop;
+            const movedUp = currentScrollTop < state.lastScrollTop - 0.5;
+            state.lastScrollTop = currentScrollTop;
             if (state.programmatic) return;
 
             if (state.userScrollActive) {
@@ -369,6 +446,14 @@
                 if (!isChatNearBottom(container)) {
                     setChatFollowBottom(container, state, false);
                 }
+                return;
+            }
+
+            // 键盘 PageUp/ArrowUp、点击滚动条槽上方、触控板惯性滚动不一定经过
+            // 上面的输入事件。视口确实上移并离开底部阈值时，同样释放跟随并推进
+            // 代际，已排队的回底（包括回复结束时那一次）随之作废。
+            if (movedUp && !isChatNearBottom(container)) {
+                releaseFollow();
                 return;
             }
 
@@ -387,8 +472,17 @@
         if (typeof ResizeObserverCtor === 'function') {
             const contentRoot = container.querySelector('#chatMessages') || container.firstElementChild || container;
             state.resizeObserver = new ResizeObserverCtor(() => {
-                if (!state.followBottom || state.layoutFrameId || !container.isConnected) return;
+                if (!state.followBottom || !container.isConnected) return;
                 const expectedGeneration = state.generation;
+                if (contentRoot._vcpHistoryPhase?.active) {
+                    if (state.layoutFrameId) {
+                        cancelAnimationFrame(state.layoutFrameId);
+                        state.layoutFrameId = 0;
+                    }
+                    uiHelperFunctions.scrollToBottom({ immediate: true, expectedGeneration });
+                    return;
+                }
+                if (state.layoutFrameId) return;
                 state.layoutFrameId = requestAnimationFrame(() => {
                     state.layoutFrameId = 0;
                     if (
@@ -439,6 +533,7 @@
         setChatFollowBottom(container, state, true);
         state.programmatic = false;
         state.userScrollActive = false;
+        state.lastScrollTop = container.scrollTop;
         state.requestedGeneration = null;
         if (state.frameId) {
             cancelAnimationFrame(state.frameId);
@@ -464,6 +559,7 @@
         state.generation += 1;
         state.programmatic = false;
         state.userScrollActive = false;
+        state.lastScrollTop = container.scrollTop;
         state.requestedGeneration = null;
         if (state.frameId) {
             cancelAnimationFrame(state.frameId);
@@ -500,7 +596,11 @@
         if (expectedGeneration !== null && state.generation !== expectedGeneration) {
             return false;
         }
-        if (!force && !state.followBottom && !isChatNearBottom(container)) {
+        // 跟随关闭后，非强制的滚到底一律不做。离底部 50px 内就重新开启的话，
+        // 生成中向上滚一格常常仍落在这 50px 里，下一帧流式渲染或回复结束时
+        // 的这次调用就会把人拉回底部。重新跟随只认用户动作：滚回底部、
+        // “回到底部”按钮、发送新消息（force）、切换话题（resetChatScrollFollow）。
+        if (!force && !state.followBottom) {
             return false;
         }
 
@@ -518,16 +618,20 @@
                 return;
             }
 
+            const root = container.querySelector('#chatMessages');
+            const phase = root?._vcpHistoryPhase;
             state.programmatic = true;
-            container.scrollTop = Math.max(0, container.scrollHeight - container.clientHeight);
+            if (phase?.active) alignHistoryPhase(root, phase);
+            container.scrollTop = phase?.active
+                ? container.scrollHeight
+                : Math.max(0, container.scrollHeight - container.clientHeight);
+            state.lastScrollTop = container.scrollTop;
             requestAnimationFrame(() => {
                 state.programmatic = false;
                 // 不用下一帧的几何位置反向撤销跟随授权。图片可能恰好在两帧
                 // 之间完成解码并再次撑高内容；只要用户没有产生新滚动意图，
-                // ResizeObserver 会继续补偿到新的底部。
-                if (container.isConnected && isChatNearBottom(container)) {
-                    setChatFollowBottom(container, state, true);
-                }
+                // ResizeObserver 会继续补偿到新的底部。也不在这里按几何重新
+                // 开启跟随：两帧之间用户可能刚向上滚了一小步，仍在阈值内。
             });
         };
 
@@ -552,6 +656,36 @@
         return true;
     };
 
+    function isTextareaHiddenFromLayout(textarea, getStyle) {
+        let node = textarea;
+        while (node && node.nodeType === 1) {
+            if (node.hidden === true || node.style?.display === 'none') return true;
+            if (getStyle && getStyle(node)?.display === 'none') return true;
+            node = node.parentElement;
+        }
+        return false;
+    }
+
+    function ensureTextareaResizeObserver(textarea, state, win) {
+        if (state.observer) return;
+        const ResizeObserverCtor = win?.ResizeObserver || (typeof ResizeObserver === 'function' ? ResizeObserver : null);
+        if (typeof ResizeObserverCtor !== 'function') return;
+        const observer = new ResizeObserverCtor(() => {
+            if (!textarea.isConnected) {
+                observer.disconnect();
+                state.observer = null;
+                return;
+            }
+            const width = Math.round(Number(textarea.offsetWidth) || 0);
+            if (width <= 0) return;
+            if (state.pendingWhenVisible || state.lastOffsetWidth === 0 || state.lastOffsetWidth !== width) {
+                uiHelperFunctions.autoResizeTextarea(textarea);
+            }
+        });
+        state.observer = observer;
+        observer.observe(textarea);
+    }
+
     /**
      * Automatically resizes a textarea to fit its content.
      * Repeated calls in the same frame are coalesced to avoid write-read-write layout thrashing.
@@ -560,21 +694,41 @@
     uiHelperFunctions.autoResizeTextarea = function(textarea) {
         if (!textarea) return;
 
+        const win = textarea.ownerDocument?.defaultView || (typeof window !== 'undefined' ? window : null);
+        const getStyle = typeof win?.getComputedStyle === 'function'
+            ? win.getComputedStyle.bind(win)
+            : (typeof getComputedStyle === 'function' ? getComputedStyle : null);
+        const scheduleFrame = typeof win?.requestAnimationFrame === 'function'
+            ? win.requestAnimationFrame.bind(win)
+            : (typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (cb) => setTimeout(cb, 0));
+
         let state = textareaResizeStates.get(textarea);
         if (!state) {
-            state = { frameId: 0, lastHeight: null };
+            state = { frameId: 0, lastHeight: null, lastOffsetWidth: 0, pendingWhenVisible: false, observer: null };
             textareaResizeStates.set(textarea, state);
         }
+        ensureTextareaResizeObserver(textarea, state, win);
         if (state.frameId) return;
 
-        state.frameId = requestAnimationFrame(() => {
+        state.frameId = scheduleFrame(() => {
             state.frameId = 0;
-            if (!textarea.isConnected) return;
+            if (!textarea.isConnected) {
+                state.observer?.disconnect();
+                state.observer = null;
+                return;
+            }
+
+            // 当主聊天容器处于 display: none（如切换至顶栏内嵌应用标签页或 Launchpad）时，
+            // scrollHeight 恒为 0。此时保留原内联高度并标记挂起，待恢复可见后自动重算。
+            if (isTextareaHiddenFromLayout(textarea, getStyle)) {
+                state.pendingWhenVisible = true;
+                return;
+            }
 
             // 🟢 视口锚定守护：找到向上最近的滚动容器，记录当前的 scrollTop
             const scrollContainer = textarea.closest?.('.chat-messages-container')
                 || textarea.closest?.('.sidebar-list-scroll')
-                || (textarea.parentElement && getComputedStyle(textarea.parentElement).overflowY !== 'visible' ? textarea.parentElement : null);
+                || (textarea.parentElement && getStyle && getStyle(textarea.parentElement).overflowY !== 'visible' ? textarea.parentElement : null);
             const savedScrollTop = scrollContainer ? scrollContainer.scrollTop : null;
 
             // 避免父级发生高度瞬间崩塌（利用父级临时 minHeight 或当前 clientHeight 撑住）
@@ -586,11 +740,25 @@
                 parent.style.minHeight = `${parent.clientHeight}px`;
             }
 
+            const previousInlineHeight = textarea.style.height;
             textarea.style.height = 'auto';
-            const computed = getComputedStyle(textarea);
-            const maxHeight = parseFloat(computed.maxHeight);
-            const minHeight = parseFloat(computed.minHeight) || 0;
+            const computed = getStyle ? getStyle(textarea) : null;
+            const maxHeight = computed ? parseFloat(computed.maxHeight) : NaN;
+            const minHeight = (computed ? parseFloat(computed.minHeight) : 0) || 0;
             const measuredHeight = textarea.scrollHeight;
+
+            if (measuredHeight <= 0 && textarea.value && textarea.value.length > 0) {
+                textarea.style.height = previousInlineHeight;
+                if (parent && currentHeight > 0) {
+                    parent.style.minHeight = originalParentMinHeight;
+                }
+                if (scrollContainer && savedScrollTop !== null && scrollContainer.scrollTop !== savedScrollTop) {
+                    scrollContainer.scrollTop = savedScrollTop;
+                }
+                state.pendingWhenVisible = true;
+                return;
+            }
+
             const nextHeight = Math.max(
                 minHeight,
                 Number.isFinite(maxHeight) ? Math.min(measuredHeight, maxHeight) : measuredHeight
@@ -601,6 +769,12 @@
                 state.lastHeight = nextHeight;
             } else {
                 textarea.style.height = `${state.lastHeight}px`;
+            }
+
+            state.pendingWhenVisible = false;
+            const measuredOffsetWidth = Math.round(Number(textarea.offsetWidth) || 0);
+            if (measuredOffsetWidth > 0) {
+                state.lastOffsetWidth = measuredOffsetWidth;
             }
 
             // 恢复父级 minHeight
@@ -641,6 +815,15 @@
         }
 
         if (modalElement) {
+            if (window.VCPTextZoom) {
+                modalElement.querySelectorAll('#regexRuleFind, #regexRuleReplace, #toolChangeAuditReason, #forwardAdditionalComment, #toolAutoApprovalDescription').forEach((ta) => {
+                    const isCodeField = ta.id === 'regexRuleFind';
+                    window.VCPTextZoom.attach(ta, {
+                        placement: 'corner',
+                        mode: isCodeField ? 'code' : 'prose'
+                    });
+                });
+            }
             const generation = (modalGenerations.get(modalId) || 0) + 1;
             modalGenerations.set(modalId, generation);
             modalElement.classList.add('active');
@@ -957,8 +1140,9 @@
      * @param {Array} attachedFiles Array of attached file objects.
      * @param {HTMLElement} attachmentPreviewArea The preview area element.
      * @param {function(number): boolean} [removeAttachmentAt] Owner command for immutable attachment state.
+     * @param {object} [options] Optional preview handlers (e.g. onOpenAttachment).
      */
-    uiHelperFunctions.updateAttachmentPreview = function(attachedFiles, attachmentPreviewArea, removeAttachmentAt = null) {
+    uiHelperFunctions.updateAttachmentPreview = function(attachedFiles, attachmentPreviewArea, removeAttachmentAt = null, options = null) {
         if (!attachmentPreviewArea) {
             console.error('[UI Helper] updateAttachmentPreview: attachmentPreviewArea is null or undefined!');
             return;
@@ -983,14 +1167,61 @@
             const hasImageFrames = (af._fileManagerData?.imageFrames?.length > 0) || (af.imageFrames?.length > 0);
             const isScannedPdf = isPdf && (pdfMeta?.isScanned === true || hasImageFrames);
 
+            const isLiveRef = af.isLiveReference === true || af._fileManagerData?.isLiveReference === true;
+            const liveSourcePath = af._fileManagerData?.sourcePath || '';
+            const isBinarySkipped = af._fileManagerData?.binarySkipped === true;
+
             let previewTitle = af.originalName || af.file.name;
-            if (isScannedPdf) {
+            if (isLiveRef) {
+                const modeNote = isBinarySkipped ? '源文件链路·二进制仅路径引用' : '源文件实时引用';
+                previewTitle += liveSourcePath ? ` (${modeNote}: ${liveSourcePath})` : ` (${modeNote})`;
+            } else if (isScannedPdf) {
                 const pages = pdfMeta?.totalPages || af._fileManagerData?.imageFrames?.length || af.imageFrames?.length;
                 previewTitle += pages ? ` (扫描版PDF·共${pages}页已转图像)` : ` (扫描版PDF·已转图像)`;
             } else if (isPdf && pdfMeta?.totalPages) {
                 previewTitle += ` (PDF·共${pdfMeta.totalPages}页)`;
             }
-            prevDiv.title = previewTitle;
+            prevDiv.title = `${previewTitle} · 点击预览或编辑`;
+            prevDiv.setAttribute('role', 'button');
+            prevDiv.tabIndex = 0;
+            const handleOpenPreviewAttachment = (event) => {
+                if (event?.target?.closest?.('.file-preview-remove-btn')) return;
+                event?.preventDefault?.();
+                event?.stopPropagation?.();
+                if (typeof options?.onOpenAttachment === 'function') {
+                    options.onOpenAttachment(af, index);
+                    return;
+                }
+                const editHelper = globalThis.VCPAttachmentEditHelper;
+                const ownerDoc = attachmentPreviewArea.ownerDocument || document;
+                const currentTheme = ownerDoc?.body?.classList?.contains('light-theme') ? 'light' : 'dark';
+                if (fileType.startsWith('image/')) {
+                    if (editHelper?.openImageAttachment) {
+                        editHelper.openImageAttachment({
+                            attachment: af,
+                            targetKind: 'composer',
+                            attachmentIndex: index,
+                            theme: currentTheme,
+                            uiHelper: uiHelperFunctions,
+                        });
+                        return;
+                    }
+                } else if (editHelper?.openFileAttachment) {
+                    editHelper.openFileAttachment({
+                        attachment: af,
+                        targetKind: 'composer',
+                        attachmentIndex: index,
+                        uiHelper: uiHelperFunctions,
+                        doc: ownerDoc,
+                    });
+                }
+            };
+            prevDiv.addEventListener('click', handleOpenPreviewAttachment);
+            prevDiv.addEventListener('keydown', (event) => {
+                if (event.key === 'Enter' || event.key === ' ') {
+                    handleOpenPreviewAttachment(event);
+                }
+            });
     
             if (fileType.startsWith('image/')) {
                 const thumbnailImg = document.createElement('img');
@@ -1217,9 +1448,10 @@
      * @param {string} [confirmText='确定'] - 确认按钮文字
      * @param {string} [cancelText='取消'] - 取消按钮文字
      * @param {boolean} [isDanger=false] - 是否为危险操作（红色确认按钮）
+     * @param {object} [options] - 附加提示选项（如 warningTitle, warningItems）
      * @returns {Promise<boolean>} - 用户点击确认返回 true，取消返回 false
      */
-    uiHelperFunctions.showConfirmDialog = function(message, title = '确认', confirmText = '确定', cancelText = '取消', isDanger = false) {
+    uiHelperFunctions.showConfirmDialog = function(message, title = '确认', confirmText = '确定', cancelText = '取消', isDanger = false, options = null) {
         return new Promise((resolve) => {
             const previousFocus = document.activeElement;
             // 创建模态框容器
@@ -1247,6 +1479,54 @@
             messageEl.className = 'confirm-dialog-message';
             messageEl.textContent = message;
             dialog.appendChild(messageEl);
+
+            if (Array.isArray(options?.warningItems) && options.warningItems.length > 0) {
+                const warningBox = document.createElement('div');
+                warningBox.className = 'confirm-dialog-warning-box';
+                if (options.warningTitle) {
+                    const warningHeading = document.createElement('div');
+                    warningHeading.className = 'confirm-dialog-warning-heading';
+                    warningHeading.textContent = options.warningTitle;
+                    warningBox.appendChild(warningHeading);
+                }
+                const list = document.createElement('ul');
+                list.className = 'confirm-dialog-warning-list';
+                options.warningItems.forEach((item) => {
+                    const li = document.createElement('li');
+                    li.className = 'confirm-dialog-warning-item';
+
+                    const header = document.createElement('div');
+                    header.className = 'confirm-dialog-warning-item-header';
+                    if (item?.color) {
+                        const dot = document.createElement('span');
+                        dot.className = 'confirm-dialog-warning-dot';
+                        dot.style.setProperty('--topic-warning-color', item.color);
+                        header.appendChild(dot);
+                    }
+                    const nameSpan = document.createElement('span');
+                    nameSpan.className = 'confirm-dialog-warning-name';
+                    nameSpan.textContent = item?.name || '未命名话题';
+                    header.appendChild(nameSpan);
+
+                    if (item?.label) {
+                        const labelSpan = document.createElement('span');
+                        labelSpan.className = 'confirm-dialog-warning-label';
+                        labelSpan.textContent = item.label;
+                        header.appendChild(labelSpan);
+                    }
+                    li.appendChild(header);
+
+                    if (item?.note) {
+                        const noteDiv = document.createElement('div');
+                        noteDiv.className = 'confirm-dialog-warning-note';
+                        noteDiv.textContent = item.note;
+                        li.appendChild(noteDiv);
+                    }
+                    list.appendChild(li);
+                });
+                warningBox.appendChild(list);
+                dialog.appendChild(warningBox);
+            }
             
             // 按钮容器
             const buttonsEl = document.createElement('div');
