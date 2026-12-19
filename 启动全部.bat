@@ -2,10 +2,10 @@
 chcp 65001 >nul
 cd /d "%~dp0"
 if exist "%~dp0StartVCPchat.exe" (
-    echo Starting splash launcher (StartVCPchat.exe)...
+    echo Starting splash launcher: StartVCPchat.exe...
     start "" "%~dp0StartVCPchat.exe"
 ) else (
-    echo [提示] StartVCPchat.exe 不存在，直接启动 Electron（可运行 NativeSpalash\build_and_deploy.bat 编译部署）
+    echo StartVCPchat.exe not found, starting Electron directly...
     start "" "%~dp0node_modules\electron\dist\electron.exe" . --desktop-only
     exit /b 0
 )
