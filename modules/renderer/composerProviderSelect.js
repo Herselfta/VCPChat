@@ -1,6 +1,6 @@
 /**
  * 输入框内的上游服务商选择器（fork 特性）。
- * 紧邻上游 ComposerModelSelect 左侧，复用其无框触发器与浮层视觉变量。
+ * 紧邻上游 ComposerModelSelect 左侧，直接复用上游 trigger/label/popup 类名与定位公式。
  * 服务商清单由后端 /v1/providers 同步进 settings.upstreamProviders，前端不持有密钥。
  */
 (function () {
@@ -11,115 +11,21 @@
     display: inline-flex;
     margin-left: auto !important;
     margin-right: 2px;
-    flex: 0 0 auto;
+    flex: 0 1 auto;
     min-width: 0;
 }
 .vcp-provider-select:not([hidden]) ~ .vcp-model-select { margin-left: 0 !important; }
 .vcp-provider-select:not([hidden]) ~ :is(#mainVoiceInputBtn, #optimizeInputBtn, #sendMessageBtn, .chat-send-button) { margin-left: 0 !important; }
 .vcp-provider-select[hidden] { display: none !important; }
-.vcp-provider-select .vcp-model-select-trigger {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    min-height: 28px;
-    height: auto;
-    padding: 4px 4px 4px 8px;
-    max-width: 150px;
-    border: 0;
-    border-radius: 8px;
-    background: transparent;
-    cursor: pointer;
-    color: var(--vcp-ui-text-2, #a7afb1);
-    font: inherit;
-    font-size: 13px;
-    line-height: 20px;
-    transition: background-color .15s, color .15s;
-}
-.vcp-provider-select .vcp-model-select-trigger:hover,
-.vcp-provider-select .vcp-model-select-trigger[aria-expanded="true"] {
-    background: var(--vcp-ui-interactive-hover, rgba(127,127,127,.16));
-    color: var(--vcp-ui-text-0, currentColor);
-}
-.vcp-provider-select-label {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    max-width: 118px;
-    text-align: left;
-}
-.vcp-provider-picker-popup {
-    position: absolute;
-    right: 0;
-    bottom: calc(100% + 6px);
-    z-index: 1000;
-    min-width: 200px;
-    max-width: min(280px, calc(100vw - 32px));
-    padding: 6px;
-    border-radius: 10px;
-    background: var(--vcp-ui-surface-raised, var(--secondary-bg, #2b2f31));
-    color: var(--vcp-ui-text-0, var(--primary-text, #e6e9ea));
-    border: 1px solid var(--vcp-ui-border, rgba(127,127,127,.25));
-    box-shadow: 0 8px 24px rgba(0,0,0,.28);
-    box-sizing: border-box;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-}
-.vcp-provider-picker-header {
-    padding: 4px 8px 6px;
-    font-size: 12px;
-    font-weight: 600;
-    border-bottom: 1px solid var(--vcp-ui-border, rgba(127,127,127,.18));
-    margin-bottom: 2px;
-}
-.vcp-provider-picker-option {
-    width: 100%;
-    border: 0;
-    border-radius: 6px;
-    background: transparent;
-    color: inherit;
-    cursor: pointer;
-    padding: 6px 8px;
-    font: inherit;
-    font-size: 13px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    text-align: left;
-    transition: background-color .12s;
-}
-.vcp-provider-picker-option:hover,
-.vcp-provider-picker-option:focus-visible {
-    background: var(--vcp-ui-interactive-hover, rgba(127,127,127,.16));
-    outline: none;
-}
-.vcp-provider-picker-option[aria-selected="true"] {
-    color: var(--vcp-ui-accent, #4daafc);
-    font-weight: 600;
-}
-.vcp-provider-picker-option-meta {
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-    flex: 1;
-}
-.vcp-provider-picker-option-name {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-}
-.vcp-provider-picker-option-id {
+.vcp-provider-picker-id {
     font-size: 11px;
     font-weight: 400;
-    opacity: .6;
+    opacity: .5;
+    flex: none;
+    max-width: 96px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-}
-.vcp-provider-picker-check {
-    flex: none;
-    font-size: 12px;
 }
 `;
 
@@ -153,12 +59,11 @@
         const trigger = document.createElement('button');
         trigger.type = 'button';
         trigger.className = 'vcp-model-select-trigger';
-        trigger.title = '切换上游服务商';
         trigger.setAttribute('aria-haspopup', 'listbox');
         trigger.setAttribute('aria-expanded', 'false');
 
         const labelEl = document.createElement('span');
-        labelEl.className = 'vcp-provider-select-label';
+        labelEl.className = 'vcp-model-select-label';
 
         const chevron = document.createElement('span');
         chevron.className = 'vcp-ui-icon';
@@ -177,6 +82,8 @@
         else actions.appendChild(wrap);
 
         let popup = null;
+        let menuResizeObserver = null;
+        let savedTitle = '';
         let disposed = false;
 
         const getState = () => {
@@ -187,60 +94,80 @@
             return { providers, active };
         };
 
+        const computeTitle = (active) => (
+            active ? `上游服务商：${active.displayName} (${active.name})` : '切换上游服务商'
+        );
+
+        // 与上游 model-picker-popup.js 保持同一套基于 .chat-input-card 顶边与右边的锚定逻辑
+        const positionMenu = () => {
+            if (!popup) return;
+            const card = wrap.closest('.chat-input-card, .side-chat-input-card');
+            if (card) {
+                const cardRect = card.getBoundingClientRect();
+                const wrapRect = wrap.getBoundingClientRect();
+                popup.style.bottom = `${wrapRect.bottom - cardRect.top + 4}px`;
+                popup.style.right = `${wrapRect.right - cardRect.right}px`;
+            }
+        };
+
         const closePopup = () => {
+            menuResizeObserver?.disconnect();
+            menuResizeObserver = null;
+            window.removeEventListener('resize', positionMenu);
             if (!popup) return;
             popup.remove();
             popup = null;
             trigger.setAttribute('aria-expanded', 'false');
-        };
-
-        const refresh = () => {
-            if (disposed) return;
-            const { providers, active } = getState();
-            wrap.hidden = providers.length === 0;
-            labelEl.textContent = active ? active.displayName : '默认后端';
-            trigger.title = active ? `上游服务商：${active.displayName} (${active.name})` : '切换上游服务商';
-            if (popup) renderPopupOptions();
+            // 菜单关闭后恢复悬停提示
+            if (savedTitle) trigger.title = savedTitle;
         };
 
         const renderPopupOptions = () => {
             if (!popup) return;
             const { providers, active } = getState();
-            popup.innerHTML = '';
+            popup.replaceChildren();
 
             const header = document.createElement('div');
-            header.className = 'vcp-provider-picker-header';
-            header.textContent = '上游服务商';
-            popup.appendChild(header);
+            header.className = 'vcp-model-picker-header';
+            const headerTitle = document.createElement('span');
+            headerTitle.className = 'vcp-model-picker-header-title';
+            headerTitle.textContent = '上游服务商';
+            header.appendChild(headerTitle);
+
+            const list = document.createElement('div');
+            list.className = 'vcp-model-picker-list';
+            list.setAttribute('role', 'listbox');
+            list.setAttribute('aria-label', '选择上游服务商');
 
             providers.forEach(p => {
                 const isSelected = active && p.name === active.name;
-                const opt = document.createElement('button');
-                opt.type = 'button';
-                opt.className = 'vcp-provider-picker-option';
-                opt.setAttribute('role', 'option');
-                opt.setAttribute('aria-selected', isSelected ? 'true' : 'false');
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'vcp-model-picker-item' + (isSelected ? ' active' : '');
+                btn.setAttribute('role', 'option');
+                btn.setAttribute('aria-selected', String(isSelected));
+                btn.dataset.provider = p.name;
 
-                const meta = document.createElement('span');
-                meta.className = 'vcp-provider-picker-option-meta';
-                const nameEl = document.createElement('span');
-                nameEl.className = 'vcp-provider-picker-option-name';
-                nameEl.textContent = p.displayName;
-                meta.appendChild(nameEl);
+                const checkSpan = document.createElement('span');
+                checkSpan.className = 'picker-check';
+                checkSpan.textContent = isSelected ? '✓' : '';
+
+                const nameSpan = document.createElement('span');
+                nameSpan.className = 'picker-name';
+                nameSpan.textContent = p.displayName;
+                nameSpan.title = p.name;
+
+                btn.append(checkSpan, nameSpan);
+
                 if (p.name !== p.displayName) {
-                    const idEl = document.createElement('span');
-                    idEl.className = 'vcp-provider-picker-option-id';
-                    idEl.textContent = p.name;
-                    meta.appendChild(idEl);
+                    const idSpan = document.createElement('span');
+                    idSpan.className = 'vcp-provider-picker-id';
+                    idSpan.textContent = p.name;
+                    btn.appendChild(idSpan);
                 }
 
-                const check = document.createElement('span');
-                check.className = 'vcp-provider-picker-check';
-                check.setAttribute('aria-hidden', 'true');
-                check.textContent = isSelected ? '✓' : '';
-
-                opt.append(meta, check);
-                opt.addEventListener('click', async () => {
+                btn.addEventListener('click', async (e) => {
+                    e.stopPropagation();
                     closePopup();
                     if (isSelected) return;
                     const prevText = labelEl.textContent;
@@ -253,54 +180,110 @@
                         console.error('[ComposerProviderSelect] Switch failed:', err);
                     }
                 });
-                popup.appendChild(opt);
+                list.appendChild(btn);
             });
+
+            popup.append(header, list);
         };
 
         const openPopup = () => {
             if (popup || disposed) return;
+            // 打开时立即移除原生 title，防止悬停提示在点击后仍悬停遮挡弹层
+            if (trigger.hasAttribute('title')) {
+                savedTitle = trigger.title || savedTitle;
+                trigger.removeAttribute('title');
+            }
             popup = document.createElement('div');
-            popup.className = 'vcp-provider-picker-popup';
-            popup.setAttribute('role', 'listbox');
-            popup.setAttribute('aria-label', '选择上游服务商');
+            popup.className = 'vcp-model-picker-popup vcp-provider-picker-popup';
+            popup.dataset.mode = 'select';
             renderPopupOptions();
             wrap.appendChild(popup);
             trigger.setAttribute('aria-expanded', 'true');
+
+            positionMenu();
+            window.addEventListener('resize', positionMenu);
+            if (typeof ResizeObserver !== 'undefined') {
+                menuResizeObserver = new ResizeObserver(positionMenu);
+                menuResizeObserver.observe(wrap);
+                const card = wrap.closest('.chat-input-card, .side-chat-input-card');
+                if (card) menuResizeObserver.observe(card);
+            }
+
+            const focusTarget = popup.querySelector('.vcp-model-picker-item.active')
+                || popup.querySelector('.vcp-model-picker-item');
+            focusTarget?.focus?.();
+        };
+
+        const refresh = () => {
+            if (disposed) return;
+            const { providers, active } = getState();
+            wrap.hidden = providers.length === 0;
+            if (wrap.hidden) {
+                closePopup();
+                return;
+            }
+            labelEl.textContent = active ? active.displayName : '默认后端';
+            savedTitle = computeTitle(active);
+            if (!popup) trigger.title = savedTitle;
+            if (popup) renderPopupOptions();
         };
 
         const onTriggerClick = (e) => {
+            e.preventDefault();
             e.stopPropagation();
             if (popup) closePopup();
             else openPopup();
         };
 
-        const onDocClick = (e) => {
+        // 与上游一致：在 capture 阶段监听 mousedown，避免两张浮层同时挂着
+        const onDocDown = (e) => {
             if (popup && !wrap.contains(e.target)) closePopup();
         };
 
         const onKeyDown = (e) => {
-            if (e.key === 'Escape' && popup) {
+            if (!popup) return;
+            if (e.key === 'Escape') {
+                e.preventDefault();
                 e.stopPropagation();
                 closePopup();
-                trigger.focus();
+                trigger.focus?.();
+            } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                const items = Array.from(popup.querySelectorAll('.vcp-model-picker-item'));
+                if (!items.length) return;
+                const currentIdx = items.indexOf(document.activeElement);
+                e.preventDefault();
+                const next = e.key === 'ArrowDown'
+                    ? (currentIdx + 1) % items.length
+                    : (currentIdx - 1 + items.length) % items.length;
+                items[next]?.focus?.();
+            } else if (e.key === 'Enter' && document.activeElement?.classList?.contains('vcp-model-picker-item')) {
+                e.preventDefault();
+                document.activeElement.click();
             }
         };
 
+        const onWindowBlur = () => {
+            if (popup) closePopup();
+        };
+
         trigger.addEventListener('click', onTriggerClick);
-        document.addEventListener('click', onDocClick);
+        document.addEventListener('mousedown', onDocDown, true);
         document.addEventListener('keydown', onKeyDown, true);
+        window.addEventListener('blur', onWindowBlur);
         window.addEventListener('global-settings-updated', refresh);
         refresh();
 
         return {
             refresh,
+            close: closePopup,
             dispose() {
                 if (disposed) return;
                 disposed = true;
                 closePopup();
                 trigger.removeEventListener('click', onTriggerClick);
-                document.removeEventListener('click', onDocClick);
+                document.removeEventListener('mousedown', onDocDown, true);
                 document.removeEventListener('keydown', onKeyDown, true);
+                window.removeEventListener('blur', onWindowBlur);
                 window.removeEventListener('global-settings-updated', refresh);
                 wrap.remove();
                 document.getElementById(STYLE_ID)?.remove();
