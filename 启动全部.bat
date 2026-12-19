@@ -1,13 +1,14 @@
 @echo off
+chcp 65001 >nul
 cd /d "%~dp0"
-echo Starting splash launcher (StartVCPchat.exe)...
 if exist "%~dp0StartVCPchat.exe" (
+    echo Starting splash launcher (StartVCPchat.exe)...
     start "" "%~dp0StartVCPchat.exe"
 ) else (
-    echo [提示] StartVCPchat.exe 不存在，跳过启动画面（可运行 NativeSpalash\build_and_deploy.bat 编译部署）
+    echo [提示] StartVCPchat.exe 不存在，直接启动 Electron（可运行 NativeSpalash\build_and_deploy.bat 编译部署）
+    start "" "%~dp0node_modules\electron\dist\electron.exe" . --desktop-only
+    exit /b 0
 )
-echo Starting VChat Main...
-start "" cmd /c npx electron .
 
 echo Waiting for .vcp_ready...
 set /a count=0
@@ -22,7 +23,8 @@ if %count% geq 60 (
 goto loop
 
 :ready
-echo Starting VCP Desktop...
+echo Opening VCP Desktop window...
 timeout /t 2 >nul
-start "" cmd /c npx electron . --desktop-only
+start "" "%~dp0node_modules\electron\dist\electron.exe" . --desktop-only
 echo All services started!
+exit /b 0
