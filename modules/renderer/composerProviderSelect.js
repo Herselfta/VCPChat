@@ -143,7 +143,7 @@
                 const isSelected = active && p.name === active.name;
                 const btn = document.createElement('button');
                 btn.type = 'button';
-                btn.className = 'vcp-model-picker-item' + (isSelected ? ' active' : '');
+                btn.className = 'vcp-model-picker-item vcp-model-select-item' + (isSelected ? ' active' : '');
                 btn.setAttribute('role', 'option');
                 btn.setAttribute('aria-selected', String(isSelected));
                 btn.dataset.provider = p.name;
@@ -194,7 +194,7 @@
                 trigger.removeAttribute('title');
             }
             popup = document.createElement('div');
-            popup.className = 'vcp-model-picker-popup vcp-provider-picker-popup';
+            popup.className = 'vcp-model-picker-popup vcp-model-select-menu vcp-provider-picker-popup';
             popup.dataset.mode = 'select';
             renderPopupOptions();
             wrap.appendChild(popup);
