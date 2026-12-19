@@ -2473,10 +2473,10 @@
     }
 }
 
-/* Bubble-only options and the turn navigator toggle are appearance-owned
-   rows, but their switch belongs in the trailing control column like every
-   other setting row.  The appearance feature's vertical stack remains
-   unchanged for its other rows. */
+/* These appearance-owned switch rows keep copy and toggle in the same
+   leading/trailing slots as other settings, including the interface widgets
+   group. Other appearance rows keep their vertical layout. */
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal #interfaceWidgetsSettings > .vcp-settings-disclosure-content > .vcp-uiux-appearance-row,
 :is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-appearance-row:has(#enableUserChatBubbleUi),
 :is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-appearance-row:has(#showUserMetaInChatBubbleUi),
 :is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-appearance-row:has(#enableTurnNavigator) {
@@ -2487,6 +2487,7 @@
     row-gap: 0 !important;
 }
 
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal #interfaceWidgetsSettings > .vcp-settings-disclosure-content > .vcp-uiux-appearance-row > div,
 :is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-appearance-row:has(#enableUserChatBubbleUi) > div,
 :is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-appearance-row:has(#showUserMetaInChatBubbleUi) > div,
 :is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-appearance-row:has(#enableTurnNavigator) > div {
@@ -2495,6 +2496,7 @@
     min-width: 0;
 }
 
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal #interfaceWidgetsSettings > .vcp-settings-disclosure-content > .vcp-uiux-appearance-row > .switch,
 :is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-appearance-row:has(#enableUserChatBubbleUi) > .switch,
 :is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-appearance-row:has(#showUserMetaInChatBubbleUi) > .switch,
 :is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-appearance-row:has(#enableTurnNavigator) > .switch {
@@ -2528,6 +2530,87 @@
    the primitive lays out like every other pill row. */
 :is(html, html.vcp-global-settings-host) .vcp-ui-scope#globalSettingsModal .vcp-uiux-general-row > :is(#chatFontPresetRow, #chatFontCustomRow, #chatCodeFontPresetRow, #chatCodeFontCustomRow) {
     grid-column: 1 / -1;
+}
+
+/* Floating non-modal global settings: zero backdrop blur, no focus stealing,
+   draggable dual-column top header, and bottom-right resize handle. */
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope.modal.modal-floating-nonmodal#globalSettingsModal {
+    display: none;
+    z-index: var(--vcp-fw-z, 1410);
+    padding: 0;
+    background: transparent;
+    backdrop-filter: none;
+    pointer-events: none;
+    overflow: visible;
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope.modal.modal-floating-nonmodal#globalSettingsModal.active {
+    display: block;
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope.modal.modal-floating-nonmodal#globalSettingsModal > .vcp-uiux-settings-panel {
+    position: fixed;
+    flex-direction: row;
+    min-width: min(560px, calc(100vw - 16px));
+    min-height: min(360px, calc(100vh - 16px));
+    border: 1px solid var(--vcp-ui-border-strong) !important;
+    pointer-events: auto;
+    -webkit-app-region: no-drag;
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope.modal.modal-floating-nonmodal#globalSettingsModal > .vcp-uiux-settings-panel:not(.has-floating-position) {
+    inset: 0;
+    margin: auto;
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope.modal.modal-floating-nonmodal#globalSettingsModal.vcp-global-settings-surface > .vcp-uiux-settings-panel.has-floating-position {
+    inset: auto;
+    margin: 0;
+    left: var(--vcp-fw-left);
+    top: var(--vcp-fw-top);
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope.modal.modal-floating-nonmodal#globalSettingsModal.vcp-global-settings-surface > .vcp-uiux-settings-panel.has-floating-custom-size {
+    width: var(--vcp-fw-width);
+    height: var(--vcp-fw-height);
+    max-width: none;
+    max-height: none;
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope.modal.modal-floating-nonmodal#globalSettingsModal .vcp-uiux-settings-title-row,
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope.modal.modal-floating-nonmodal#globalSettingsModal .vcp-uiux-settings-header {
+    cursor: grab;
+    user-select: none;
+    touch-action: none;
+    -webkit-app-region: no-drag;
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope.modal.modal-floating-nonmodal#globalSettingsModal .vcp-uiux-settings-panel.is-floating-dragging {
+    user-select: none;
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope.modal.modal-floating-nonmodal#globalSettingsModal .vcp-uiux-settings-panel.is-floating-dragging .vcp-uiux-settings-title-row,
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope.modal.modal-floating-nonmodal#globalSettingsModal .vcp-uiux-settings-panel.is-floating-dragging .vcp-uiux-settings-header {
+    cursor: grabbing;
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope.modal.modal-floating-nonmodal#globalSettingsModal .vcp-uiux-settings-search,
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope.modal.modal-floating-nonmodal#globalSettingsModal .vcp-uiux-settings-search-button,
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope.modal.modal-floating-nonmodal#globalSettingsModal .vcp-uiux-settings-search-input,
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope.modal.modal-floating-nonmodal#globalSettingsModal .vcp-uiux-settings-close {
+    cursor: auto;
+    -webkit-app-region: no-drag;
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope.modal.modal-floating-nonmodal#globalSettingsModal .vcp-uiux-settings-search-button,
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope.modal.modal-floating-nonmodal#globalSettingsModal .vcp-uiux-settings-close {
+    cursor: pointer;
+}
+
+:is(html, html.vcp-global-settings-host) .vcp-ui-scope.modal.modal-floating-nonmodal#globalSettingsModal > .vcp-uiux-settings-panel > .floating-resize-handle {
+    right: 7px;
+    bottom: 7px;
+    z-index: 5;
 }
 
 /* Canonicalized template presentation declarations. Generated from the settings template; no inline style ownership. */

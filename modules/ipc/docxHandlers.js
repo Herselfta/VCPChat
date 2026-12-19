@@ -15,6 +15,7 @@ const { extractThemePreviewVariables } = require('../services/themePreviewVariab
 const scriptoriumImportService = require('../services/scriptoriumImportService');
 // Markdown、网页、PDF、表格、文本等文件原位打开（modules/scriptorium）。
 const fileViews = require('../scriptorium/fileViews');
+const fileTypes = require('../scriptorium/fileTypes');
 const {
     ScriptoriumFontCacheService,
 } = require('../services/scriptoriumFontCacheService');
@@ -27,9 +28,7 @@ const PROJECT_EXTENSIONS = new Set(['.vdocx', '.vpptx']);
 const EXPORT_FORMATS = new Set(['html-flow', 'html-paged', 'pdf']);
 const IMPORT_EXTENSIONS = new Set(scriptoriumImportService.SUPPORTED_EXTENSIONS);
 const OPEN_EXTENSIONS = new Set([...PROJECT_EXTENSIONS, ...IMPORT_EXTENSIONS, '.excalidraw']);
-const LIBRARY_EXTENSIONS = new Set([
-    '.vdocx', '.vpptx', '.docx', '.pptx', '.txt', '.html', '.md', '.excalidraw',
-]);
+const LIBRARY_EXTENSIONS = new Set(fileTypes.COMPACT_LIBRARY_EXTENSIONS);
 const RECENT_LIMIT = 12;
 const AGENT_REQUEST_TIMEOUT_MS = 30000;
 const AGENT_REVIEW_TIMEOUT_MS = 5 * 60 * 1000;
@@ -83,11 +82,15 @@ let projectRoot = null;
 let recentFilePath = null;
 let stylePackFilePath = null;
 let svgAssetFilePath = null;
+let preferencesFilePath = null;
 let boundsFilePath = null;
 let documentLibraryRoots = [];
 let initialized = false;
 let fontCache = null;
 let networkFontCache = null;
+let preferencesWriteSeq = 0;
+let preferencesWriteQueue = Promise.resolve();
+let recentWriteQueue = Promise.resolve();
 const pendingAgentRequests = new Map();
 
 function normalizeAgentAuthor(author) {
@@ -419,6 +422,113 @@ async function getSystemFonts(forceRefresh = false) {
     return fontCache;
 }
 
+const PREFERENCES_SETTING_KEYS = new Set([
+    'trustNetworkFonts',
+    'reduceBlur',
+    'fsToolbar',
+    'fsSidebar',
+    'fsInspector',
+    'fsPopup',
+    'fsMicro',
+    'fsReading',
+    'fsCode',
+    'fsHeading',
+    'fontUi',
+    'fontSerif',
+    'fontMono',
+]);
+
+function normalizePreferencesFilePayload(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return null;
+    }
+    const sourceSettings =
+        raw.settings && typeof raw.settings === 'object' && !Array.isArray(raw.settings)
+            ? raw.settings
+            : raw;
+    const settings = {};
+    for (const key of PREFERENCES_SETTING_KEYS) {
+        if (Object.hasOwn(sourceSettings, key)) {
+            settings[key] = sourceSettings[key];
+        }
+    }
+    return { settings };
+}
+
+async function readPreferences() {
+    try {
+        if (!preferencesFilePath || !await fs.pathExists(preferencesFilePath)) {
+            return null;
+        }
+        const stored = await fs.readJson(preferencesFilePath);
+        return normalizePreferencesFilePayload(stored);
+    } catch (error) {
+        console.warn('[Scriptorium] Failed to read preferences:', error.message);
+        return null;
+    }
+}
+
+function writePreferences(_event, settingsPatch = {}) {
+    if (!preferencesFilePath) {
+        return Promise.resolve({ success: false });
+    }
+    if (!settingsPatch || typeof settingsPatch !== 'object' || Array.isArray(settingsPatch)) {
+        return Promise.resolve({ success: false });
+    }
+    preferencesWriteQueue = preferencesWriteQueue
+        .catch(() => {})
+        .then(async () => {
+            let existing = {};
+            try {
+                if (await fs.pathExists(preferencesFilePath)) {
+                    const parsed = await fs.readJson(preferencesFilePath);
+                    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                        existing = parsed;
+                    }
+                }
+            } catch {
+                existing = {};
+            }
+
+            const existingSettings =
+                existing.settings && typeof existing.settings === 'object' && !Array.isArray(existing.settings)
+                    ? existing.settings
+                    : {};
+            const nextSettings = { ...existingSettings };
+            for (const key of PREFERENCES_SETTING_KEYS) {
+                if (Object.hasOwn(settingsPatch, key)) {
+                    nextSettings[key] = settingsPatch[key];
+                }
+            }
+
+            const nextDocument = {
+                ...existing,
+                format: 'vcp-scriptorium-preferences',
+                version: 1,
+                updatedAt: new Date().toISOString(),
+                settings: nextSettings,
+            };
+            for (const legacyTopKey of PREFERENCES_SETTING_KEYS) {
+                if (Object.hasOwn(nextDocument, legacyTopKey)) {
+                    delete nextDocument[legacyTopKey];
+                }
+            }
+
+            const content = JSON.stringify(nextDocument, null, 2);
+            await fs.ensureDir(path.dirname(preferencesFilePath));
+            const temporaryPath =
+                `${preferencesFilePath}.writing-${process.pid}-${Date.now()}-${++preferencesWriteSeq}`;
+            try {
+                await fs.writeFile(temporaryPath, content, 'utf8');
+                await fs.move(temporaryPath, preferencesFilePath, { overwrite: true });
+            } finally {
+                await fs.remove(temporaryPath).catch(() => {});
+            }
+            return { success: true };
+        });
+    return preferencesWriteQueue;
+}
+
 async function readStylePacks() {
     try {
         if (!stylePackFilePath || !await fs.pathExists(stylePackFilePath)) {
@@ -565,26 +675,35 @@ async function scanDocumentLibraryDirectory(directoryPath) {
     return entries.sort(compareLibraryEntries);
 }
 
-async function readDocumentLibrary() {
-    const roots = [];
-    for (const root of documentLibraryRoots) {
-        await fs.ensureDir(root.path);
-        let children = await scanDocumentLibraryDirectory(root.path);
-        // Boards 独立展示，保留既有物理目录，不在用户文档中重复列出。
-        if (root.id === 'documents') children = children.filter((entry) =>
-            !(entry.type === 'directory' && entry.name.toLowerCase() === 'boards'));
-        roots.push({
-            id: root.id,
-            label: root.label,
-            description: root.description,
-            path: root.path,
-            children,
-        });
-    }
+async function readDocumentLibrary(_event, options = {}) {
+    const externalLibrary = require('../scriptorium/externalLibrary');
+    const [roots, external] = await Promise.all([
+        (async () => {
+            const fixed = [];
+            for (const root of documentLibraryRoots) {
+                await fs.ensureDir(root.path);
+                let children = await scanDocumentLibraryDirectory(root.path);
+                // Boards 独立展示，保留既有物理目录，不在用户文档中重复列出。
+                if (root.id === 'documents') children = children.filter((entry) =>
+                    !(entry.type === 'directory' && entry.name.toLowerCase() === 'boards'));
+                fixed.push({
+                    id: root.id,
+                    label: root.label,
+                    description: root.description,
+                    path: root.path,
+                    children,
+                });
+            }
+            return fixed;
+        })(),
+        externalLibrary.buildExternalLibraryRoots(options),
+    ]);
     return {
         success: true,
         extensions: [...LIBRARY_EXTENSIONS].map((item) => item.slice(1)),
         roots,
+        externalRoots: external.externalRoots,
+        filterMode: external.filterMode,
     };
 }
 
@@ -593,9 +712,14 @@ async function readRecentFiles() {
         if (!recentFilePath || !await fs.pathExists(recentFilePath)) return [];
         const stored = await fs.readJson(recentFilePath);
         if (!Array.isArray(stored)) return [];
+        const { isRemoteMountPath } = require('../scriptorium/remotePaths');
         const existing = [];
         for (const item of stored) {
-            if (item?.path && await fs.pathExists(item.path)) existing.push(item);
+            if (!item?.path) continue;
+            // 远端/网络挂载路径在最近列表中跳过启动期探活，避免离线主机阻塞整个首页加载。
+            if (isRemoteMountPath(item.path) || await fs.pathExists(item.path)) {
+                existing.push(item);
+            }
         }
         return existing.slice(0, RECENT_LIMIT);
     } catch (error) {
@@ -604,16 +728,98 @@ async function readRecentFiles() {
     }
 }
 
+function writeRecentFilesAtomic(list) {
+    if (!recentFilePath) return Promise.resolve([]);
+    const next = Array.isArray(list) ? list.slice(0, RECENT_LIMIT) : [];
+    const target = recentFilePath;
+    return (async () => {
+        await fs.ensureDir(path.dirname(target));
+        const tempPath = `${target}.vcp-recent-${process.pid}-${Date.now()}`;
+        try {
+            await fs.writeJson(tempPath, next, { spaces: 2 });
+            await fs.move(tempPath, target, { overwrite: true });
+        } finally {
+            await fs.remove(tempPath).catch(() => {});
+        }
+        return next;
+    })();
+}
+
+function enqueueRecentMutation(mutator) {
+    recentWriteQueue = recentWriteQueue
+        .catch(() => {})
+        .then(async () => {
+            if (!recentFilePath) return [];
+            let stored = [];
+            try {
+                if (await fs.pathExists(recentFilePath)) {
+                    const parsed = await fs.readJson(recentFilePath);
+                    if (Array.isArray(parsed)) stored = parsed;
+                }
+            } catch {
+                stored = [];
+            }
+            const next = await mutator(stored);
+            if (!Array.isArray(next)) return stored;
+            return writeRecentFilesAtomic(next);
+        });
+    return recentWriteQueue;
+}
+
 async function rememberRecentFile(filePath) {
     const resolved = assertDocumentPath(filePath);
-    const current = await readRecentFiles();
-    const next = [
+    return enqueueRecentMutation((stored) => [
         { path: resolved, name: path.basename(resolved), openedAt: Date.now() },
-        ...current.filter((item) => path.resolve(item.path) !== resolved),
-    ].slice(0, RECENT_LIMIT);
-    await fs.ensureDir(path.dirname(recentFilePath));
-    await fs.writeJson(recentFilePath, next, { spaces: 2 });
-    return next;
+        ...stored.filter((item) => item?.path && path.resolve(item.path) !== resolved),
+    ].slice(0, RECENT_LIMIT));
+}
+
+async function updateRecentAfterRename(oldPath, newPath, isDirectory = false) {
+    const resolvedOld = path.resolve(String(oldPath || ''));
+    const resolvedNew = path.resolve(String(newPath || ''));
+    const sameOrSub = (p) => {
+        const rp = path.resolve(String(p || ''));
+        if (process.platform === 'win32') {
+            const a = rp.toLowerCase();
+            const b = resolvedOld.toLowerCase();
+            return a === b || (isDirectory && a.startsWith(b.endsWith(path.sep) ? b : b + path.sep));
+        }
+        return rp === resolvedOld || (isDirectory && rp.startsWith(resolvedOld.endsWith(path.sep) ? resolvedOld : resolvedOld + path.sep));
+    };
+    return enqueueRecentMutation((stored) => {
+        let changed = false;
+        const mapped = stored.map((item) => {
+            if (!item?.path || !sameOrSub(item.path)) return item;
+            changed = true;
+            const rp = path.resolve(item.path);
+            const updatedPath = isDirectory
+                ? path.join(resolvedNew, path.relative(resolvedOld, rp))
+                : resolvedNew;
+            return {
+                ...item,
+                path: updatedPath,
+                name: path.basename(updatedPath),
+            };
+        });
+        return changed ? mapped : null;
+    });
+}
+
+async function removeRecentByPrefix(targetPath) {
+    const resolvedTarget = path.resolve(String(targetPath || ''));
+    const matches = (p) => {
+        const rp = path.resolve(String(p || ''));
+        if (process.platform === 'win32') {
+            const a = rp.toLowerCase();
+            const b = resolvedTarget.toLowerCase();
+            return a === b || a.startsWith(b.endsWith(path.sep) ? b : b + path.sep);
+        }
+        return rp === resolvedTarget || rp.startsWith(resolvedTarget.endsWith(path.sep) ? resolvedTarget : resolvedTarget + path.sep);
+    };
+    return enqueueRecentMutation((stored) => {
+        const filtered = stored.filter((item) => item?.path && !matches(item.path));
+        return filtered.length !== stored.length ? filtered : null;
+    });
 }
 
 function resourceNameFromUrl(resourceUrl, headers = {}) {
@@ -1376,6 +1582,7 @@ async function openDocxWindow(options = {}) {
     return win;
 }
 
+
 function initialize(params) {
     if (initialized) return;
     initialized = true;
@@ -1409,6 +1616,18 @@ function initialize(params) {
     boundsFilePath = params.appDataRoot
         ? path.join(params.appDataRoot, 'Scriptorium', 'window-bounds.json')
         : null;
+    preferencesFilePath = params.appDataRoot
+        ? path.join(params.appDataRoot, 'Scriptorium', 'preferences.json')
+        : null;
+    require('../scriptorium/externalLibrary').configure({
+        filePath: params.appDataRoot
+            ? path.join(params.appDataRoot, 'Scriptorium', 'external-libraries.json')
+            : null,
+        legacyFilePath: params.appDataRoot
+            ? path.join(params.appDataRoot, 'Scriptorium', 'external-library-roots.json')
+            : null,
+    });
+    void require('../scriptorium/externalLibrary').ensureLoaded();
     documentLibraryRoots = [
         {
             id: 'documents',
@@ -1472,12 +1691,37 @@ function initialize(params) {
     );
     ipcMain.handle('docx:save', saveDocument);
     ipcMain.handle('scriptorium:export-rich-document', exportRichDocument);
+    const externalLibrary = require('../scriptorium/externalLibrary');
+    const libraryFileOps = require('../scriptorium/libraryFileOps');
+    const fileAccess = require('../scriptorium/fileAccess');
+    const electronShell = require('electron').shell;
+    const ownerOf = (event) => (event?.sender && BrowserWindow.fromWebContents(event.sender)) || docxWindow || mainWindow;
+    libraryFileOps.configure({
+        fixedRoots: () => documentLibraryRoots,
+        externalLibrary,
+        fileAccess,
+        dialog,
+        shell: electronShell,
+        ownerOf,
+        fixedExtensions: LIBRARY_EXTENSIONS,
+        rememberRecentFile,
+        updateRecentAfterRename,
+        removeRecentByPrefix,
+    });
     ipcMain.handle('scriptorium:document-library', readDocumentLibrary);
+    externalLibrary.register(ipcMain, {
+        dialog,
+        ownerOf,
+        readLibrary: (options) => readDocumentLibrary(null, options),
+        onExtraCommand: (event, payload) => libraryFileOps.handleCommand(event, payload),
+    });
     ipcMain.handle('docx:recent-list', readRecentFiles);
     ipcMain.handle('scriptorium:style-packs-load', readStylePacks);
     ipcMain.handle('scriptorium:style-packs-save', writeStylePacks);
     ipcMain.handle('scriptorium:svg-assets-load', readSvgAssetPacks);
     ipcMain.handle('scriptorium:svg-assets-save', writeSvgAssetPacks);
+    ipcMain.handle('scriptorium:preferences-load', readPreferences);
+    ipcMain.handle('scriptorium:preferences-save', writePreferences);
     ipcMain.handle('docx:fonts-list', (_event, forceRefresh = false) => getSystemFonts(forceRefresh));
     fileViews.register(ipcMain, {
         shell: require('electron').shell,
@@ -1485,11 +1729,18 @@ function initialize(params) {
         ownerOf: (event) => (event?.sender && BrowserWindow.fromWebContents(event.sender)) || docxWindow || mainWindow,
         dataDir: () => path.dirname(recentFilePath),
         libraryDir: () => documentLibraryRoots.find((root) => root.id === 'documents')?.path,
-        libraryRoots: () => documentLibraryRoots.map((root) => root.path),
+        libraryRoots: () => [
+            ...documentLibraryRoots.map((root) => root.path),
+            ...externalLibrary.getRootPaths(),
+        ],
+        onDropDirectory: (dirPath) => externalLibrary.addRoot(dirPath),
         recentFiles: readRecentFiles,
         rememberRecentFile,
         atomicWrite,
         importable: (filePath) => OPEN_EXTENSIONS.has(path.extname(String(filePath || '')).toLowerCase()),
+    });
+    require('../scriptorium/viewerAppearance').register(ipcMain, {
+        appDataRoot: () => (recentFilePath ? path.dirname(path.dirname(recentFilePath)) : null),
     });
 }
 
@@ -1503,4 +1754,6 @@ module.exports = {
         atomicWrite(filePath, Buffer.from(bytes || [])),
     getDocxWindow: () => docxWindow,
     getSystemFonts,
+    readPreferences,
+    writePreferences,
 };

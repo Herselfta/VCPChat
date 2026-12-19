@@ -3,6 +3,7 @@ import { createStreamConsumerRegistry } from '../chat/streamConsumerRegistry.js'
 import { createVcpStreamBridge } from '../chat/vcpStreamBridge.js';
 import { createMainChatStreamConsumer } from './mainChatStreamConsumer.js';
 import { isSideChatChildTopicId } from '../chat/sideChatSessionService.js';
+import { notifyDesktopTaskOutcome } from './desktopTaskNotificationNotifier.js';
 
 import { createUnsavedReplyRecovery } from './unsavedReplyRecovery.js';
 
@@ -68,6 +69,7 @@ function createStreamCapabilities(root, services, recovery) {
         },
         dispatchTerminal: detail => services.dispatchTerminal?.(detail),
         onProjectionSettled(value) {
+            services.onLiveStreamPressure?.({ messageId: value?.messageId, context: value?.context, active: false });
             const terminal = value?.terminal;
             const event = terminal
                 ? { type: terminal.kind === 'completed' ? 'completed' : terminal.kind, messageId: value.messageId, context: value.context }
@@ -75,6 +77,7 @@ function createStreamCapabilities(root, services, recovery) {
             services.notifySendStateChanged?.({ ...value, event });
         },
         async onSettled(value) {
+            services.onLiveStreamPressure?.({ messageId: value?.messageId, context: value?.context, active: false });
             services.chatManager?.abandonStreamContextCompaction?.(value);
             services.notifySendStateChanged?.(value);
             if (value.event?.type !== 'failed') return;
@@ -122,8 +125,24 @@ function createStreamCapabilities(root, services, recovery) {
                 && (finalizedContext.groupId ? finalizedContext.groupId === selected.id : finalizedContext.agentId === selected.id)
                 && finalizedContext.topicId === services.getTopicId();
             const effects = [];
-            if (terminal.kind === 'completed' && finalizedContext && !finalizedContext.isGroupMessage && relevant) {
-                effects.push(Promise.resolve().then(() => services.chatManager?.attemptTopicSummarizationIfNeeded?.()));
+            if (terminal.kind === 'completed'
+                && finalizedContext
+                && !finalizedContext.isGroupMessage
+                && !finalizedContext.groupId
+                && finalizedContext.agentId
+                && finalizedContext.topicId
+                && !isSideChatChildTopicId(finalizedContext.topicId)) {
+                // 不阻塞 afterPersist / 租约释放 / 上下文压缩收尾，且支持后台完成的话题继续自动命名
+                try {
+                    Promise.resolve(services.chatManager?.attemptTopicSummarizationIfNeeded?.({
+                        agentId: finalizedContext.agentId,
+                        topicId: finalizedContext.topicId,
+                    })).catch(error => {
+                        reportError('[MainChatSurfaceAdapter] topic summarization failed', error);
+                    });
+                } catch (error) {
+                    reportError('[MainChatSurfaceAdapter] topic summarization threw', error);
+                }
             }
             // 心流锁按助手加锁：侧聊回复若参与，会认领主聊天的待接续请求，或把整个助手锁到看不见的侧聊话题上，
             // 主聊天随之无法切换、新建话题
@@ -133,6 +152,20 @@ function createStreamCapabilities(root, services, recovery) {
                 finishReason: finalized?.finishReason || terminal.finishReason || terminal.kind,
                 error: terminal.error || null,
             })));
+            const finishReason = finalized?.finishReason || terminal.finishReason || terminal.kind;
+            if (!isSideChatChildTopicId(finalizedContext?.topicId) && terminal.kind !== 'cancelled' && finishReason !== 'cancelled' && typeof notifyDesktopTaskOutcome === 'function') {
+                const bridgeApi = ownerDocument.defaultView?.chatAPI || ownerDocument.defaultView?.electronAPI;
+                void notifyDesktopTaskOutcome({
+                    api: bridgeApi,
+                    status: terminal.kind === 'failed' ? 'failed' : 'completed',
+                    messageId,
+                    context: finalizedContext,
+                    content: finalizedContent,
+                    error: terminal.error || null,
+                    isActiveTopic: Boolean(relevant),
+                    selectedItem: selected,
+                });
+            }
             const results = await Promise.allSettled(effects);
             await services.chatManager?.finishStreamContextCompaction?.({ messageId, context: finalizedContext });
             results.forEach(result => {
@@ -140,11 +173,27 @@ function createStreamCapabilities(root, services, recovery) {
             });
         },
         renderError({ event, context, messageId }) {
-            if (event.outcome?.persistence?.error && recovery.has(context, messageId)) return;
+            const bridgeApi = ownerDocument.defaultView?.chatAPI || ownerDocument.defaultView?.electronAPI;
             const selected = services.getSelection();
-            const relevant = context && selected
+            const isActiveTopic = Boolean(
+                context
+                && selected
                 && (context.groupId ? context.groupId === selected.id : context.agentId === selected.id)
-                && context.topicId === services.getTopicId();
+                && context.topicId === services.getTopicId()
+            );
+            if (!event?.outcome?.transport?.cancelled && typeof notifyDesktopTaskOutcome === 'function') {
+                void notifyDesktopTaskOutcome({
+                    api: bridgeApi,
+                    status: 'failed',
+                    messageId: messageId || event?.messageId || '',
+                    context,
+                    error: event?.outcome?.transport?.error || event?.outcome?.persistence?.error,
+                    isActiveTopic,
+                    selectedItem: selected,
+                });
+            }
+            if (event.outcome?.persistence?.error && recovery.has(context, messageId)) return;
+            const relevant = isActiveTopic;
             if (!relevant) return;
             const error = event.outcome?.transport?.error?.message
                 || event.outcome?.transport?.error
@@ -204,7 +253,10 @@ export function createMainChatSurfaceAdapter({
         createConsumer: initialEvent => createMainChatStreamConsumer(initialEvent, {
             ...streamCapabilities,
             resolveProjection: messageId => streamRoutes.claim(messageId),
-            onStreamContextGrowth: value => streamServices.chatManager?.prepareStreamCompressionReady?.(value),
+            onStreamContextGrowth: value => {
+                streamServices.onLiveStreamPressure?.({ ...value, active: true });
+                return streamServices.chatManager?.prepareStreamCompressionReady?.(value);
+            },
             onToolReturnBoundary: value => streamServices.chatManager?.checkStreamContextBudget?.({
                 ...value,
                 cancelStream: (messageId, reason) => bridge.cancelOperation(messageId, reason),
@@ -239,7 +291,9 @@ export function createMainChatSurfaceAdapter({
             if (disposed) return Promise.resolve(false);
             return streamServices.streamProjection.startStreamingMessage(message, messageItem);
         },
-        cancelStream(messageId, reason) { return disposed ? Promise.resolve(null) : bridge.cancelOperation(messageId, reason); },
+        cancelStream(messageId, reason, pendingContext) {
+            return disposed ? Promise.resolve(null) : bridge.cancelOperation(messageId, reason, pendingContext);
+        },
         disposeStream(messageId, reason) { return disposed ? Promise.resolve(false) : bridge.disposeOperation(messageId, reason); },
         async dispose() {
             if (disposed) return;

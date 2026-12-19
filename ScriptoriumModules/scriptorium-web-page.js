@@ -56,9 +56,9 @@
         }),
         button('scriptorium-file-button icon', '忽略', icon('i-x'), () => { blocked.hidden = true; }));
     const reloadButton = button('scriptorium-file-button icon', '刷新预览', icon('i-reload'), () => loadFrame());
-    const zoomOut = button('scriptorium-file-button icon', '缩小', icon('i-minus'), () => setZoom(zoom - 10));
+    const zoomOut = button('scriptorium-file-button icon', '缩小', icon('i-minus'), () => setZoom(zoom - 5));
     const zoomValue = button('scriptorium-file-button', '恢复 100%', '100%', () => setZoom(100));
-    const zoomIn = button('scriptorium-file-button icon', '放大', icon('i-plus'), () => setZoom(zoom + 10));
+    const zoomIn = button('scriptorium-file-button icon', '放大', icon('i-plus'), () => setZoom(zoom + 5));
     head.append(label, viewSwitch, make('span', 'grow'), conflict, blocked, reloadButton, zoomOut, zoomValue, zoomIn);
 
     const panes = make('div', 'scriptorium-page-panes');
@@ -157,6 +157,7 @@
         refreshTimer = setTimeout(refreshNow, 250);
     };
     if (window.ResizeObserver) new ResizeObserver(refreshEditor).observe(sourceHost);
+    window.addEventListener('scriptorium:appearance-applied', () => { if (page) refreshEditor(); });
     setView(mode); // 恢复上次的显示方式（须在 refreshEditor 定义之后）
 
     // ---------- 预览 ----------
@@ -198,12 +199,29 @@
         frame.style.transform = scale === 1 ? '' : `scale(${scale})`;
     }
     function setZoom(value) {
-        zoom = Math.max(50, Math.min(200, Math.round(value / 10) * 10));
+        zoom = Math.max(50, Math.min(200, Math.round(value / 5) * 5));
         applyZoom();
     }
+    let pageWheelAccum = 0;
+    let pageWheelTimer = 0;
+    work.addEventListener('wheel', (event) => {
+        if (!(event.ctrlKey || event.metaKey) || !page) return;
+        event.preventDefault();
+        if (!event.deltaY) return;
+        pageWheelAccum += event.deltaY;
+        clearTimeout(pageWheelTimer);
+        pageWheelTimer = setTimeout(() => { pageWheelAccum = 0; }, 180);
+        if (Math.abs(pageWheelAccum) < 24) return;
+        const delta = pageWheelAccum < 0 ? 5 : -5;
+        pageWheelAccum = 0;
+        setZoom(zoom + delta);
+    }, { passive: false });
 
     // ---------- 打开、离开 ----------
     function leave() {
+        clearTimeout(pageWheelTimer);
+        pageWheelTimer = 0;
+        pageWheelAccum = 0;
         if (!page) return;
         page = null;
         document.body.classList.remove('scriptorium-page-mode');
@@ -332,6 +350,7 @@
     // 打开网页时，撤销、重做不作用到后面的文稿上（保存由 scriptorium-file-views.js 统一处理）。
     window.addEventListener('keydown', (event) => {
         if (!page || !(event.ctrlKey || event.metaKey) || event.altKey) return;
+        if (document.querySelector('.scriptorium-dlg-scrim:not([hidden])')) return;
         if (['z', 'y'].includes(event.key.toLowerCase()) && !sourceHost.contains(event.target)) {
             event.preventDefault();
             event.stopImmediatePropagation();

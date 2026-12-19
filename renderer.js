@@ -19,6 +19,7 @@ import { createMainChatSettingsPresentationOwner } from './modules/renderer/main
 import { createMainChatAttachmentOwner } from './modules/renderer/mainChatAttachmentOwner.js';
 import { createMainChatDraftOwner } from './modules/renderer/mainChatDraftOwner.js';
 import { mountInputOptimization } from './modules/renderer/inputOptimization.js';
+import { mountComposerContextPressure } from './modules/renderer/composerContextPressure.js';
 import { createMainChatSendOwner } from './modules/renderer/mainChatSendOwner.js';
 import { createTopicAdmissionQueueView } from './modules/renderer/topicAdmissionQueueView.js';
 import { prepareTopicAdmissionSingleChat } from './modules/chat/topicAdmissionSingleChat.js';
@@ -71,6 +72,7 @@ const mainChatSettingsOwner = createMainChatSettingsOwner({ initial: {
     enableRegenerateConfirmation: true, // 重新回复确认机制开关
     flowlockContinueDelay: 5, // 心流锁续写延迟（秒）
     enableThoughtChainInjection: false, // 元思考注入上下文开关
+    enableDesktopTaskNotification: false, // 后台完成单聊回复时发送系统桌面通知
     fileKey: '',
     enableWideChatLayout: false,
     chatHeaderStyle: 'classic',
@@ -103,7 +105,7 @@ const mainChatSettingsOwner = createMainChatSettingsOwner({ initial: {
         providerUrl: 'https://www.dmxapi.cn/v1',
         providerKey: ''
     }
-} });
+}, publish: () => composerContextPressureController?.refresh?.() });
 const initialSelectedItem = {
     id: null, // Can be agentId or groupId
     type: null, // 'agent' or 'group'
@@ -113,7 +115,10 @@ const initialSelectedItem = {
 };
 const mainChatStateAuthority = createMainChatStateAuthority(
     { selectedItem: initialSelectedItem, topicId: null, history: [] },
-    { onHistoryChange: bumpConversationHistory }
+    {
+        onHistoryChange: bumpConversationHistory,
+        onSelectionChange: () => composerContextPressureController?.refresh?.(),
+    }
 );
 const currentSelectedItemRef = mainChatStateAuthority.selectedItemRef;
 const currentTopicIdRef = mainChatStateAuthority.topicIdRef;
@@ -192,7 +197,11 @@ import { createChatRepository } from './modules/chat/chatRepository.js';
 import { createMainChatComposition } from './modules/renderer/mainChatComposition.js';
 import { createMainChatDomBindings } from './modules/renderer/mainChatDomBindings.js';
 import { createMainChatStateAuthority } from './modules/chat/mainChatStateAuthority.js';
-import { bumpConversationHistory } from './modules/ui-system/sources/conversation-current.js';
+import {
+    bumpConversationHistory,
+    followConversationSelection,
+    watchConversationCurrent,
+} from './modules/ui-system/sources/conversation-current.js';
 import { createNonStreamingEventConsumer } from './modules/renderer/nonStreamingEventConsumer.js';
 import { createChatPresentationState } from './modules/chat/chatPresentationState.js';
 
@@ -227,6 +236,7 @@ const ownedRendererSubscriptions = new Set();
 const mainChatDomListenerOwner = createDomListenerOwner();
 const topicListDomListenerOwner = createDomListenerOwner();
 let inputOptimizationController = null;
+let composerContextPressureController = null;
 const mainChatAttachmentOwner = createMainChatAttachmentOwner({
     renderPreview: (files, removeAttachmentAt) => {
         uiHelperFunctions.updateAttachmentPreview(files, attachmentPreviewArea, removeAttachmentAt, {
@@ -276,6 +286,7 @@ const mainChatAttachmentOwner = createMainChatAttachmentOwner({
         });
         mainChatDraftOwner?.onAttachmentsChanged?.();
         mainChatSendOwner?.update?.();
+        composerContextPressureController?.refresh?.();
     },
 });
 const mainChatDraftOwner = createMainChatDraftOwner({
@@ -285,7 +296,10 @@ const mainChatDraftOwner = createMainChatDraftOwner({
     topicIdRef: currentTopicIdRef,
     autoResize: () => uiHelperFunctions?.autoResizeTextarea?.(messageInput),
     notifySendStateChanged: () => mainChatSendOwner?.update?.(),
-    syncInputOptimization: () => inputOptimizationController?.sync?.(),
+    syncInputOptimization: () => {
+        inputOptimizationController?.sync?.();
+        composerContextPressureController?.refresh?.();
+    },
     chatAPI,
 });
 
@@ -431,6 +445,11 @@ const mainChatSendOwner = createMainChatSendOwner({
     notify: (message, type) => uiHelperFunctions?.showToastNotification?.(message, type),
     isGroupQueueActive: (groupId, topicId) => activeGroupQueueScopes.has(toGroupQueueScopeKey(groupId, topicId)),
     clearGroupQueueActive: (groupId, topicId) => activeGroupQueueScopes.delete(toGroupQueueScopeKey(groupId, topicId)),
+    // 发出后多久内按停止算“发错了”，连同提问一起撤回、放回输入框
+    getRetractWindowMs: () => {
+        const seconds = Number(mainChatSettingsOwner.get()?.stopRetractSeconds);
+        return Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : 3000;
+    },
 });
 const mainChatSettingsPresentationOwner = createMainChatSettingsPresentationOwner({
     documentRef: document,
@@ -929,7 +948,7 @@ mainChatSettingsPresentationOwner.configureStartup({
             summarizeTopicFromMessages: (messages, agentName) => {
                 if (typeof window.summarizeTopicFromMessages === 'function') return window.summarizeTopicFromMessages(messages, agentName);
                 console.error('[MessageRenderer] summarizeTopicFromMessages function not found on window scope.');
-                return `关于 "${messages.find(m => m.role === 'user')?.content.substring(0, 15) || '...'}" (备用)`;
+                return null;
             },
             handleCreateBranch: selectedMessage => chatManager?.handleCreateBranch(selectedMessage),
             handleBranchWhisper: (method, selectedMessage) => {
@@ -956,7 +975,11 @@ mainChatSettingsPresentationOwner.configureStartup({
             chatWindow: window,
             interrupt: mainChatSendOwner.interrupt,
             dispatchTerminal: detail => window.dispatchEvent(new CustomEvent('vcp-chat-stream-terminal', { detail })),
-            notifySendStateChanged: mainChatSendOwner.update,
+            notifySendStateChanged: (...args) => {
+                mainChatSendOwner.update(...args);
+                composerContextPressureController?.refresh?.();
+            },
+            onLiveStreamPressure: payload => composerContextPressureController?.setLiveStream?.(payload),
 
             showForwardModal,
             provideCapabilities: window.VCPNextShellController?.provideChatCapabilities,
@@ -1053,6 +1076,25 @@ mainChatSettingsPresentationOwner.configureStartup({
     inputOptimizationController = inputOptimization;
     ownedRendererSubscriptions.add(inputOptimization);
 
+    composerContextPressureController = mountComposerContextPressure({
+        button: document.getElementById('contextPressureBtn'),
+        composerCard: chatInputCard,
+        input: messageInput,
+        getSelectedItem: currentSelectedItemRef.get,
+        getTopicId: currentTopicIdRef.get,
+        getHistory: mainHistoryRef.get,
+        getSettings: getGlobalSettings,
+        getAttachments: mainChatAttachmentOwner.get,
+        isCompactionBusy: () => chatManager?.isContextCompacting?.() === true,
+        getCompactionBlockReason: () => chatManager?.getContextCompactionBlockReason?.(),
+        onCompact: () => chatManager?.compactContext?.(),
+        watchConversationCurrent,
+        followConversationSelection: callback => followConversationSelection(chatManager, callback),
+        onExternalSettingsUpdated: chatAPI.onSettingsExternalUpdated,
+        notify: (message, type) => uiHelperFunctions.showToastNotification(message, type),
+    });
+    ownedRendererSubscriptions.add(composerContextPressureController);
+
     // 「显示提问导航条」设置：关掉时整个卸载（不留观察器），设置加载或保存后按新值挂上或卸下
     let conversationTurnNavigator = null;
     const syncConversationTurnNavigator = () => {
@@ -1070,6 +1112,17 @@ mainChatSettingsPresentationOwner.configureStartup({
             readOutline: (...args) => chatAPI.getTopicOutline(...args),
             releaseFollow: () => uiHelperFunctions.releaseChatScrollFollow?.(),
             onJumpUnavailable: () => uiHelperFunctions.showToastNotification('目标楼层尚未就绪或已变更，请稍后重试。', 'info'),
+            onJump: ({ id, assistantIds }) => {
+                const selected = currentSelectedItemRef.get();
+                if (selected?.type !== 'agent') return;
+                const topicId = currentTopicIdRef.get();
+                const conversationKey = selected.id && topicId ? `${selected.id}__${topicId}` : '';
+                window.VCPContributions?.commands?.execute?.('sidepane.sync-trajectory-turn', {
+                    userMessageId: id,
+                    assistantIds,
+                    conversationKey,
+                });
+            },
         });
         conversationTurnNavigator.mount();
     };
@@ -1309,6 +1362,11 @@ mainChatSettingsPresentationOwner.configureStartup({
         acceptStreamEvent: eventData => {
             // 侧栏说话状态必须先于当前会话路由更新，后台 Agent/群聊也能保持可见。
             window.itemListManager?.consumeStreamActivityEvent?.(eventData);
+            try {
+                composerContextPressureController?.acceptPressureEvent(eventData);
+            } catch (error) {
+                console.warn('[ContextPressure] 更新读数失败', error);
+            }
             return mainChatAdapter?.acceptStreamEvent(eventData) === true;
         },
         consumeNonStreamingEvent: eventData => nonStreamingEventConsumer?.consume(eventData),
@@ -1404,7 +1462,10 @@ mainChatSettingsPresentationOwner.configureStartup({
                 updateAttachmentPreview: mainChatAttachmentOwner.syncPreview,
                 // This is no longer needed as chatManager will call messageRenderer's summarizer
             },
-            notifySendStateChanged: mainChatSendOwner.update
+            notifySendStateChanged: (...args) => {
+                mainChatSendOwner.update(...args);
+                composerContextPressureController?.refresh?.();
+            }
         });
         messageRenderer.setContextMenuDependencies({
             compactContext: options => chatManager.compactContext(options),

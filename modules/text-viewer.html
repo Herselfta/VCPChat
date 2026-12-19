@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-ui-mode="next">
+<html lang="zh-CN" data-ui-mode="next" data-vcp-text-viewer>
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -17,26 +17,12 @@
     <script src="../vendor/pixi.min.js"></script>
     <script src="../vendor/pixi-unsafe-eval.min.js"></script>
     <style>
-        /* Define CSS variables for dark theme (default) */
-        :root {
+        /* Put derived viewer variables on body so body.light-theme overrides resolve dynamically */
+        body {
             --viewer-bg-color: var(--primary-bg);
             --viewer-primary-text: var(--primary-text);
             --viewer-message-bg-assistant: var(--tertiary-bg); /* 聊天区背景 */
             --viewer-code-bg: var(--secondary-bg); /* 侧边栏/面板背景 */
-            --viewer-code-text: var(--primary-text);
-            --viewer-inline-code-text: var(--highlight-text);
-            --viewer-button-text: var(--primary-text);
-            --viewer-code-bg-hover: var(--accent-bg);
-            --viewer-button-active-bg: var(--accent-bg);
-            --viewer-top-light-effect-bg: var(--shimmer-color-transparent); /* 使用主题中的透明闪烁色 */
-        }
-
-        /* Define CSS variables for light theme */
-        body.light-theme {
-            --viewer-bg-color: var(--primary-bg);
-            --viewer-primary-text: var(--primary-text);
-            --viewer-message-bg-assistant: var(--tertiary-bg);
-            --viewer-code-bg: var(--secondary-bg);
             --viewer-code-text: var(--primary-text);
             --viewer-inline-code-text: var(--highlight-text);
             --viewer-button-text: var(--primary-text);
@@ -334,16 +320,14 @@
                     align-items: center;
                     justify-content: center;
                     padding: 2px 18px; /* Adjusted padding for better width consistency */
-                    background-color: rgba(255, 255, 255, 0.05); /* Frosted glass background */
-                    backdrop-filter: blur(10px);
-                    -webkit-backdrop-filter: blur(10px);
+                    background-color: var(--viewer-code-bg);
                     color: var(--viewer-button-text);
-                    border: 1px solid rgba(255, 255, 255, 0.1);
+                    border: 1px solid color-mix(in srgb, var(--viewer-primary-text) 14%, transparent);
                     border-radius: 6px;
                     cursor: pointer;
-                    transition: background-color 0.3s;
+                    transition: background-color 0.3s, border-color 0.3s;
                     font-size: 14px;
-                    box-shadow: 0 2px 5px rgba(0,0,0,0.2);
+                    box-shadow: 0 2px 6px color-mix(in srgb, var(--viewer-primary-text) 10%, transparent);
                     min-width: 130px; /* Ensure a minimum width for consistency */
                     text-align: center;
                 }
@@ -470,15 +454,13 @@
                     gap: 8px;
                     color: var(--viewer-button-text);
                     padding: 8px 12px; /* Reduced horizontal padding to compensate for width */
-                    background-color: rgba(255, 255, 255, 0.05); /* Frosted glass background */
-                    backdrop-filter: blur(10px);
-                    -webkit-backdrop-filter: blur(10px);
-                    border: 1px solid rgba(255, 255, 255, 0.1);
+                    background-color: var(--viewer-code-bg);
+                    border: 1px solid color-mix(in srgb, var(--viewer-primary-text) 14%, transparent);
                     border-radius: 6px;
                     cursor: pointer;
-                    transition: background-color 0.3s;
+                    transition: background-color 0.3s, border-color 0.3s;
                     font-size: 14px;
-                    box-shadow: 0 2px 5px rgba(0,0,0,0.2);
+                    box-shadow: 0 2px 6px color-mix(in srgb, var(--viewer-primary-text) 10%, transparent);
                     min-width: 130px;
                 }
         .sandbox-toggle-container:hover {
@@ -670,6 +652,25 @@
        #close-viewer-btn:hover {
            background-color: #e81123;
            color: white;
+       }
+
+       /* --- Embedded mode (inside Scriptorium) --- */
+       html.embedded-mode body {
+           padding: 18px 24px 56px 24px;
+       }
+       html.embedded-mode .viewer-message-shell {
+           margin-top: 0;
+           font-size: inherit;
+           zoom: var(--scriptorium-embedded-zoom, 1);
+       }
+       html.embedded-mode #custom-title-bar,
+       html.embedded-mode .global-actions-container,
+       html.embedded-mode #contextMenuCut,
+       html.embedded-mode #contextMenuDelete,
+       html.embedded-mode #contextMenuEditAll,
+       html.embedded-mode #contextMenuShareScreenshot,
+       html.embedded-mode #contextMenuShareNote {
+           display: none !important;
        }
     </style>
 </head>

@@ -20,12 +20,12 @@ body {
     --scriptorium-file-mark: #f2c84b;
     --scriptorium-file-danger: var(--danger-color);
     --scriptorium-file-font: var(--scriptorium-ui);
-    --scriptorium-file-mono: "Cascadia Mono", Consolas, "Sarasa Mono SC", monospace;
-    --scriptorium-file-fs-mini: 9px;
-    --scriptorium-file-fs-meta: 10px;
-    --scriptorium-file-fs-ui: 11px;
-    --scriptorium-file-fs-small: 12px;
-    --scriptorium-file-fs-body: 15px;
+    --scriptorium-file-mono: var(--scriptorium-mono, "Cascadia Mono", Consolas, "Sarasa Mono SC", monospace);
+    --scriptorium-file-fs-mini: max(var(--scriptorium-fs-micro), calc(var(--scriptorium-fs-popup) - 3px));
+    --scriptorium-file-fs-meta: max(var(--scriptorium-fs-micro), calc(var(--scriptorium-fs-toolbar) - 1px));
+    --scriptorium-file-fs-ui: var(--scriptorium-fs-toolbar);
+    --scriptorium-file-fs-small: var(--scriptorium-fs-popup);
+    --scriptorium-file-fs-body: calc(var(--scriptorium-fs-reading) + 1px);
     --scriptorium-file-fade: 24px;
 }
 
@@ -39,19 +39,24 @@ body.scriptorium-file-view-open :is(#find-btn, #focus-mode-btn, .resource-collec
     opacity: .38;
     pointer-events: none;
 }
+body.scriptorium-file-view-open.scriptorium-text-mode #find-btn {
+    opacity: 1;
+    pointer-events: auto;
+}
 /* 状态栏中原来文档的字数、模式和缩放与视图无关，视图打开时不显示。 */
 body.scriptorium-file-view-open .document-statusbar :is(.status-group:first-child, .zoom-group > :not(#security-review-toggle)) { visibility: hidden; }
 /* “篇章”面板：原来的标题树、段落索引让开；PDF 显示页面缩略图或书签，表格显示工作表，其他类型显示一句说明。 */
 .outline-panel > :is(.scriptorium-pdf-thumbs, .scriptorium-pdf-marks, .scriptorium-table-sheets, .scriptorium-left-empty) { display: none; }
-body.scriptorium-file-view-open .outline-panel > :is(.outline-tabs, .outline-body, .outline-empty, .slide-navigator-header, .slide-navigator) { display: none !important; }
-body.scriptorium-file-view-open .outline-panel { grid-template-rows: auto minmax(0, 1fr); }
+body.scriptorium-file-view-open .outline-panel:not([data-sidebar-tab="library"]) > :is(.outline-tabs, .outline-body, .outline-empty, .slide-navigator-header, .slide-navigator) { display: none !important; }
+body.scriptorium-file-view-open .outline-panel { grid-template-rows: auto auto minmax(0, 1fr); }
 /* 从首页打开文件时同样显示“篇章”面板（与打开文稿时一致），首页的文库让开；原有规则用了 !important，这里同样需要。 */
-body.home-state.scriptorium-file-view-open .outline-panel > .document-library { display: none !important; }
-body.home-state.scriptorium-file-view-open .outline-panel > .outline-header { display: flex !important; }
-body.scriptorium-file-view-open:not(.scriptorium-pdf-mode, .scriptorium-table-mode) .outline-panel > .scriptorium-left-empty { display: block !important; }
-body.scriptorium-pdf-mode:not([data-scriptorium-pdf-left="marks"]) .outline-panel > .scriptorium-pdf-thumbs { display: grid !important; }
-body.scriptorium-pdf-mode[data-scriptorium-pdf-left="marks"] .outline-panel > .scriptorium-pdf-marks { display: grid !important; }
-body.scriptorium-table-mode .outline-panel > .scriptorium-table-sheets { display: grid !important; }
+body.home-state.scriptorium-file-view-open .outline-panel > .sidebar-tab-bar { display: block !important; }
+body.home-state.scriptorium-file-view-open .outline-panel:not([data-sidebar-tab="library"]) > .document-library { display: none !important; }
+body.home-state.scriptorium-file-view-open .outline-panel:not([data-sidebar-tab="library"]) > .outline-header { display: flex !important; }
+body.scriptorium-file-view-open:not(.scriptorium-pdf-mode, .scriptorium-table-mode) .outline-panel:not([data-sidebar-tab="library"]) > .scriptorium-left-empty { display: block !important; }
+body.scriptorium-pdf-mode:not([data-scriptorium-pdf-left="marks"]) .outline-panel:not([data-sidebar-tab="library"]) > .scriptorium-pdf-thumbs { display: grid !important; }
+body.scriptorium-pdf-mode[data-scriptorium-pdf-left="marks"] .outline-panel:not([data-sidebar-tab="library"]) > .scriptorium-pdf-marks { display: grid !important; }
+body.scriptorium-table-mode .outline-panel:not([data-sidebar-tab="library"]) > .scriptorium-table-sheets { display: grid !important; }
 .scriptorium-left-empty { margin: 0; padding: 14px 18px; border-top: 1px solid var(--scriptorium-hairline); }
 .scriptorium-left-tools { display: inline-flex; align-items: center; gap: 2px; margin: 0 0 0 auto; padding-left: 8px; }
 .scriptorium-left-tools:empty { display: none; }
@@ -125,21 +130,21 @@ body.focus-mode :is(.scriptorium-text-work, .scriptorium-image-work, .scriptoriu
     justify-content: center;
     gap: 5px;
     flex: 0 0 auto;
-    height: 30px;
-    padding: 0 10px;
+    min-height: 30px;
+    padding: 4px 10px;
     border: 1px solid transparent;
     border-radius: 7px;
     color: var(--secondary-text);
     background: transparent;
-    font: 650 var(--scriptorium-file-fs-ui)/1 var(--scriptorium-file-font);
+    font: 650 var(--scriptorium-file-fs-ui)/1.2 var(--scriptorium-file-font);
     white-space: nowrap;
     cursor: pointer;
     transition: color .15s ease, background .15s ease, border-color .15s ease;
 }
 .scriptorium-file-button { border-color: var(--scriptorium-file-line); }
-.scriptorium-tb-drop { padding: 0 8px; }
+.scriptorium-tb-drop { padding: 4px 8px; }
 .scriptorium-file-button.icon,
-.scriptorium-tb { width: 30px; padding: 0; }
+.scriptorium-tb { min-width: 30px; padding: 4px 6px; }
 .scriptorium-file-button svg,
 .scriptorium-tb svg { width: 16px; height: 16px; }
 .scriptorium-tb-drop svg { width: 13px; height: 13px; }
@@ -155,6 +160,13 @@ body.focus-mode :is(.scriptorium-text-work, .scriptorium-image-work, .scriptoriu
 }
 .scriptorium-file-button.primary { border-color: var(--button-bg); color: var(--text-on-accent); background: var(--button-bg); }
 .scriptorium-file-button.primary:hover:not(:disabled) { border-color: var(--button-hover-bg); color: var(--text-on-accent); background: var(--button-hover-bg); }
+.scriptorium-file-button.danger {
+    color: var(--danger-color, #ef4444);
+    border-color: color-mix(in srgb, var(--danger-color, #ef4444) 44%, var(--scriptorium-hairline));
+}
+.scriptorium-file-button.danger:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--danger-color, #ef4444) 14%, transparent);
+}
 :is(.scriptorium-file-button, .scriptorium-tb, .scriptorium-tb-drop):disabled { opacity: .32; cursor: default; }
 :is(.scriptorium-file-button, .scriptorium-tb, .scriptorium-tb-drop)[hidden] { display: none; }
 .scriptorium-tb-sep { flex: none; width: 1px; height: 20px; margin: 0 3px; background: linear-gradient(transparent, var(--scriptorium-hairline), transparent); }
@@ -176,17 +188,17 @@ body.focus-mode :is(.scriptorium-text-work, .scriptorium-image-work, .scriptoriu
     align-items: center;
     justify-content: center;
     gap: 4px;
-    height: 26px;
-    padding: 0 10px;
+    min-height: 26px;
+    padding: 3px 10px;
     border: 0;
     border-radius: 7px;
     color: var(--secondary-text);
     background: transparent;
-    font: 700 var(--scriptorium-file-fs-meta)/1 var(--scriptorium-file-font);
+    font: 700 var(--scriptorium-file-fs-meta)/1.2 var(--scriptorium-file-font);
     white-space: nowrap;
     cursor: pointer;
 }
-.scriptorium-seg.sm > button { height: 22px; padding: 0 8px; }
+.scriptorium-seg.sm > button { min-height: 22px; padding: 2px 8px; }
 .scriptorium-seg.full { display: flex; }
 .scriptorium-seg.full > button { flex: 1; }
 .scriptorium-seg > button:hover,
@@ -222,7 +234,7 @@ body.focus-mode :is(.scriptorium-text-work, .scriptorium-image-work, .scriptoriu
     display: grid;
     align-items: center;
     min-height: 30px;
-    padding: 0 10px;
+    padding: 3px 10px;
     border: 0;
     border-radius: 7px;
     color: var(--secondary-text);
@@ -252,8 +264,8 @@ body.focus-mode :is(.scriptorium-text-work, .scriptorium-image-work, .scriptoriu
     font-size: var(--scriptorium-file-fs-meta);
 }
 .scriptorium-file-conflict[hidden] { display: none; }
-.scriptorium-file-conflict .scriptorium-file-button { height: 24px; padding: 0 8px; }
-.scriptorium-file-conflict .scriptorium-file-button.icon { width: 24px; padding: 0; }
+.scriptorium-file-conflict .scriptorium-file-button { min-height: 24px; padding: 2px 8px; }
+.scriptorium-file-conflict .scriptorium-file-button.icon { min-width: 24px; padding: 0; }
 
 /* 菜单：与 .find-panel 同样的玻璃底 */
 .scriptorium-menu {
@@ -270,8 +282,6 @@ body.focus-mode :is(.scriptorium-text-work, .scriptorium-image-work, .scriptoriu
     color: var(--primary-text);
     background: linear-gradient(145deg, var(--scriptorium-accent-soft), transparent 48%), var(--scriptorium-glass-solid);
     box-shadow: 0 18px 52px rgba(0, 0, 0, .38);
-    backdrop-filter: blur(22px) saturate(145%);
-    -webkit-backdrop-filter: blur(22px) saturate(145%);
 }
 .scriptorium-menu[hidden] { display: none; }
 .scriptorium-menu > button {
@@ -291,11 +301,16 @@ body.focus-mode :is(.scriptorium-text-work, .scriptorium-image-work, .scriptoriu
 .scriptorium-menu > button > span:first-child { flex: 1; }
 .scriptorium-menu > button:hover:not(:disabled),
 .scriptorium-menu > button:focus-visible { outline: 0; color: var(--highlight-text); background: var(--scriptorium-accent-soft); }
+.scriptorium-menu > button.danger:hover:not(:disabled),
+.scriptorium-menu > button.danger:focus-visible {
+    color: var(--danger-color, #ef4444);
+    background: color-mix(in srgb, var(--danger-color, #ef4444) 14%, transparent);
+}
 .scriptorium-menu > button:disabled { opacity: .38; cursor: default; }
 .scriptorium-menu > button[aria-checked="true"]::after { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--highlight-text); }
 .scriptorium-menu .k, .scriptorium-menu .hint { color: var(--scriptorium-file-text-3); font-size: var(--scriptorium-file-fs-meta); }
 .scriptorium-menu hr { width: 100%; height: 1px; margin: 4px 0; border: 0; background: var(--scriptorium-hairline); }
-.scriptorium-menu .grp { padding: 8px 10px 4px; color: var(--highlight-text); font-size: 8px; font-weight: 800; letter-spacing: .2em; }
+.scriptorium-menu .grp { padding: 8px 10px 4px; color: var(--highlight-text); font-size: var(--scriptorium-file-fs-mini); font-weight: 800; letter-spacing: .2em; }
 .scriptorium-menu .empty { padding: 8px 10px; color: var(--scriptorium-file-text-3); font-size: var(--scriptorium-file-fs-meta); }
 
 /* 对话框：与原有的 .dialog-backdrop、.checkpoint-dialog 一致 */
@@ -305,9 +320,9 @@ body.focus-mode :is(.scriptorium-text-work, .scriptorium-image-work, .scriptoriu
     z-index: 1000;
     display: grid;
     place-items: center;
-    background: color-mix(in srgb, var(--primary-bg) 68%, transparent);
-    backdrop-filter: blur(18px);
-    -webkit-backdrop-filter: blur(18px);
+    background: var(--scriptorium-scrim-tint);
+    backdrop-filter: var(--scriptorium-scrim-blur);
+    -webkit-backdrop-filter: var(--scriptorium-scrim-blur);
 }
 .scriptorium-dlg-scrim[hidden] { display: none; }
 .scriptorium-dlg {
@@ -324,13 +339,13 @@ body.focus-mode :is(.scriptorium-text-work, .scriptorium-image-work, .scriptoriu
     background: linear-gradient(145deg, var(--scriptorium-accent-soft), transparent 42%), var(--scriptorium-glass-solid);
     box-shadow: var(--scriptorium-shadow);
 }
-.scriptorium-dlg h4 { display: flex; align-items: baseline; gap: 10px; margin: 0; font-family: var(--scriptorium-serif); font-size: 22px; font-weight: 500; }
-.scriptorium-eyebrow { color: var(--highlight-text); font-family: var(--scriptorium-file-font); font-size: 8px; font-weight: 800; letter-spacing: .22em; text-transform: uppercase; }
+.scriptorium-dlg h4 { display: flex; align-items: baseline; gap: 10px; margin: 0; font-family: var(--scriptorium-serif); font-size: var(--scriptorium-fs-heading); font-weight: 500; }
+.scriptorium-eyebrow { color: var(--highlight-text); font-family: var(--scriptorium-file-font); font-size: var(--scriptorium-file-fs-mini); font-weight: 800; letter-spacing: .22em; text-transform: uppercase; }
 .scriptorium-dlg .acts { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
-.scriptorium-dlg .acts .scriptorium-file-button { min-width: 80px; height: 36px; border-radius: 8px; }
+.scriptorium-dlg .acts .scriptorium-file-button { min-width: 80px; min-height: 36px; border-radius: 8px; }
 .scriptorium-field { display: grid; gap: 6px; }
 .scriptorium-field .lab { color: var(--secondary-text); font-size: var(--scriptorium-file-fs-meta); }
-.scriptorium-field input { box-sizing: border-box; width: 100%; height: 38px; padding: 0 12px; border: 1px solid var(--scriptorium-hairline); border-radius: 8px; outline: 0; color: var(--primary-text); background: var(--input-bg); font: var(--scriptorium-file-fs-small) var(--scriptorium-file-font); }
+.scriptorium-field input { box-sizing: border-box; width: 100%; min-height: 38px; padding: 4px 12px; border: 1px solid var(--scriptorium-hairline); border-radius: 8px; outline: 0; color: var(--primary-text); background: var(--input-bg); font: var(--scriptorium-file-fs-small) var(--scriptorium-file-font); }
 .scriptorium-field input:focus { border-color: var(--highlight-text); box-shadow: 0 0 0 3px var(--scriptorium-accent-soft); }
 
 /* 拖放打开时的提示（preloads/docx.js） */
@@ -344,7 +359,7 @@ body.focus-mode :is(.scriptorium-text-work, .scriptorium-image-work, .scriptoriu
     border-radius: 16px;
     color: var(--highlight-text);
     background: color-mix(in srgb, var(--primary-bg) 60%, transparent);
-    font-size: 14px;
+    font-size: var(--scriptorium-fs-reading);
     font-weight: 650;
     pointer-events: none;
 }
@@ -402,6 +417,80 @@ body.focus-mode :is(.scriptorium-text-work, .scriptorium-image-work, .scriptoriu
 .scriptorium-text-source .CodeMirror { position: absolute; inset: 0; height: auto; }
 .scriptorium-text-note { color: var(--scriptorium-file-text-3); font-size: var(--scriptorium-file-fs-meta); white-space: nowrap; }
 .scriptorium-text-note[hidden] { display: none; }
+.scriptorium-text-stage {
+    position: relative;
+    display: grid;
+    grid-template-rows: minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr);
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+}
+.scriptorium-text-stage > .scriptorium-text-source {
+    min-width: 0;
+    min-height: 0;
+}
+.scriptorium-text-stage > .scriptorium-text-source[hidden] { display: none; }
+.scriptorium-text-bubble-frame {
+    width: 100%;
+    height: 100%;
+    border: 0;
+    background: transparent;
+}
+.scriptorium-text-bubble-frame[hidden] { display: none; }
+.scriptorium-text-findbar {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 14px;
+    border-bottom: 1px solid var(--scriptorium-hairline);
+    background: color-mix(in srgb, var(--scriptorium-glass-solid) 86%, transparent);
+}
+.scriptorium-text-findbar[hidden] { display: none; }
+.scriptorium-text-findbar input {
+    flex: 1 1 200px;
+    max-width: 340px;
+    min-height: 28px;
+    padding: 0 10px;
+    border: 1px solid var(--scriptorium-hairline);
+    border-radius: 7px;
+    color: var(--primary-text);
+    background: color-mix(in srgb, var(--input-bg, transparent) 72%, transparent);
+    font: var(--scriptorium-file-fs-ui) var(--scriptorium-file-font);
+    outline: 0;
+}
+.scriptorium-text-findbar input:focus { border-color: var(--scriptorium-accent-mid); }
+.scriptorium-text-find-count {
+    min-width: 44px;
+    color: var(--scriptorium-file-text-3);
+    font-size: var(--scriptorium-file-fs-meta);
+    font-variant-numeric: tabular-nums;
+    text-align: center;
+    white-space: nowrap;
+}
+.scriptorium-text-find-count[hidden] { display: none; }
+.scriptorium-text-font-btn {
+    min-width: 44px;
+    font-variant-numeric: tabular-nums;
+}
+.scriptorium-text-font-btn[data-overridden="true"] {
+    border-color: var(--scriptorium-accent-mid);
+    color: var(--highlight-text);
+}
+.scriptorium-text-source .CodeMirror .scriptorium-text-find-match {
+    background: color-mix(in srgb, var(--scriptorium-file-mark) 34%, transparent);
+    border-radius: 2px;
+}
+.scriptorium-text-source .CodeMirror .scriptorium-text-find-current {
+    background: color-mix(in srgb, var(--scriptorium-file-accent) 46%, var(--scriptorium-file-mark) 42%);
+    outline: 1px solid var(--scriptorium-file-accent);
+}
+.scriptorium-file-button.active {
+    border-color: var(--scriptorium-accent-mid);
+    color: var(--highlight-text);
+    background: var(--scriptorium-accent-soft);
+}
 
 /* ---------- 图片 ---------- */
 .scriptorium-image-place { min-width: 44px; color: var(--scriptorium-file-text-3); font-size: var(--scriptorium-file-fs-meta); font-variant-numeric: tabular-nums; text-align: center; }
@@ -417,11 +506,11 @@ body.focus-mode :is(.scriptorium-text-work, .scriptorium-image-work, .scriptoriu
 .scriptorium-board-html-layer { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
 .scriptorium-board-html-node { position: absolute; left: 0; top: 0; transform-origin: 0 0; pointer-events: none; }
 .scriptorium-board-html-node iframe { display: block; width: 100%; height: 100%; border: 0; border-radius: 6px; background: transparent; }
-.scriptorium-board-html-tools { position: absolute; right: 6px; top: 6px; display: flex; gap: 4px; padding: 4px; border-radius: 8px; background: rgba(30, 35, 42, .72); backdrop-filter: blur(10px); visibility: hidden; pointer-events: none; }
+.scriptorium-board-html-tools { position: absolute; right: 6px; top: 6px; display: flex; gap: 4px; padding: 4px; border: 1px solid var(--scriptorium-hairline); border-radius: 8px; background: var(--scriptorium-glass-solid); visibility: hidden; pointer-events: none; }
 .scriptorium-board-html-node.tools-visible .scriptorium-board-html-tools { visibility: visible; pointer-events: auto; }
 .scriptorium-board-html-tools button { padding: 3px 8px; border: 1px solid var(--border-color); border-radius: 5px; color: var(--primary-text); background: var(--scriptorium-glass-solid); cursor: pointer; }
 .scriptorium-board-source-dialog { width: min(900px, calc(100vw - 40px)); }
-.scriptorium-board-source-dialog textarea { width: 100%; height: min(55vh, 520px); box-sizing: border-box; resize: vertical; color: var(--primary-text); background: var(--input-bg); font: 13px/1.6 Consolas, monospace; }
+.scriptorium-board-source-dialog textarea { width: 100%; height: min(55vh, 520px); box-sizing: border-box; resize: vertical; color: var(--primary-text); background: var(--input-bg); font-family: var(--scriptorium-file-mono); font-size: var(--scriptorium-fs-code); line-height: 1.6; }
 .scriptorium-board-lineage { position: absolute; right: 12px; top: 56px; bottom: 12px; z-index: 5; width: min(380px, 85%); padding: 12px; overflow: auto; border: 1px solid var(--border-color); border-radius: 10px; background: var(--scriptorium-glass-solid); }
 .scriptorium-board-lineage[hidden] { display: none; }
 .scriptorium-board-lineage-row { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 0; border-bottom: 1px solid var(--border-color); }
@@ -434,6 +523,6 @@ body.scriptorium-board-mode .scriptorium-board-work { inset: 0; border: 0; borde
 body.scriptorium-board-mode .writing-chamber { grid-column: 1 / -1; grid-row: 1; min-width: 0; }
 body.scriptorium-board-mode .scriptorium-stage > .panel-resizer { display: none !important; }
 /* 隐藏工具栏不能只隐藏元素：保留四轨契约并显式定位，避免主区域落入旧工具栏轨道。 */
-body.scriptorium-board-mode { grid-template-rows: var(--scriptorium-titlebar-height) 0 minmax(0, 1fr) var(--scriptorium-status-height); }
+body.scriptorium-board-mode { grid-template-rows: minmax(var(--scriptorium-titlebar-height), auto) 0 minmax(0, 1fr) minmax(var(--scriptorium-status-height), auto); }
 body.scriptorium-board-mode > .scriptorium-stage { grid-row: 3; grid-column: 1; }
 body.scriptorium-board-mode > .document-statusbar { grid-row: 4; grid-column: 1; }

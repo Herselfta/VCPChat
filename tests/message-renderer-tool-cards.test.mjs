@@ -972,7 +972,8 @@ test('cold content is destroyed and restored with fresh tool leases on the same 
         const oldId = content.querySelector('[data-vcp-lazy-tool-id]').dataset.vcpLazyToolId;
         content.querySelector('.vcp-tool-row-toggle').click();
         scroll.dispatchEvent(new fixture.dom.window.Event('scroll'));
-        await new Promise(resolve => setTimeout(resolve, 60));
+        // Unknown-height shells are measured only after scrolling has been idle for about 100ms.
+        await new Promise(resolve => setTimeout(resolve, 150));
         assert.equal(item.dataset.vcpDomEvicted, 'true');
         assert.equal(content.childNodes.length, 0);
         assert.equal(fixture.renderer.getLazyToolStats().entries, 0);
@@ -1000,7 +1001,8 @@ test('editing cold content revokes the tombstone and cannot restore its stale so
         item.getBoundingClientRect = () => ({ top: -6000, bottom: -5500, height: 500 });
         content.getBoundingClientRect = () => ({ height: 400 });
         scroll.dispatchEvent(new fixture.dom.window.Event('scroll'));
-        await new Promise(resolve => setTimeout(resolve, 50));
+        // Unknown-height shells are measured only after scrolling has been idle for about 100ms.
+        await new Promise(resolve => setTimeout(resolve, 150));
         assert.equal(item.dataset.vcpDomEvicted, 'true');
         fixture.historyRef.get()[0].content = 'new body';
         fixture.renderer.updateMessageContent(item.dataset.messageId, 'new body');
@@ -1080,7 +1082,8 @@ test('cold message with an active text selection remains mounted until selection
         assert.match(content.textContent, /selected body/);
         fixture.dom.window.getSelection().removeAllRanges();
         scroll.dispatchEvent(new fixture.dom.window.Event('scroll'));
-        await new Promise(resolve => setTimeout(resolve, 40));
+        // Unknown-height shells are measured only after scrolling has been idle for about 100ms.
+        await new Promise(resolve => setTimeout(resolve, 150));
         assert.equal(item.dataset.vcpDomEvicted, 'true');
     } finally { await disposeFixture(fixture); }
 });
@@ -1226,6 +1229,41 @@ test('hosted FC cards appear before receipts and keep the same order after reope
         assert.ok(turn.querySelector('[data-vcp-tool-call-id="c"]'));
         assert.equal(turn.querySelectorAll('.vcp-tool-result-bubble').length, 2);
         assert.ok(!turn.contains([...reopened.querySelectorAll('h2')].find(node => node.textContent === 'C')));
+    } finally {
+        await disposeFixture(fixture);
+    }
+});
+
+test('tool result markdown preserves single line breaks and CSS keeps preformatted whitespace intact', async () => {
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const body = 'first line\nsecond line\n\n```txt\n  keep indent\n  keep newline\n```';
+    const fixture = await createRendererFixture(RESULT('LinuxShellExecutor', body), {
+        toolPresentation: 'legacy',
+        toolExpansion: 'none',
+    });
+    try {
+        await new Promise(resolve => setTimeout(resolve, 30));
+        const result = fixture.messageItem.querySelector('.vcp-tool-result-bubble');
+        result.querySelector('.vcp-tool-result-header').click();
+        const md = result.querySelector('.vcp-tool-result-markdown-content');
+        assert.ok(md, 'tool result markdown container should mount');
+        assert.ok(md.querySelector('p br'), 'single line breaks inside tool result paragraphs should render as <br>');
+        const code = md.querySelector('pre code');
+        assert.ok(code, 'fenced code block should render inside <pre><code>');
+        assert.match(code.textContent, / {2}keep indent\n {2}keep newline/);
+
+        const css = fs.readFileSync(path.resolve(process.cwd(), 'styles/messageRenderer.css'), 'utf8');
+        assert.doesNotMatch(
+            css,
+            /\.vcp-tool-result-markdown-content \*,\s*\.vcp-tool-result-footer \*,\s*\.vcp-tool-result-raw-content\s*\{[^}]*white-space:\s*normal/s,
+            'wildcard reset must not crush preformatted tool result whitespace into normal'
+        );
+        assert.match(
+            css,
+            /\.vcp-tool-result-markdown-content pre,\s*\.vcp-tool-result-markdown-content pre \*,\s*\.vcp-tool-result-footer pre,\s*\.vcp-tool-result-footer pre \*\s*\{[^}]*white-space:\s*pre-wrap/s,
+            'code blocks inside tool result bubbles must explicitly preserve pre-wrap'
+        );
     } finally {
         await disposeFixture(fixture);
     }

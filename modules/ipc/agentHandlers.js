@@ -768,6 +768,7 @@ module.exports = {
     initialize,
     getAgentConfigById,
     getAgentConfigManager,
+    getAgentsInternal,
     findAvatarUrl
 };
 

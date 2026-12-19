@@ -258,7 +258,7 @@ function fillFormRandomly(form, rng) {
     const inputs = form.querySelectorAll('input, textarea, select');
     for (const control of inputs) {
         // The new fields are covered separately; preserve the historical seed sequence.
-        if (['contextCompactionFallbackModel', 'mermaidRepairModel', 'enableInputOptimization', 'inputOptimizationModel', 'musicLyricsTranslateModel', 'desktopWidgetModel', 'gpuPreference'].includes(control.id)) continue;
+        if (['contextCompactionFallbackModel', 'mermaidRepairModel', 'enableInputOptimization', 'inputOptimizationModel', 'musicLyricsTranslateModel', 'desktopWidgetModel', 'gpuPreference', 'enableDesktopTaskNotification'].includes(control.id)) continue;
         const type = control.type;
         if (type === 'file' || type === 'button' || type === 'submit' || control.disabled) continue;
         if (type === 'checkbox') {
@@ -325,22 +325,37 @@ function historicalPayload(payload) {
     const historical = {...payload, appearanceProfile: profile};
     delete historical.gpuPreference;
     delete historical.showTopbarWeather;
-    for (const key of ['mermaidRepairModel', 'enableInputOptimization', 'musicLyricsTranslateModel', 'desktopWidgetModel', 'enableContextCompaction', 'contextCompactionModel', 'contextCompactionFallbackModel', 'contextCompactionPrompt', 'contextCompactionSendPrompt', 'contextCompactionMainPrompt']) {
+    delete historical.showComposerContextPressure;
+    for (const key of ['mermaidRepairModel', 'enableInputOptimization', 'musicLyricsTranslateModel', 'desktopWidgetModel', 'enableContextCompaction', 'contextCompactionModel', 'contextCompactionFallbackModel', 'contextCompactionPrompt', 'contextCompactionSendPrompt', 'contextCompactionMainPrompt', 'enableDesktopTaskNotification']) {
         delete historical[key];
     }
     return historical;
 }
 
-test('顶栏天气默认开启，且关闭可以回填和保存', () => {
+test('界面功能组件使用标准开关，天气和压力计默认开启且可独立回填和保存', () => {
     const isolated = new JSDOM('<form></form>').window.document;
     const form = isolated.querySelector('form');
     const sections = schemaSurfaceSections().filter(section => section.key === 'appearance-settings');
     form.append(...renderSchemaSection(sections[0], isolated));
-    const control = form.querySelector('#showTopbarWeather');
-    assert.equal(control.checked, true);
-    applySettings(sections, form, { showTopbarWeather: false });
-    assert.equal(control.checked, false);
-    assert.equal(collectSettings(sections, { ...makeScope(baseCurrentSettings()), doc: isolated, form }).showTopbarWeather, false);
+    const group = form.querySelector('details#interfaceWidgetsSettings');
+    assert.match(group.querySelector('summary').textContent, /界面功能组件/);
+    assert.equal(group.open, true);
+    const weather = group.querySelector('.vcp-uiux-toggle > #showTopbarWeather');
+    const pressure = group.querySelector('.vcp-uiux-toggle > #showComposerContextPressure');
+    assert.equal(weather.checked, true);
+    assert.equal(pressure.checked, true);
+    const collect = () => collectSettings(sections, { ...makeScope(baseCurrentSettings()), doc: isolated, form });
+    for (const settings of [
+        { showTopbarWeather: false, showComposerContextPressure: true },
+        { showTopbarWeather: true, showComposerContextPressure: false },
+    ]) {
+        applySettings(sections, form, settings);
+        assert.equal(weather.checked, settings.showTopbarWeather);
+        assert.equal(pressure.checked, settings.showComposerContextPressure);
+        const saved = collect();
+        assert.equal(saved.showTopbarWeather, settings.showTopbarWeather);
+        assert.equal(saved.showComposerContextPressure, settings.showComposerContextPressure);
+    }
 });
 
 test('金测：随机灌值五轮，新收集器与旧收集器载荷逐键等价', () => {
@@ -574,4 +589,24 @@ test('输入优化开关关闭时仍独立保存已选模型', () => {
     const payload = collectSettings(schemaSurfaceSections(), { form, ...makeScope(baseCurrentSettings()) });
     assert.equal(payload.enableInputOptimization, false);
     assert.equal(payload.inputOptimizationModel, 'polish-model');
+});
+
+test('后台单聊桌面通知开关默认为 false 并按开关值保存', () => {
+    const sections = schemaSurfaceSections().filter(section => section.key === 'advanced-features');
+    const freshDom = new JSDOM('<!doctype html><html><body></body></html>');
+    const freshForm = freshDom.window.document.createElement('form');
+    freshForm.replaceChildren(...renderSchemaSection(sections[0], freshDom.window.document));
+    const freshControl = freshForm.querySelector('#enableDesktopTaskNotification');
+    assert.ok(freshControl, 'advanced-features 应渲染 #enableDesktopTaskNotification');
+    assert.equal(freshControl.checked, false);
+    assert.equal(collectSettings(sections, { form: freshForm, ...makeScope(baseCurrentSettings()) }).enableDesktopTaskNotification, false);
+
+    applySettings(sections, freshForm, { enableDesktopTaskNotification: true });
+    assert.equal(freshControl.checked, true);
+    assert.equal(collectSettings(sections, { form: freshForm, ...makeScope(baseCurrentSettings()) }).enableDesktopTaskNotification, true);
+
+    applySettings(sections, freshForm, { enableDesktopTaskNotification: false });
+    assert.equal(freshControl.checked, false);
+    assert.equal(collectSettings(sections, { form: freshForm, ...makeScope(baseCurrentSettings()) }).enableDesktopTaskNotification, false);
+    freshDom.window.close();
 });

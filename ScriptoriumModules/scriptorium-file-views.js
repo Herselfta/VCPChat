@@ -88,6 +88,7 @@
             if (item.empty) { menu.append(make('div', 'empty', escapeHtml(item.empty))); continue; }
             const entry = make('button');
             entry.type = 'button';
+            if (item.danger) entry.classList.add('danger');
             entry.setAttribute('role', item.check === undefined ? 'menuitem' : 'menuitemcheckbox');
             if (item.check !== undefined) entry.setAttribute('aria-checked', String(Boolean(item.check)));
             entry.disabled = Boolean(item.disabled);
@@ -351,6 +352,10 @@
             event.preventDefault();
             event.stopImmediatePropagation();
             void goHome();
+        } else if (id === 'find-btn') {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            top.find?.();
         } else if (LEAVING.has(id) && top.doc?.()?.dirty) {
             event.preventDefault();
             event.stopImmediatePropagation();
@@ -360,6 +365,7 @@
     }
     // Ctrl+O、Ctrl+N 同样先询问；Ctrl+F 由有查找栏的视图（PDF、表格）处理，其余视图不让它去查找后面的文档。
     function routeKey(event) {
+        if (document.querySelector('.scriptorium-dlg-scrim:not([hidden])')) return;
         const top = UI.overlay();
         if (!top || !(event.ctrlKey || event.metaKey) || event.altKey) return;
         const key = event.key.toLowerCase();
@@ -371,6 +377,7 @@
         } else if (key === 'f') {
             event.preventDefault();
             event.stopImmediatePropagation();
+            top.find?.();
         } else if ((key === 'o' || key === 'n') && top.doc?.()?.dirty) {
             event.preventDefault();
             event.stopImmediatePropagation();
@@ -385,7 +392,7 @@
         // 网页、文本、图片等没有篇章结构，打开时“篇章”面板中显示这句（scriptorium-file-views.css）。
         $('outline-panel')?.append(make('p', 'scriptorium-file-note scriptorium-left-empty', '这类文件没有篇章结构。'));
         document.addEventListener('click', routeCommand, true);
-        document.addEventListener('keydown', routeKey, true);
+        window.addEventListener('keydown', routeKey, true);
         document.addEventListener('keydown', (event) => {
             if (event.key === 'Escape' && menuState) {
                 closeMenu();

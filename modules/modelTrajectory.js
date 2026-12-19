@@ -23,6 +23,7 @@
 
 const crypto = require('crypto');
 const fs = require('fs');
+const { getSharedToolRecordCache } = require('./toolRecordCache');
 const path = require('path');
 
 const DEFAULT_MAX_RECORDS = 200;
@@ -31,7 +32,92 @@ const DEFAULT_MAX_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_TAIL_READ_BYTES = 32 * 1024 * 1024;
 const BASELINE_EVERY = 25;
 const MAX_CACHED_SESSIONS = 16;
+const DEFAULT_PROGRESS_EMIT_INTERVAL_MS = 500;
+const HOSTED_BATCH_START_MARKER = '<<<[VCP_TOOL_BATCH_START:';
+
+const WRAPPER_TAG_PREFIXES = [
+    '<<<[ROLE_DIVIDE_USER]>>>',
+    '<<<[END_ROLE_DIVIDE_USER]>>>',
+    HOSTED_BATCH_START_MARKER
+];
+
+function stripPendingWrapperSuffix(text) {
+    const match = /(?:<<<\[[^\]\r\n]*(?:\]>{0,2})?|<<<|<<|<)$/.exec(text);
+    if (!match) return text;
+    const tail = match[0];
+    return WRAPPER_TAG_PREFIXES.some(tag => tag.startsWith(tail)) ? text.slice(0, match.index) : text;
+}
+
+function hasUnwrappedModelProse(segmentText, allowPendingPrefix = true) {
+    if (typeof segmentText !== 'string' || segmentText.length === 0) return false;
+    let text = segmentText;
+    if (text.includes('<<<[')) {
+        text = text
+            .replace(/<<<\[VCP_TOOL_BATCH_START:([^\]\r\n]+)\]>>>[\s\S]*?<<<\[VCP_TOOL_BATCH_END:\1\]>>>/g, '')
+            .replace(/<<<\[VCP_TOOL_BATCH_START:[^\r\n]*[\s\S]*$/g, '')
+            .replace(/<<<\[(?:ROLE_DIVIDE_USER|END_ROLE_DIVIDE_USER)\]>>>/g, '');
+    }
+    if (allowPendingPrefix && text.includes('<')) {
+        text = stripPendingWrapperSuffix(text);
+    }
+    return text.trim().length > 0;
+}
+
+function normalizeSparseTimestamps(arr, length) {
+    const out = [];
+    for (let i = 0; i < length; i++) {
+        const val = arr[i];
+        out.push(typeof val === 'number' && Number.isFinite(val) ? val : null);
+    }
+    return out;
+}
+
 const SECRET_KEY = /(api[-_]?key|secret|authorization|password|bearer)/i;
+
+function scanLineStartHostedBatches(text) {
+    if (!text || !text.includes(HOSTED_BATCH_START_MARKER)) {
+        return { count: 0, hasOpen: false, roundIntervals: [[0, text ? text.length : 0]], lastBatchEnd: 0 };
+    }
+    let count = 0;
+    let hasOpen = false;
+    let inFence = false;
+    let cursor = 0;
+    let roundStart = 0;
+    const roundIntervals = [];
+    while (cursor <= text.length) {
+        const nl = text.indexOf('\n', cursor);
+        const lineEnd = nl === -1 ? text.length : nl;
+        const line = text.slice(cursor, lineEnd);
+        if (/^\s*```/.test(line)) {
+            inFence = !inFence;
+        } else if (!inFence && line.startsWith(HOSTED_BATCH_START_MARKER)) {
+            const match = /^<<<\[VCP_TOOL_BATCH_START:([^\]\r\n]+)\]>>>/.exec(line);
+            if (match) {
+                roundIntervals.push([roundStart, cursor]);
+                count += 1;
+                const endToken = `<<<[VCP_TOOL_BATCH_END:${match[1]}]>>>`;
+                const endIdx = text.indexOf(endToken, cursor + match[0].length);
+                if (endIdx === -1) {
+                    hasOpen = true;
+                    break;
+                }
+                cursor = endIdx + endToken.length;
+                roundStart = cursor;
+                continue;
+            }
+            // 跨 chunk 劈开长批次头时（尚未收到 ]>>>），也视作已进入开放批次以屏蔽后续工具正文
+            roundIntervals.push([roundStart, cursor]);
+            hasOpen = true;
+            break;
+        }
+        if (nl === -1) break;
+        cursor = nl + 1;
+    }
+    if (!hasOpen) {
+        roundIntervals.push([roundStart, text.length]);
+    }
+    return { count, hasOpen, roundIntervals, lastBatchEnd: roundStart };
+}
 
 function truncateText(value, max) {
     const text = typeof value === 'string' ? value : value === undefined || value === null ? '' : String(value);
@@ -127,6 +213,51 @@ function normalizeUsage(raw) {
         totalTokens: total ?? (input ?? 0) + (output ?? 0),
         ...(cached ? { cachedInputTokens: cached } : {}),
         ...(reasoning ? { reasoningTokens: reasoning } : {})
+    };
+}
+
+const sumOptionalCount = (a, b) => (a === undefined && b === undefined ? undefined : (a ?? 0) + (b ?? 0));
+const sumPositiveCount = (a, b) => {
+    const total = (a || 0) + (b || 0);
+    return total > 0 ? total : undefined;
+};
+
+function addUsage(a, b) {
+    if (!a) return b ? { ...b } : null;
+    if (!b) return { ...a };
+    const inputTokens = sumOptionalCount(a.inputTokens, b.inputTokens);
+    const outputTokens = sumOptionalCount(a.outputTokens, b.outputTokens);
+    const totalTokens = (a.totalTokens ?? (a.inputTokens ?? 0) + (a.outputTokens ?? 0))
+        + (b.totalTokens ?? (b.inputTokens ?? 0) + (b.outputTokens ?? 0));
+    const cachedInputTokens = sumPositiveCount(a.cachedInputTokens, b.cachedInputTokens);
+    const reasoningTokens = sumPositiveCount(a.reasoningTokens, b.reasoningTokens);
+    return {
+        inputTokens,
+        outputTokens,
+        totalTokens,
+        ...(cachedInputTokens ? { cachedInputTokens } : {}),
+        ...(reasoningTokens ? { reasoningTokens } : {})
+    };
+}
+
+function mergeRoundUsage(prev, next) {
+    if (!prev) return next;
+    // 部分适配器首帧给 input+cached，尾帧省略 prompt_tokens 或传 0 占位：保留首帧 input 与缓存并校准 totalTokens
+    const nextInputOmitted = (next.inputTokens === undefined || next.inputTokens === 0) && prev.inputTokens > 0;
+    const inputTokens = nextInputOmitted ? prev.inputTokens : (next.inputTokens ?? prev.inputTokens);
+    const outputTokens = next.outputTokens ?? prev.outputTokens;
+    const cachedInputTokens = next.cachedInputTokens ?? prev.cachedInputTokens;
+    const reasoningTokens = next.reasoningTokens ?? prev.reasoningTokens;
+    const recomputedTotal = (inputTokens ?? 0) + (outputTokens ?? 0);
+    const totalTokens = nextInputOmitted
+        ? Math.max(next.totalTokens ?? 0, recomputedTotal)
+        : (next.totalTokens ?? recomputedTotal);
+    return {
+        inputTokens,
+        outputTokens,
+        totalTokens,
+        ...(cachedInputTokens ? { cachedInputTokens } : {}),
+        ...(reasoningTokens ? { reasoningTokens } : {})
     };
 }
 
@@ -258,8 +389,11 @@ function createModelTrajectoryRecorder({
     maxFieldChars = DEFAULT_MAX_FIELD_CHARS,
     maxFileBytes = DEFAULT_MAX_FILE_BYTES,
     maxReadBytes = MAX_TAIL_READ_BYTES,
-    baselineEvery = BASELINE_EVERY
+    baselineEvery = BASELINE_EVERY,
+    progressIntervalMs = DEFAULT_PROGRESS_EMIT_INTERVAL_MS,
+    toolRecordCache: injectedToolRecordCache
 } = {}) {
+    const resolveToolRecordCache = () => (injectedToolRecordCache !== undefined ? injectedToolRecordCache : getSharedToolRecordCache());
     /** @type {Map<string, Map<string, object>>} sessionKey → 进行中的调用 */
     const pending = new Map();
     const listeners = new Set();
@@ -424,11 +558,12 @@ function createModelTrajectoryRecorder({
         try {
             const normalized = (Array.isArray(messages) ? messages : []).map(message => normalizeMessage(message, maxFieldChars));
             counter += 1;
+            const startedAt = now();
             const call = {
-                id: `call_${now().toString(36)}_${counter}`,
+                id: `call_${startedAt.toString(36)}_${counter}`,
                 requestId: requestId ? String(requestId) : null,
                 sessionKey: sessionKey || 'unscoped',
-                startedAt: now(),
+                startedAt,
                 endedAt: 0,
                 source: { kind: 'main', ...source },
                 modelId: String(model || params?.model || ''),
@@ -436,24 +571,153 @@ function createModelTrajectoryRecorder({
                 messages: normalized,
                 text: '',
                 reasoning: '',
-                toolCalls: new Map(),
+                reasoningBatchBreaks: [],
+                roundStarts: [startedAt],
+                batchReceived: [],
+                reasoningStarts: [],
+                proseStarts: [],
+                completedToolCalls: [],
+                activeToolCalls: new Map(),
                 finishReason: null,
-                usage: null,
+                committedUsage: null,
+                committedRounds: 0,
+                lastCommittedUsage: null,
+                roundUsage: null,
+                usageEpoch: 0,
+                lastBoundUsageEpoch: 0,
+                hostedBatchCount: 0,
+                inHostedBatch: false,
+                roundProseStartOffset: 0,
+                batchUsages: [],
+                roundClosed: false,
                 responseModel: null,
                 error: null,
-                done: false
+                done: false,
+                lastProgressEmitAt: Date.now(),
+                progressDirty: false,
+                progressTimer: null
+            };
+            const orderedActiveToolCalls = () => [...call.activeToolCalls.entries()].sort((a, b) => a[0] - b[0]).map(([, entry]) => entry);
+            const sealActiveToolCalls = () => {
+                if (call.activeToolCalls.size === 0) return;
+                call.completedToolCalls.push(...orderedActiveToolCalls());
+                call.activeToolCalls.clear();
+            };
+            const commitRoundUsage = () => {
+                if (!call.roundUsage) return;
+                call.committedUsage = addUsage(call.committedUsage, call.roundUsage);
+                call.committedRounds += 1;
+                call.lastCommittedUsage = { ...call.roundUsage };
+                call.roundUsage = null;
+            };
+            const syncBatchUsages = (nextBatchCount) => {
+                while (call.batchUsages.length < nextBatchCount) {
+                    const idx = call.batchUsages.length;
+                    if (idx === nextBatchCount - 1 && call.usageEpoch > call.lastBoundUsageEpoch) {
+                        const snap = call.roundUsage || call.lastCommittedUsage;
+                        call.batchUsages.push(snap ? { ...snap } : null);
+                        call.lastBoundUsageEpoch = call.usageEpoch;
+                    } else {
+                        call.batchUsages.push(null);
+                    }
+                }
+            };
+            const syncReasoningBreaks = (nextBatchCount) => {
+                while (call.reasoningBatchBreaks.length < nextBatchCount) {
+                    call.reasoningBatchBreaks.push(call.reasoning.length);
+                }
+            };
+            const syncBatchTimings = (nextBatchCount, ts) => {
+                while (call.batchReceived.length < nextBatchCount) {
+                    call.batchReceived.push(ts);
+                }
+                while (call.roundStarts.length <= nextBatchCount) {
+                    call.roundStarts.push(ts);
+                }
+            };
+            const currentUsage = () => {
+                const rounds = call.committedRounds + (call.roundUsage ? 1 : 0);
+                if (rounds === 0) return null;
+                const total = call.committedUsage
+                    ? addUsage(call.committedUsage, call.roundUsage)
+                    : { ...call.roundUsage };
+                if (rounds <= 1) return total;
+                const lastRound = call.roundUsage ? { ...call.roundUsage } : { ...call.lastCommittedUsage };
+                return { ...total, rounds, lastRound };
+            };
+            const clearProgressTimer = () => {
+                if (!call.progressTimer) return;
+                clearTimeout(call.progressTimer);
+                call.progressTimer = null;
+            };
+            call.clearProgressTimer = clearProgressTimer;
+            const emitProgressNow = () => {
+                if (call.done || call.discarded || !call.progressDirty) return;
+                clearProgressTimer();
+                call.progressDirty = false;
+                call.lastProgressEmitAt = Date.now();
+                emit({ sessionKey: call.sessionKey, id: call.id, status: 'running' });
+            };
+            const scheduleProgressEmit = () => {
+                if (call.done || call.discarded) return;
+                call.progressDirty = true;
+                if (progressIntervalMs <= 0) {
+                    emitProgressNow();
+                    return;
+                }
+                const elapsed = Date.now() - call.lastProgressEmitAt;
+                if (elapsed >= progressIntervalMs) {
+                    emitProgressNow();
+                } else if (!call.progressTimer) {
+                    call.progressTimer = setTimeout(() => {
+                        call.progressTimer = null;
+                        emitProgressNow();
+                    }, Math.max(1, progressIntervalMs - elapsed));
+                    call.progressTimer.unref?.();
+                }
             };
             call.buildResponse = () => {
-                const toolCalls = [...call.toolCalls.entries()].sort((a, b) => a[0] - b[0]).map(([, entry]) => ({
-                    kind: 'tool-call', toolCallId: entry.id || undefined, toolName: entry.name, input: entry.args
+                const entries = [...call.completedToolCalls, ...orderedActiveToolCalls()];
+                const toolCalls = entries.map(entry => ({
+                    kind: 'tool-call',
+                    toolCallId: entry.id || undefined,
+                    toolName: entry.name,
+                    input: truncateText(entry.args, maxFieldChars)
                 }));
-                if (!call.text && !call.reasoning && toolCalls.length === 0 && !call.finishReason && !call.usage) return null;
+                const batchIndices = entries.map(entry => entry.batchIndex);
+                const hasBatchInterleave = entries.length > 0
+                    && (batchIndices.some(idx => idx > 0) || call.hostedBatchCount > 0);
+                const hasHostedRounds = hasBatchInterleave || call.hostedBatchCount > 0;
+                const hasBatchUsages = hasHostedRounds && call.batchUsages.some(Boolean);
+                const hasReasoningBreaks = hasHostedRounds && call.reasoning.length > 0 && call.reasoningBatchBreaks.length > 0;
+                const roundTotal = Math.max(call.roundStarts.length, call.hostedBatchCount + 1);
+                const hasReasoningStarts = call.reasoningStarts.some(v => typeof v === 'number');
+                const hasProseStarts = call.proseStarts.some(v => typeof v === 'number');
+                const hasTimings = hasHostedRounds || entries.length > 0 || hasReasoningStarts || hasProseStarts;
+                const timings = hasTimings ? {
+                    roundStarts: [...call.roundStarts],
+                    ...(call.batchReceived.length > 0 ? { batchReceived: [...call.batchReceived] } : {}),
+                    ...(hasReasoningStarts ? { reasoningStarts: normalizeSparseTimestamps(call.reasoningStarts, roundTotal) } : {}),
+                    ...(hasProseStarts ? { proseStarts: normalizeSparseTimestamps(call.proseStarts, roundTotal) } : {}),
+                    ...(entries.length > 0 ? { toolCallStarts: entries.map(entry => (typeof entry.startedAt === 'number' ? entry.startedAt : call.startedAt)) } : {})
+                } : undefined;
+                const usage = currentUsage();
+                const latestRoundUsage = call.roundUsage || call.lastCommittedUsage;
+                const trailingRoundUsage = hasHostedRounds
+                    ? (latestRoundUsage && call.usageEpoch > call.lastBoundUsageEpoch ? { ...latestRoundUsage } : null)
+                    : undefined;
+                if (!call.text && !call.reasoning && toolCalls.length === 0 && !call.finishReason && !usage) return null;
                 return {
                     text: truncateText(call.text, maxFieldChars),
                     reasoningText: truncateText(call.reasoning, maxFieldChars),
                     toolCalls,
+                    ...(hasBatchInterleave ? { toolCallBatchIndices: batchIndices } : {}),
+                    ...(hasBatchUsages ? { batchUsages: call.batchUsages.map(bu => (bu ? { ...bu } : null)) } : {}),
+                    ...(hasReasoningBreaks ? { reasoningBatchBreaks: [...call.reasoningBatchBreaks] } : {}),
+                    ...(timings ? { timings } : {}),
+                    ...(hasHostedRounds ? { trailingRoundUsage } : {}),
                     finishReason: call.finishReason || undefined,
-                    usage: call.usage || undefined,
+                    usage: usage || undefined,
                     modelId: call.responseModel || undefined
                 };
             };
@@ -461,14 +725,27 @@ function createModelTrajectoryRecorder({
             pending.get(call.sessionKey).set(call.id, call);
             emit({ sessionKey: call.sessionKey, id: call.id, status: 'running' });
 
-            const addToolDelta = (delta, fallbackIndex) => {
+            const addToolDelta = (delta, fallbackIndex, stampFn = now) => {
                 const index = Number.isInteger(delta?.index) ? delta.index : fallbackIndex;
-                const entry = call.toolCalls.get(index) || { id: '', name: '', args: '' };
-                if (delta?.id) entry.id = delta.id;
+                let entry = call.activeToolCalls.get(index);
                 const fn = delta?.function || {};
-                if (fn.name) entry.name += fn.name;
-                if (typeof fn.arguments === 'string') entry.args += fn.arguments;
-                call.toolCalls.set(index, entry);
+                const nextId = typeof delta?.id === 'string' ? delta.id : '';
+                const nextName = typeof fn.name === 'string' ? fn.name : '';
+                const nextArgs = typeof fn.arguments === 'string' ? fn.arguments : '';
+                const sameId = Boolean(nextId && entry?.id && nextId === entry.id);
+                const idChanged = Boolean(nextId && entry?.id && nextId !== entry.id);
+                // 工具循环每轮常复用 index=0：同位出现新 id，或非同 id 已有参数后再收到新函数名，即切分到下一轮
+                if (entry && (idChanged || (!sameId && entry.args && nextName))) {
+                    sealActiveToolCalls();
+                    commitRoundUsage();
+                    call.roundClosed = false;
+                    entry = null;
+                }
+                if (!entry) entry = { id: '', name: '', args: '', batchIndex: call.hostedBatchCount, startedAt: stampFn() };
+                if (nextId) entry.id = nextId;
+                if (nextName && (!sameId || entry.name !== nextName)) entry.name += nextName;
+                if (nextArgs) entry.args += nextArgs;
+                call.activeToolCalls.set(index, entry);
             };
 
             const handle = {
@@ -476,19 +753,117 @@ function createModelTrajectoryRecorder({
                 /** 一个已解析的 SSE 数据块（OpenAI chat.completion.chunk）。 */
                 chunk(parsed) {
                     try {
-                        if (call.done || !parsed || typeof parsed !== 'object' || parsed.error === 'json_parse_error') return;
+                        if (call.done || call.discarded || !parsed || typeof parsed !== 'object' || parsed.error === 'json_parse_error') return;
+                        let changed = false;
                         if (typeof parsed.model === 'string') call.responseModel = parsed.model;
                         const choice = parsed.choices?.[0];
                         const delta = choice?.delta ?? parsed.delta ?? null;
-                        if (delta) {
-                            if (typeof delta.content === 'string') call.text += delta.content;
-                            const reasoning = delta.reasoning_content ?? delta.reasoning;
-                            if (typeof reasoning === 'string') call.reasoning += reasoning;
-                            (Array.isArray(delta.tool_calls) ? delta.tool_calls : []).forEach((toolCall, i) => addToolDelta(toolCall, i));
+                        const reasoning = delta ? (delta.reasoning_content ?? delta.reasoning) : undefined;
+                        const toolDeltas = delta && Array.isArray(delta.tool_calls) ? delta.tool_calls : [];
+                        const hasText = Boolean(delta && typeof delta.content === 'string' && delta.content.length > 0);
+                        const hasReasoning = Boolean(delta && typeof reasoning === 'string' && reasoning.length > 0);
+                        const hasGeneration = Boolean(hasText || hasReasoning || toolDeltas.length > 0);
+                        // 与渲染端 nativeToolCallStream 一致：VCP 托管工具循环会剥离中间轮 finish_reason，
+                        // 工具调用之后紧跟新的正文或思考分片即标志着上一轮已结束
+                        if ((hasText || hasReasoning) && toolDeltas.length === 0 && call.activeToolCalls.size > 0) {
+                            sealActiveToolCalls();
+                            commitRoundUsage();
+                            call.roundClosed = false;
                         }
-                        if (choice?.finish_reason) call.finishReason = choice.finish_reason;
+                        if (hasGeneration && call.roundClosed) {
+                            commitRoundUsage();
+                            call.roundClosed = false;
+                        }
+                        let frameTs = 0;
+                        const frameNow = () => (frameTs || (frameTs = now()));
+                        let textUpdated = false;
+                        const prevTextLen = call.text.length;
+                        const prevBatchCount = call.hostedBatchCount;
+                        if (delta) {
+                            if (typeof delta.content === 'string' && delta.content.length > 0) {
+                                call.text += delta.content;
+                                textUpdated = true;
+                                changed = true;
+                            }
+                            const markerWindowStart = Math.max(0, prevTextLen - HOSTED_BATCH_START_MARKER.length);
+                            let rescannedBatches = false;
+                            if (textUpdated && (call.inHostedBatch || call.text.slice(markerWindowStart).includes(HOSTED_BATCH_START_MARKER))) {
+                                rescannedBatches = true;
+                                const batchScan = scanLineStartHostedBatches(call.text);
+                                call.hostedBatchCount = batchScan.count;
+                                call.inHostedBatch = batchScan.hasOpen;
+                                call.roundProseStartOffset = batchScan.hasOpen ? -1 : batchScan.lastBatchEnd;
+                                syncBatchUsages(call.hostedBatchCount);
+                                syncReasoningBreaks(call.hostedBatchCount);
+                                if (call.batchReceived.length < call.hostedBatchCount) {
+                                    syncBatchTimings(call.hostedBatchCount, frameNow());
+                                }
+                                for (let r = prevBatchCount; r < batchScan.roundIntervals.length; r++) {
+                                    if (call.proseStarts[r] != null) continue;
+                                    const [segStart, segEnd] = batchScan.roundIntervals[r];
+                                    const isTrailingOpenEdge = !batchScan.hasOpen && r === batchScan.roundIntervals.length - 1;
+                                    if (hasUnwrappedModelProse(call.text.slice(segStart, segEnd), isTrailingOpenEdge)) {
+                                        call.proseStarts[r] = frameNow();
+                                    }
+                                }
+                            }
+                            if (textUpdated && !rescannedBatches && call.roundProseStartOffset >= 0 && call.proseStarts[call.hostedBatchCount] == null) {
+                                if (hasUnwrappedModelProse(call.text.slice(call.roundProseStartOffset), true)) {
+                                    call.proseStarts[call.hostedBatchCount] = frameNow();
+                                }
+                            }
+                            if (textUpdated && call.text.slice(Math.max(0, prevTextLen - 20)).includes('[本轮工具调用摘要结束]')) {
+                                try { resolveToolRecordCache()?.scheduleCaptureFromText?.(call.sessionKey, call.text); } catch (_err) { /* ignore */ }
+                            }
+                            if (typeof reasoning === 'string' && reasoning.length > 0) {
+                                if (call.reasoningStarts[call.hostedBatchCount] == null) {
+                                    call.reasoningStarts[call.hostedBatchCount] = frameNow();
+                                }
+                                call.reasoning += reasoning;
+                                changed = true;
+                            }
+                            if (toolDeltas.length > 0) {
+                                toolDeltas.forEach((toolCall, i) => addToolDelta(toolCall, i, frameNow));
+                                changed = true;
+                            }
+                        }
+                        if (choice?.finish_reason) {
+                            if (call.finishReason !== choice.finish_reason) changed = true;
+                            call.finishReason = choice.finish_reason;
+                            call.roundClosed = true;
+                            sealActiveToolCalls();
+                        }
                         const usage = normalizeUsage(parsed.usage);
-                        if (usage) call.usage = usage;
+                        if (usage) {
+                            if (call.roundUsage) {
+                                const inputChanged = call.roundUsage.inputTokens > 0
+                                    && usage.inputTokens > 0
+                                    && usage.inputTokens !== call.roundUsage.inputTokens;
+                                const outputDecreased = typeof usage.outputTokens === 'number'
+                                    && typeof call.roundUsage.outputTokens === 'number'
+                                    && usage.outputTokens < call.roundUsage.outputTokens;
+                                const inputDropped = (usage.inputTokens === undefined || usage.inputTokens === 0)
+                                    && call.roundUsage.inputTokens > 0;
+                                const totalDecreased = !inputDropped
+                                    && typeof usage.totalTokens === 'number'
+                                    && typeof call.roundUsage.totalTokens === 'number'
+                                    && usage.totalTokens < call.roundUsage.totalTokens;
+                                if (inputChanged || outputDecreased || totalDecreased) {
+                                    sealActiveToolCalls();
+                                    commitRoundUsage();
+                                    call.roundClosed = false;
+                                    call.roundUsage = usage;
+                                    call.usageEpoch += 1;
+                                } else {
+                                    call.roundUsage = mergeRoundUsage(call.roundUsage, usage);
+                                }
+                            } else {
+                                call.roundUsage = usage;
+                                call.usageEpoch += 1;
+                            }
+                            changed = true;
+                        }
+                        if (changed) scheduleProgressEmit();
                     } catch (_error) { /* 记录失败不影响聊天 */ }
                 },
                 /** 结束一次调用；response 是非流式的完整响应体，error 为 {name, message, stack?}，aborted 表示被用户中止。 */
@@ -496,7 +871,15 @@ function createModelTrajectoryRecorder({
                     try {
                         if (call.done) return;
                         call.done = true;
+                        clearProgressTimer();
+                        call.progressDirty = false;
+                        sealActiveToolCalls();
                         call.endedAt = now();
+                        if (!response && call.roundProseStartOffset >= 0 && call.proseStarts[call.hostedBatchCount] == null) {
+                            if (hasUnwrappedModelProse(call.text.slice(call.roundProseStartOffset), false)) {
+                                call.proseStarts[call.hostedBatchCount] = call.endedAt;
+                            }
+                        }
                         if (response && typeof response === 'object') {
                             const choice = response.choices?.[0];
                             const message = choice?.message ?? {};
@@ -505,10 +888,16 @@ function createModelTrajectoryRecorder({
                             else if (Array.isArray(message.content)) call.text = message.content.map(part => (typeof part === 'string' ? part : part?.text || '')).join('');
                             const reasoning = message.reasoning_content ?? message.reasoning;
                             if (typeof reasoning === 'string') call.reasoning = reasoning;
-                            (Array.isArray(message.tool_calls) ? message.tool_calls : []).forEach((toolCall, i) => addToolDelta(toolCall, i));
+                            (Array.isArray(message.tool_calls) ? message.tool_calls : []).forEach((toolCall, i) => addToolDelta(toolCall, i, () => call.endedAt));
+                            sealActiveToolCalls();
                             if (choice?.finish_reason) call.finishReason = choice.finish_reason;
                             const usage = normalizeUsage(response.usage);
-                            if (usage) call.usage = usage;
+                            if (usage) {
+                                call.committedUsage = null;
+                                call.committedRounds = 0;
+                                call.lastCommittedUsage = null;
+                                call.roundUsage = usage;
+                            }
                         }
                         if (error) {
                             call.error = {
@@ -517,17 +906,21 @@ function createModelTrajectoryRecorder({
                                 ...(error.stack ? { stack: truncateText(error.stack, 4000) } : {})
                             };
                         }
-                        if (!call.usage && (call.text || call.reasoning || call.toolCalls.size > 0)) {
+                        if (!currentUsage() && (call.text || call.reasoning || call.completedToolCalls.length > 0)) {
                             const inputTokens = call.messages.reduce((sum, message) => sum + estimateTokens(messageText(message)), 0);
-                            const outputTokens = estimateTokens(call.text + call.reasoning);
-                            call.usage = { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens, estimated: true };
+                            const toolText = call.completedToolCalls.map(entry => `${entry.name}\n${entry.args}`).join('\n');
+                            const outputTokens = estimateTokens(call.text + call.reasoning + toolText);
+                            call.roundUsage = { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens, estimated: true };
                         }
                         const status = aborted ? 'aborted' : error ? 'error' : 'completed';
                         const record = snapshotOf(call, status);
                         pending.get(call.sessionKey)?.delete(call.id);
                         if (pending.get(call.sessionKey)?.size === 0) pending.delete(call.sessionKey);
                         emit({ sessionKey: call.sessionKey, id: call.id, status });
-                        if (!call.discarded) void persist(call.sessionKey, record);
+                        if (!call.discarded) {
+                            void persist(call.sessionKey, record);
+                            void Promise.resolve(resolveToolRecordCache()?.captureNowFromText?.(call.sessionKey, call.text)).catch(() => {});
+                        }
                     } catch (_error) { /* 记录失败不影响聊天 */ }
                 }
             };
@@ -557,7 +950,11 @@ function createModelTrajectoryRecorder({
 
     // 话题已被删掉：还在进行中的调用结束时不再落盘，否则会把刚删的轨迹文件又写出来
     function discardPending(sessionKey) {
-        for (const call of pending.get(sessionKey)?.values() || []) call.discarded = true;
+        for (const call of pending.get(sessionKey)?.values() || []) {
+            call.discarded = true;
+            call.progressDirty = false;
+            call.clearProgressTimer?.();
+        }
         pending.delete(sessionKey);
     }
 
@@ -568,6 +965,7 @@ function createModelTrajectoryRecorder({
             sessions.delete(file);
             await fs.promises.rm(file, { force: true });
         });
+        try { await resolveToolRecordCache()?.clearSession?.(sessionKey); } catch (_err) { /* ignore */ }
         emit({ sessionKey, id: null, status: 'cleared' });
     }
 
@@ -586,6 +984,7 @@ function createModelTrajectoryRecorder({
             sessions.delete(file);
             try { await fs.promises.rm(file, { force: true }); removed += 1; } catch {}
         }
+        try { await resolveToolRecordCache()?.clearOwner?.(owner); } catch (_err) { /* ignore */ }
         return removed;
     }
 
@@ -664,5 +1063,6 @@ module.exports = {
     normalizeUsage,
     estimateTokens,
     sanitizeFileKey,
+    ownerFilePrefixes,
     expandRecords
 };

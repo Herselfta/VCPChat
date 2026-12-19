@@ -10,7 +10,7 @@ function fixture(mode) {
     assert.ok(start > 0 && end > start);
     const calls = [];
     const history = [{ id: 'original', role: 'user', content: 'question' }];
-    let selected = { id: 'agent-1', type: 'agent', name: 'Kerr', config: { streamOutput: mode === 'stream-failed' } };
+    let selected = { id: 'agent-1', type: 'agent', name: 'Kerr', config: { streamOutput: mode === 'stream-failed' || mode === 'stream-aborted' } };
     let topic = 'topic-1';
     const api = {
         topicAdmissionAcquire: async () => { calls.push('acquire'); return { success: true }; },
@@ -35,6 +35,7 @@ function fixture(mode) {
             }
             if (mode === 'send-failed') throw new Error('send failed');
             if (mode === 'stream-failed') return { streamError: true, error: 'stream failed' };
+            if (mode === 'stream-aborted') return { streamError: true, aborted: true, error: 'request aborted' };
             if (mode === 'response-error') return { response: { error: 'remote failed' } };
             return {
                 response: { choices: [{ message: { content: 'terminal' } }] },
@@ -68,8 +69,11 @@ function fixture(mode) {
         },
         chatManager: {
             isContextCompacting: () => false,
-            attemptTopicSummarizationIfNeeded: async () => {
+            attemptTopicSummarizationIfNeeded: async (target) => {
                 calls.push('summary');
+                assert.equal(target?.agentId, 'agent-1');
+                assert.equal(target?.topicId, 'topic-1');
+                assert.ok(Array.isArray(target?.history));
                 if (mode === 'ui-failed') throw new Error('UI failed');
             },
         },
@@ -91,9 +95,8 @@ for (const mode of ['saved', 'switch', 'ui-failed']) {
     test(`manual continuation atomic terminal: ${mode}`, async () => {
         const { run, calls, history } = fixture(mode);
         await run();
-        assert.deepEqual(calls, mode === 'switch'
-            ? ['acquire', 'send', 'persist', 'release']
-            : ['acquire', 'send', 'persist', 'summary', 'release']);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(calls, ['acquire', 'send', 'persist', 'summary', 'release']);
         assert.ok(history.some(value => value.id === 'plugin'));
         if (mode !== 'switch') {
             assert.equal(history.some(value => value.isThinking), false);
@@ -118,4 +121,11 @@ test('manual continuation releases preparation failure without uncertain or hist
     await assert.rejects(run(), /prepare failed/);
     assert.deepEqual(calls, ['acquire', 'release']);
     assert.deepEqual(history.map(value => value.id), ['original']);
+});
+
+test('manual continuation releases lease when streaming request aborts locally before first chunk', async () => {
+    const { run, calls, history } = fixture('stream-aborted');
+    await run();
+    assert.deepEqual(calls, ['acquire', 'send', 'release']);
+    assert.equal(history.some(value => value.isThinking), false);
 });

@@ -436,12 +436,23 @@ async function publishManagedBootstrapReadyAfterRenderer() {
 
     const deadline = Date.now() + 20_000;
     while (Date.now() < deadline && mainWindow && !mainWindow.isDestroyed()) {
+        if (!managedReadyPending && !nativeLauncherReadyPending && (distributedServerStartPromise || distributedServer)) {
+            return;
+        }
         try {
             const ready = await mainWindow.webContents.executeJavaScript(
                 "document.documentElement.dataset.vcpRendererReady === 'true'",
                 true
             );
             if (ready) {
+                // 只要渲染进程真实就绪，立即脱离窗口可见性与启动器 20s 超时限制异步拉起分布式服务器。
+                // MobileSync 的首次索引可能包含大量同步 SQLite/哈希工作，放在就绪之后避免争抢首屏主线程。
+                setImmediate(() => {
+                    void startDistributedServerAfterRenderer();
+                });
+                if (!managedReadyPending && !nativeLauncherReadyPending) {
+                    return;
+                }
                 if (mainWindow.isMinimized()) mainWindow.restore();
                 if (!mainWindow.isVisible()) mainWindow.show();
                 mainWindow.focus();
@@ -461,12 +472,6 @@ async function publishManagedBootstrapReadyAfterRenderer() {
                     nativeLauncherReadyReported = true;
                     reportLauncherProgress('renderer-ready', 1, '准备完成');
                 }
-                // MobileSync 的首次索引可能包含大量同步 SQLite/哈希工作。
-                // 必须在真实渲染就绪和 Splash 完成信号之后再启动，避免与首屏争抢
-                // Electron 主线程；后续启动由 history_source_state 差异化跳过。
-                setImmediate(() => {
-                    void startDistributedServerAfterRenderer();
-                });
                 return;
             }
         } catch (error) {
@@ -474,7 +479,9 @@ async function publishManagedBootstrapReadyAfterRenderer() {
         }
         await new Promise(resolve => setTimeout(resolve, 100));
     }
-    console.warn('[Main] Renderer did not reach launcher readiness before the publication deadline.');
+    if (managedReadyPending || nativeLauncherReadyPending) {
+        console.warn('[Main] Renderer did not reach launcher readiness before the publication deadline.');
+    }
 }
 
 function clearMainRendererRecoveryTimers() {
@@ -1298,6 +1305,8 @@ if (!gotTheLock) {
                 if (contents.isDestroyed() || !BrowserWindow.fromWebContents(contents)) return;
                 // <webview> guests (side-pane browser) route their popups through modules/ipc/browserHandlers.js
                 if (contents.getType() === 'webview') return;
+                // 侧栏浏览器放行的 OAuth 子窗由 browserHandlers 锁定弹窗策略，这里不得覆盖成 openExternal / allow
+                if (browserHandlers.isSideBrowserPopupContents(contents)) return;
                 contents.setWindowOpenHandler(({ url }) => {
                     if (contents.isOffscreen()) return { action: 'deny' };
                     if (url.startsWith('http:') || url.startsWith('https:')) {
@@ -1425,7 +1434,19 @@ if (!gotTheLock) {
         const { getArchiveFence } = require('./VCPDistributedServer/Plugin/VCPMobileSync/sync/archiveFence');
         const { createTopicArchiveHost } = require('./modules/services/topicArchiveHost');
         const archiveFence = getArchiveFence(APP_DATA_ROOT_IN_PROJECT);
-        configureSharedRecorder({ rootDir: path.join(APP_DATA_ROOT_IN_PROJECT, 'ModelTrajectory') });
+        const { configureSharedToolRecordCache } = require('./modules/toolRecordCache');
+        const { sanitizeFileKey, ownerFilePrefixes } = require('./modules/modelTrajectory');
+        const sharedToolRecordCache = configureSharedToolRecordCache({
+            rootDir: path.join(APP_DATA_ROOT_IN_PROJECT, 'ToolRecordCache'),
+            settingsFile: SETTINGS_FILE,
+            forumConfigFile: path.join(USER_DATA_DIR, 'forum.config.json'),
+            sanitizeKey: sanitizeFileKey,
+            ownerPrefixes: ownerFilePrefixes
+        });
+        configureSharedRecorder({
+            rootDir: path.join(APP_DATA_ROOT_IN_PROJECT, 'ModelTrajectory'),
+            toolRecordCache: sharedToolRecordCache
+        });
         const archiveGroupDir = path.join(APP_DATA_ROOT_IN_PROJECT, 'AgentGroups');
         const archiveSingleInstance = !process.argv.includes('--allow-multiple-instances');
         // A verified child holds the root's native CDS lock; a disabled setting does not.
@@ -1520,7 +1541,7 @@ if (!gotTheLock) {
         // RAG 独立模式：不创建主窗口，仅初始化 RAG 所需 IPC 并直接打开 RAG 窗口
         if (isRagObserverOnlyMode) {
             console.log('[Main] Starting in RAG observer only mode.');
-            windowHandlers.initialize(mainWindow, openChildWindows);
+            windowHandlers.initialize(mainWindow, openChildWindows, { settingsManager: appSettingsManager, projectRoot: PROJECT_ROOT });
             themeHandlers.initialize({ mainWindow, openChildWindows, projectRoot: PROJECT_ROOT, APP_DATA_ROOT_IN_PROJECT, settingsManager: appSettingsManager });
             ipcMain.handle('get-platform', () => process.platform);
 
@@ -1858,6 +1879,8 @@ if (!gotTheLock) {
 
         windowHandlers.initialize(mainWindow, openChildWindows, {
             getMainWindow: () => mainWindow,
+            settingsManager: appSettingsManager,
+            projectRoot: PROJECT_ROOT,
             hasActiveMainChatWork: () => Boolean(
                 topicAdmissionHost?.service?.hasActiveWork?.()
                 || groupChat.hasActiveGroupWork?.()
@@ -1932,7 +1955,10 @@ if (!gotTheLock) {
             topicAdmission: topicAdmissionHost.service
         });
         scholarAgent = require('./modules/ipc/scholarHandlers').initializeScholar({
-            appDataRoot: APP_DATA_ROOT_IN_PROJECT, getMainWindow: () => mainWindow, openChildWindows
+            listAgents: () => agentHandlers.getAgentsInternal({ AGENT_DIR }),
+            readAgent: id => agentConfigManager.readAgentConfig(id),
+            appDataRoot: APP_DATA_ROOT_IN_PROJECT, getMainWindow: () => mainWindow, openChildWindows,
+            readSettings: () => appSettingsManager.readSettings()
         });
         require('./modules/ipc/topicLibraryHandlers').initializeTopicLibrary({
             getMainWindow: () => mainWindow, agentDir: AGENT_DIR, groupDir: path.join(APP_DATA_ROOT_IN_PROJECT, 'AgentGroups'),
@@ -2167,6 +2193,10 @@ if (!gotTheLock) {
         ipcMain.on('lifecycle:renderer-ready', event => {
             if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) return;
             if (launchMarks.mark('renderer-ready')) stabilityLog.note('launch', launchMarks.summary());
+            // 兜底：即使启动耗时超过 20s 轮询死线或窗口处于后台不可见，收到就绪信号仍确保拉起分布式服务器
+            setImmediate(() => {
+                void startDistributedServerAfterRenderer();
+            });
         });
         // 诊断导出复用同一份生命周期快照；侧栏终端处理器是懒加载的，没加载就只记 loaded:false
         const TERMINAL_HANDLERS_PATH = path.join(__dirname, 'modules', 'ipc', 'terminalHandlers.js');

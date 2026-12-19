@@ -9,6 +9,8 @@ module.exports = {
     handlers: ['modules/ipc/browserHandlers.js'],
     roles: ['chat'],
     api: {
+        onBrowserShield: on('loom:shield-state'),
+        browserShield: invoke('browser:shield', 'guestId', 'action'),
         browserRegisterTarget: invoke('browser:register-target', 'tabId', 'guestId'),
         browserUnregisterTarget: invoke('browser:unregister-target', 'tabId', 'guestId'),
         browserAgentResponse: invoke('browser:agent-response', 'payload'),
@@ -19,5 +21,6 @@ module.exports = {
         browserClearData: invoke('browser:clear-data'),
         onBrowserOpenTab: on('browser:open-tab'),
         onBrowserSidePaneShortcut: on('browser:side-pane-shortcut'),
+        onBrowserDownloadState: on('browser:download-state'),
     },
 };

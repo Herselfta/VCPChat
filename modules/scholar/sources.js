@@ -3,8 +3,14 @@ const { load } = require('cheerio');
 const limit = 80 * 1024 * 1024;
 const normalizeDoi = value => String(value || '').replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, '').trim().toLowerCase();
 const arxivPattern = /^(?:\d{4}\.\d{4,5}|[a-z][a-z.-]*\/\d{7})(v[1-9]\d*)?$/i;
-const arxivId = value => { const s = String(value || '').replace(/^https?:\/\/(?:export\.)?arxiv\.org\/(?:abs|pdf)\//i, '').replace(/\.pdf$/i, ''); return arxivPattern.test(s) ? s.toLowerCase() : ''; };
+const arxivId = value => {
+    const id = String(value || '').trim().replace(/^arxiv:\s*/i, '')
+        .replace(/^https?:\/\/(?:www\.|export\.)?arxiv\.org\/(?:abs|pdf|html)\/([^?#]+)(?:[?#].*)?$/i, '$1')
+        .replace(/\.pdf$/i, '');
+    return arxivPattern.test(id) ? id.toLowerCase() : '';
+};
 const baseArxiv = id => id.replace(/v\d+$/, '');
+const validArxivCategory = value => typeof value === 'string' && value.length <= 40 && /^[a-z]+(?:-[a-z]+)*(?:\.(?:[A-Z]{2}|[a-z]+(?:-[a-z]+)*))?$/.test(value);
 const openalexId = value => /^W\d+$/.test(String(value)) ? value : '';
 const versionNumber = id => Number(id?.match(/v(\d+)$/)?.[1] || 0);
 const vendor = { arxiv: ['arxiv.org', 'export.arxiv.org'], openalex: ['api.openalex.org', 'content.openalex.org'] };
@@ -177,27 +183,53 @@ function structured(buffer, kind) {
 
 function sources({ fetcher = fetch, key = () => '' } = {}) {
     let nextArxiv = 0;
-    async function searchArxiv(query, page) {
-        const exact = arxivId(query);
-        if (exact && page > 1) return [];
+    async function throttleArxiv() {
         const now = Date.now();
         const wait = Math.max(0, nextArxiv - now);
         if (wait > 6500) throw new Error('arXiv 搜索繁忙，请稍后重试');
         nextArxiv = now + wait + 3100;
-        if (wait) await new Promise(resolve => setTimeout(resolve, wait));
+                if (wait) await new Promise(resolve => setTimeout(resolve, wait));
+    }
+    async function searchArxiv(query, page) {
+        const exact = arxivId(query);
+        if (exact) {
+            if (page > 1) return [];
+            await throttleArxiv();
+            const html = await request(fetcher, `https://arxiv.org/abs/${exact}`, 'arxiv', 4 << 20);
+            const $ = load(html.toString('utf8'));
+            const field = name => $(`meta[name="citation_${name}"]`).first().attr('content')?.trim() || '';
+            const id = baseArxiv(arxivId(field('arxiv_id')));
+            // Submission history links to other versions; the displayed version is not linked.
+            const active = $('.submission-history strong').toArray().filter(node => !$(node).find('a').length)
+                .map(node => $(node).text().trim().match(/^\[(v[1-9]\d*)\]$/)?.[1]).filter(Boolean);
+            const title = field('title');
+            const revision = id + active[0];
+            if (id !== baseArxiv(exact) || !title || active.length !== 1 || (versionNumber(exact) && exact !== revision)) {
+                throw new Error('arXiv 摘要页未能确认所查论文的版本');
+            }
+            const subjects = $('.subjects').first();
+            const tags = [...subjects.text().matchAll(/\(([a-z][a-z.-]*)\)/gi)].map(match => match[1]).filter(validArxivCategory);
+            return [{source:'arxiv', id, arxiv:revision, doi:`10.48550/arxiv.${id}`, title,
+                date:field('date').replaceAll('/', '-'), abstract:field('abstract'), tags,
+                authors:$('meta[name="citation_author"]').toArray().map(node => $(node).attr('content')?.trim()).filter(Boolean)}];
+        }
         const terms = query.replace(/["\\]/g, ' ').trim().split(/\s+/).filter(Boolean).slice(0, 16);
-        if (!exact && !terms.length) return [];
-        const params = new URLSearchParams(exact ? { id_list: exact } : { search_query: terms.map(term => `all:"${term}"`).join(' AND '), start: String((page - 1) * 20), max_results: '20' });
-        const rows = parseAtom((await request(fetcher, `https://export.arxiv.org/api/query?${params}`, 'arxiv', 4 << 20)).toString());
-        if (exact && !rows.length && page === 1) throw new Error('arXiv 未返回该版本');
-        return rows;
+        if (!terms.length) return [];
+        await throttleArxiv();
+        const params = new URLSearchParams({ search_query: terms.map(term => `all:"${term}"`).join(' AND '), start: String((page - 1) * 20), max_results: '20' });
+        return parseAtom((await request(fetcher, `https://export.arxiv.org/api/query?${params}`, 'arxiv', 4 << 20)).toString());
     }
     async function searchOpenAlex(query, page) {
-        const params = new URLSearchParams({ search: query, 'per-page': '20', page: String(page) });
+        const exact = arxivId(query);
+        // OpenAlex indexes the preprint DOI, not individual arXiv revisions.
+        if (exact && (page > 1 || versionNumber(exact))) return [];
+        const doi = exact && `10.48550/arxiv.${exact}`;
+        const params = new URLSearchParams(doi ? { filter: `doi:${doi}`, 'per-page': '1' }
+            : { search: query, 'per-page': '20', page: String(page) });
         if (key()) params.set('api_key', key());
         const data = JSON.parse(await request(fetcher, `https://api.openalex.org/works?${params}`, 'openalex', 8 << 20));
         if (!Array.isArray(data.results)) throw new Error('OpenAlex 响应格式错误');
-        return data.results.map(normalizeOpenAlex).filter(Boolean);
+        return data.results.map(normalizeOpenAlex).filter(row => row && (!doi || row.doi === doi));
     }
     async function download(record, kind) {
         if (kind === 'tex' && !versionNumber(record.arxiv)) throw new Error('没有明确的 arXiv 源码版本');
@@ -213,7 +245,30 @@ function sources({ fetcher = fetch, key = () => '' } = {}) {
         url.searchParams.set('api_key', token);
         return request(fetcher, url, 'openalex', kind === 'tei' ? 12 << 20 : limit);
     }
-    return { searchArxiv, searchOpenAlex, download };
+        async function recent(source, {term = '', category = '', topic = '', from, to, page = 1}) {
+        const day = s => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s) && new Date(`${s}T00:00:00Z`).toJSON()?.slice(0, 10) === s;
+        if (!day(from) || !day(to) || from > to || !Number.isSafeInteger(page) || page < 1 || page > 500) throw new Error('无效的雷达扫描范围或页码');
+        if (typeof term !== 'string' || term.length > 200) throw new Error('无效的检索词');
+        term = term.trim();
+        if (source === 'arxiv') {
+                        if (category && !validArxivCategory(category)) throw new Error('无效的 arXiv 分类');
+            const words = term.match(/[\p{L}\p{N}-]+/gu) || [];
+            if (!category && !words.length) throw new Error('arXiv 订阅需要分类或关键词');
+            const terms = [...(category ? [`cat:${category}`] : []), ...words.map(w => `all:"${w}"`), `submittedDate:[${from.replaceAll('-', '')}0000 TO ${to.replaceAll('-', '')}2359]`];
+            const params = new URLSearchParams({search_query: terms.join(' AND '), sortBy: 'submittedDate', sortOrder: 'descending', start: String((page-1)*20), max_results:'20'});
+            await throttleArxiv();
+            return parseAtom((await request(fetcher, `https://export.arxiv.org/api/query?${params}`, source, 4<<20)).toString());
+        }
+        if (source !== 'openalex' || (topic && !/^T\d+$/.test(topic)) || (!term && !topic)) throw new Error('OpenAlex 订阅需要主题 ID 或关键词');
+        const filter = [`from_publication_date:${from}`, `to_publication_date:${to}`, ...(topic ? [`topics.id:${topic}`] : [])];
+        const params = new URLSearchParams({filter: filter.join(','), sort:'publication_date:desc', 'per-page':'20', page:String(page)});
+        if (term) params.set('search', term);
+        if (key()) params.set('api_key', key());
+        const data = JSON.parse(await request(fetcher, `https://api.openalex.org/works?${params}`, source, 8<<20));
+        if (!Array.isArray(data.results)) throw new Error('OpenAlex 响应格式错误');
+        return data.results.map(normalizeOpenAlex).filter(Boolean);
+    }
+    return { searchArxiv, searchOpenAlex, recent, download };
 }
 
-module.exports = { sources, structured, versionNumber, baseArxiv, normalizeOpenAlex, parseAtom };
+module.exports = { sources, structured, versionNumber, baseArxiv, normalizeOpenAlex, parseAtom, validArxivCategory };

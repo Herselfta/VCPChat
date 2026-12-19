@@ -115,6 +115,10 @@
             nativeApi.loadSvgAssetPacks?.() || [],
         saveSvgAssetPacks: (packs) =>
             nativeApi.saveSvgAssetPacks?.(packs),
+        loadPreferences: () =>
+            nativeApi.loadPreferences?.() ?? null,
+        savePreferences: (settings) =>
+            nativeApi.savePreferences?.(settings),
         listSystemFonts: (force) => nativeApi.listSystemFonts(force),
         loadAgentsList: () => nativeApi.loadAgentsList?.() || [],
         loadUserAvatar: () => nativeApi.loadUserAvatar?.() || null,
@@ -138,7 +142,10 @@
     });
 
     const settingsPort =
-        window.ScriptoriumSettings.createSettingsStore();
+        window.ScriptoriumSettings.createSettingsStore({
+            onPersist: (snapshot) =>
+                persistencePort.savePreferences?.(snapshot),
+        });
 
     const documentPort =
         window.ScriptoriumDocumentStore.createDocumentStore({
@@ -158,8 +165,10 @@
     let mediaPort = null;
     let findPort = null;
     let navigationPort = null;
+    let dropdownsPort = null;
     let formattingPort = null;
     let stylePort = null;
+    let systemFontsList = [];
     let lineageUiPort = null;
     let prDiffPort = null;
     let agentPort = null;
@@ -398,6 +407,8 @@
             },
             isContextMenuOpen: () =>
                 formattingPort?.contextMenuOpen?.() === true,
+            shouldDeferBlur: () =>
+                dropdownsPort?.isSearchFocused?.() === true,
         });
 
     const deckEditor =
@@ -569,6 +580,8 @@
     // 文件视图读取的当前文档信息（scriptorium-file-views.js、scriptorium-markdown-file.js）。
     window.ScriptoriumFileSession = Object.freeze({
         openPath: sessionFacade.openPath,
+        showHome: (options) => sessionPort?.showHome?.(options),
+        renderRecent: () => sessionPort?.renderRecent?.(),
         current() {
             const status = documentPort.status();
             const model = status.ready ? documentPort.document() : null;
@@ -652,6 +665,7 @@
             open: (...args) => sourcePort?.open(...args),
             apply: (...args) => sourcePort?.apply(...args),
             format: (...args) => sourcePort?.format(...args),
+            refresh: (...args) => sourcePort?.refresh?.(...args),
             valueForMode: (...args) => sourcePort?.valueForMode?.(...args) || '',
             revealOffset: (...args) => sourcePort?.revealOffset(...args),
         },
@@ -660,6 +674,7 @@
             open: (...args) => sourceRightPort?.open(...args),
             syncFromModel: (...args) =>
                 sourceRightPort?.syncFromModel?.(...args),
+            refresh: (...args) => sourceRightPort?.refresh?.(...args),
             valueForMode: (...args) =>
                 sourceRightPort?.valueForMode?.(...args) || '',
             revealOffset: (...args) =>
@@ -671,6 +686,14 @@
         findPort: findFacade,
         mediaPort: mediaFacade,
         stylePort: styleFacade,
+        formattingPort: {
+            contextMenuOpen: () => formattingPort?.contextMenuOpen?.() === true,
+            hideContextMenu: () => formattingPort?.hideContextMenu?.(),
+        },
+        dropdownsPort: {
+            isOpen: () => dropdownsPort?.isOpen?.() === true,
+            closeAll: () => dropdownsPort?.closeAll?.() || false,
+        },
         metricsPort,
         settingsPort,
         editorResolver,
@@ -689,7 +712,10 @@
                 readHost: elements['read-page-stream'],
                 editScrollHost: elements['render-host'],
                 readScrollHost: elements['read-host'],
-                onRendered: () => navigationPort?.render?.(),
+                onRendered: () => {
+                    navigationPort?.render?.();
+                    syncAvailableFonts();
+                },
             });
 
         networkFontPort =
@@ -793,12 +819,34 @@
                 renderPort: renderFacade,
                 getAdapter: adapterResolver,
             });
+        window.ScriptoriumNavigation.setActiveController?.(navigationPort);
+
+        dropdownsPort = window.ScriptoriumDropdowns?.createDropdownManager?.({
+            onSearchBlur: () => {
+                if (activeAdapter?.kind !== 'flow') return;
+                if (dropdownsPort?.isSearchFocused?.() || formattingPort?.contextMenuOpen?.()) return;
+                const renderHost = elements['render-host'];
+                const activeEl = document.activeElement;
+                if (renderHost && activeEl && renderHost.contains(activeEl)) return;
+                flowEditor?.flush?.();
+            },
+        }) || null;
+
+        dropdownsPort?.mountAll([
+            { select: elements['font-family-select'], searchable: true, emptyLabel: '系统字体', searchPlaceholder: '搜索字体名…' },
+            { select: elements['font-size-select'], searchable: false },
+            { select: elements['line-height-select'], searchable: false },
+            { select: elements['block-type-select'], searchable: false },
+            { select: elements['selection-font-family'], searchable: true, emptyLabel: '系统字体', searchPlaceholder: '搜索字体名…' },
+            { select: elements['selection-font-size'], searchable: false },
+        ]);
 
         formattingPort =
             window.ScriptoriumFormatting.createFormattingController({
                 elements,
                 notificationPort,
                 historyPort,
+                dropdownsPort,
                 getEditorPort: editorResolver,
             });
 
@@ -833,6 +881,8 @@
             window.ScriptoriumLibrary.createLibraryController({
                 elements,
                 persistencePort,
+                notificationPort,
+                documentPort,
                 openPath: (filePath) =>
                     sessionFacade.openPath(filePath),
             });
@@ -962,32 +1012,58 @@
             mediaPort,
             findPort,
             navigationPort,
+            dropdownsPort,
             formattingPort,
             stylePort,
             lineageUiPort,
             svgAssetPort,
-        ].forEach(shell.register);
+        ].filter(Boolean).forEach(shell.register);
+    }
+
+    function syncAvailableFonts() {
+        if (!dropdownsPort) return;
+        const extras = [];
+        try {
+            document.fonts?.forEach?.((face) => {
+                const name = String(face?.family || '').trim().replace(/^["']|["']$/g, '');
+                if (name) extras.push(name);
+            });
+        } catch { /* document.fonts unavailable */ }
+        if (!systemFontsList.length && !extras.length) return;
+        const merged = [...extras, ...systemFontsList];
+        dropdownsPort.setFontOptions(merged);
+        shell.setAvailableFonts?.(merged);
     }
 
     async function loadFonts() {
         const elements = shell.elements;
         try {
             const fonts = await persistencePort.listSystemFonts();
+            systemFontsList = Array.isArray(fonts) ? fonts : [];
             [
                 elements['font-family-select'],
                 elements['selection-font-family'],
             ].forEach((select) => {
                 if (!select) return;
-                select.replaceChildren(...fonts.map((font) => {
-                    const option = document.createElement('option');
-                    option.value = font;
-                    option.textContent = font;
-                    option.style.fontFamily = `"${font}"`;
-                    return option;
-                }));
+                const current = String(select.value || '');
+                const emptyOpt = document.createElement('option');
+                emptyOpt.value = '';
+                emptyOpt.textContent = '系统字体';
+                const nextOptions = [emptyOpt];
+                if (current) {
+                    const curOpt = document.createElement('option');
+                    curOpt.value = current;
+                    curOpt.textContent = current;
+                    nextOptions.push(curOpt);
+                }
+                select.replaceChildren(...nextOptions);
+                select.value = current;
             });
-            elements['font-status'].textContent =
-                `${fonts.length} 种系统字体可用`;
+            syncAvailableFonts();
+            if (elements['font-status']) {
+                elements['font-status'].textContent =
+                    `${systemFontsList.length} 种系统字体可用`;
+            }
         } catch {
             if (elements['font-status']) {
                 elements['font-status'].textContent =
@@ -1046,18 +1122,39 @@
                 });
                 sessionPort.persistCheckpoint('AI 刻点');
             });
+        async function syncInitialPreferences() {
+            try {
+                const prefs = await persistencePort.loadPreferences?.();
+                if (!prefs || typeof prefs !== 'object') {
+                    return;
+                }
+                if (
+                    prefs.settings
+                    && typeof prefs.settings === 'object'
+                    && Object.keys(prefs.settings).length > 0
+                    && !settingsPort.hasLocalChanges?.()
+                ) {
+                    settingsPort.applyExternalSnapshot(prefs.settings, { startup: true });
+                    settingsPort.persist({ silentRemote: true });
+                }
+            } catch { /* preferences ipc unavailable in isolated tests */ }
+        }
+
         await Promise.all([
+            syncInitialPreferences(),
             loadFonts(),
             sessionPort.renderRecent(),
             libraryPort.refresh(),
             stylePort.initialize(),
             svgAssetPort.initialize(),
         ]);
+        document.fonts?.addEventListener?.('loadingdone', syncAvailableFonts);
         initialized = true;
     }
 
     function dispose() {
         if (disposed) return;
+        document.fonts?.removeEventListener?.('loadingdone', syncAvailableFonts);
         activeEditor?.flush?.();
         historyPort.finalize({ force: true });
         pathRequestDisposer?.();
