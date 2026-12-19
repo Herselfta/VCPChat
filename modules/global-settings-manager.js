@@ -170,25 +170,11 @@ async function saveGlobalSettings(deps, settingsForm) {
     };
 
     newSettings.activeUpstreamProvider = document.getElementById('activeUpstreamProvider')?.value || currentSettings.activeUpstreamProvider || 'default';
-    newSettings.upstreamProviders = (() => {
-        const providerRows = document.querySelectorAll('.upstream-provider-row');
-        if (providerRows.length === 0) {
-            return currentSettings.upstreamProviders || [{ name: 'default', displayName: '默认后端 (config.env)', url: '', key: '' }];
-        }
-        const list = Array.from(providerRows).map(row => {
-            const displayName = row.querySelector('.prov-display-name')?.value?.trim() || '';
-            const url = row.querySelector('.prov-url')?.value?.trim() || '';
-            const key = row.querySelector('.prov-key')?.value || '';
-            const name = row.dataset.name || `prov_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-            return { name, displayName, url, key };
-        }).filter(p => p.displayName);
-
-        // 始终保留 default
-        if (!list.some(p => p.name === 'default')) {
-            list.unshift({ name: 'default', displayName: '默认后端 (config.env)', url: '', key: '' });
-        }
-        return list;
-    })();
+    // 服务商列表由后端 providers.json 管理（启动时同步进 settings），前端保存设置不再重建它，
+    // 仅保留 activeUpstreamProvider 的选择值。
+    newSettings.upstreamProviders = Array.isArray(currentSettings.upstreamProviders) && currentSettings.upstreamProviders.length
+        ? currentSettings.upstreamProviders
+        : [{ name: 'default', displayName: '默认后端 (config.env)' }];
     // 处理规则模式选择
     const ruleMode = document.getElementById('rustRuleMode')?.value || 'none';
     const whitelist = ruleMode === 'whitelist' ? parseMultilineKeywords('rustWhitelistKeywords') : [];
@@ -412,9 +398,6 @@ async function saveGlobalSettings(deps, settingsForm) {
             }));
             if (typeof applyChatBubbleLayoutSettings === 'function') {
                 applyChatBubbleLayoutSettings(committedSettings);
-            }
-            if (typeof window.syncQuickUpstreamProviderSelect === 'function') {
-                window.syncQuickUpstreamProviderSelect();
             }
 
             // 刷新模型列表

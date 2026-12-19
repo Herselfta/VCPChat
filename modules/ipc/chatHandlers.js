@@ -1845,19 +1845,9 @@ function initialize(mainWindow, context) {
                 'Authorization': `Bearer ${vcpApiKey}`
             };
 
-            // fork 特性：如果激活了自定义上游服务商，将对应的 URL 和 Key 作为请求头传递给 VCPToolBox
-            if (settings.activeUpstreamProvider && settings.activeUpstreamProvider !== 'default' && Array.isArray(settings.upstreamProviders)) {
-                const activeProv = settings.upstreamProviders.find(p => p.name === settings.activeUpstreamProvider);
-                if (activeProv) {
-                    if (activeProv.url) {
-                        headers['X-VCP-API-URL'] = activeProv.url;
-                        headers['X-Upstream-API-URL'] = activeProv.url;
-                    }
-                    if (activeProv.key) {
-                        headers['X-VCP-API-Key'] = activeProv.key;
-                        headers['X-Upstream-API-Key'] = activeProv.key;
-                    }
-                }
+            // 按名字选择后端已注册服务商（密钥留在后端 providers.json，前端不持有）
+            if (settings.activeUpstreamProvider) {
+                headers['X-VCP-Provider'] = settings.activeUpstreamProvider;
             }
 
             if (modelConfig.stream === true && !isGroupCall) {

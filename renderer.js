@@ -1063,6 +1063,28 @@ mainChatSettingsPresentationOwner.configureStartup({
         ownedRendererSubscriptions.add({ dispose: () => composerModelSelect.dispose?.() });
     }
 
+    if (window.ComposerProviderSelect) {
+        const composerProviderSelect = window.ComposerProviderSelect.init({
+            getSettings: getGlobalSettings,
+            onSelect: async (provider) => {
+                const val = provider.name;
+                const displayName = provider.displayName || val;
+                mainChatSettingsOwner.update('activeUpstreamProvider', val);
+
+                const modalSelect = document.getElementById('activeUpstreamProvider');
+                if (modalSelect) modalSelect.value = val;
+
+                await chatAPI.saveSettings({ activeUpstreamProvider: val });
+                uiHelperFunctions.showToastNotification(`服务商已切换为: ${displayName}`);
+
+                if (chatAPI.refreshModels) {
+                    await chatAPI.refreshModels();
+                }
+            },
+        });
+        ownedRendererSubscriptions.add({ dispose: () => composerProviderSelect.dispose?.() });
+    }
+
     const inputOptimization = mountInputOptimization({
         button: document.getElementById('optimizeInputBtn'),
         input: messageInput,
@@ -1999,53 +2021,6 @@ function setupChatPresentationQuickSwitcher() { return mainChatSettingsPresentat
 function applyChatBubbleLayoutSettings(settings = getGlobalSettings()) { return mainChatSettingsPresentationOwner.applyLayoutSettings(settings); }
 
 function syncGlobalSettingsToUI() { return mainChatSettingsPresentationOwner.syncSettingsToUI(); }
-// 批5/6（Herselfta fork）：上游服务商快捷切换 + 快捷模型切换 —— 上游无此功能，合并保留
-function syncQuickUpstreamProviderSelect() {
-    const quickSelect = document.getElementById('quickUpstreamProviderSelect');
-    if (quickSelect) {
-        quickSelect.innerHTML = '';
-        const providers = Array.isArray(getGlobalSettings().upstreamProviders) ? getGlobalSettings().upstreamProviders : [];
-        providers.forEach(p => {
-            const opt = document.createElement('option');
-            opt.value = p.name;
-            opt.textContent = p.displayName || p.name;
-            quickSelect.appendChild(opt);
-        });
-        quickSelect.value = getGlobalSettings().activeUpstreamProvider || 'default';
-
-        if (!quickSelect.dataset.boundChange) {
-            quickSelect.addEventListener('change', async (e) => {
-                const val = e.target.value;
-                mainChatSettingsOwner.update('activeUpstreamProvider', val);
-
-                // 同步全局设置面板里的选择器（如果已经打开/存在）
-                const modalSelect = document.getElementById('activeUpstreamProvider');
-                if (modalSelect) {
-                    modalSelect.value = val;
-                }
-
-                console.log(`[Quick Switch] Switching active upstream provider to: ${val}`);
-                try {
-                    await chatAPI.saveSettings({ activeUpstreamProvider: val });
-                    uiHelperFunctions.showToastNotification(`服务商已切换为: ${quickSelect.options[quickSelect.selectedIndex].text}`);
-
-                    // 重新获取模型列表！
-                    if (chatAPI.refreshModels) {
-                        await chatAPI.refreshModels();
-                        if (typeof window.syncQuickModelSelect === 'function') {
-                            await window.syncQuickModelSelect();
-                        }
-                    }
-                } catch (err) {
-                    console.error('Failed to save active provider setting:', err);
-                }
-            });
-            quickSelect.dataset.boundChange = 'true';
-        }
-    }
-}
-window.syncQuickUpstreamProviderSelect = syncQuickUpstreamProviderSelect;
-
 // 同步全局设置模态框中的上游服务商管理 UI（上游服务商管理是我们的 fork 功能）
 function syncUpstreamProviderSettingsUI() {
     const globalSettings = getGlobalSettings();
@@ -2075,127 +2050,26 @@ function syncUpstreamProviderSettingsUI() {
             const row = document.createElement('div');
             row.className = 'upstream-provider-row';
             row.dataset.name = p.name;
+            row.dataset.displayName = p.displayName || p.name;
             row.style.cssText = 'display: flex; gap: 8px; align-items: center; width: 100%; margin-bottom: 8px;';
             row.innerHTML = `
-                <input type="text" class="prov-display-name" value="${p.displayName || ''}" placeholder="服务商名称" style="flex: 1.5; margin: 0; padding: 6px 10px;" ${isDefault ? 'disabled' : ''} required>
-                <input type="url" class="prov-url" value="${p.url || ''}" placeholder="API 地址" style="flex: 2.5; margin: 0; padding: 6px 10px;" ${isDefault ? 'disabled' : ''}>
-                <input type="password" class="prov-key" value="${p.key || ''}" placeholder="API Key" style="flex: 2; margin: 0; padding: 6px 10px;" ${isDefault ? 'disabled' : ''}>
-                <button type="button" class="remove-prov-btn sidebar-button small-button" style="width: auto; padding: 4px 8px; margin: 0; background-color: var(--danger-color); color: white; display: ${isDefault ? 'none' : 'block'}; font-size: 0.85em;">删除</button>
+                <span style="flex: 1.5;">${p.displayName || p.name}</span>
+                <span style="flex: 2.5; opacity: .55; font-size: .85em;">${p.name}</span>
+                <span style="flex: 2; opacity: .45; font-size: .8em;">${isDefault ? '走后端默认上游' : '密钥由后端管理'}</span>
             `;
             upstreamProvidersListContainer.appendChild(row);
         });
-
-        // 绑定删除按钮事件
-        upstreamProvidersListContainer.querySelectorAll('.remove-prov-btn').forEach(btn => {
-            btn.addEventListener('click', (ev) => {
-                const row = ev.target.closest('.upstream-provider-row');
-                if (row) {
-                    row.remove();
-                }
-            });
-        });
     }
 
-    // 绑定「添加服务商」按钮
+    // 服务商由后端 providers.json 管理，前端只负责选择；隐藏"添加服务商"入口
     const addUpstreamProviderBtn = document.getElementById('addUpstreamProviderBtn');
-    if (addUpstreamProviderBtn && !addUpstreamProviderBtn.dataset.boundAddProv) {
-        addUpstreamProviderBtn.addEventListener('click', () => {
-            const container = document.getElementById('upstreamProvidersListContainer');
-            if (container) {
-                const row = document.createElement('div');
-                row.className = 'upstream-provider-row';
-                row.style.cssText = 'display: flex; gap: 8px; align-items: center; width: 100%; margin-bottom: 8px;';
-                const name = `prov_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-                row.dataset.name = name;
-                row.innerHTML = `
-                    <input type="text" class="prov-display-name" placeholder="服务商名称" style="flex: 1.5; margin: 0; padding: 6px 10px;" required>
-                    <input type="url" placeholder="API 地址" class="prov-url" style="flex: 2.5; margin: 0; padding: 6px 10px;">
-                    <input type="password" placeholder="API Key" class="prov-key" style="flex: 2; margin: 0; padding: 6px 10px;">
-                    <button type="button" class="remove-prov-btn sidebar-button small-button" style="width: auto; padding: 4px 8px; margin: 0; background-color: var(--danger-color); color: white; font-size: 0.85em;">删除</button>
-                `;
-                container.appendChild(row);
-
-                row.querySelector('.remove-prov-btn').addEventListener('click', () => row.remove());
-            }
-        });
-        addUpstreamProviderBtn.dataset.boundAddProv = 'true';
+    if (addUpstreamProviderBtn) {
+        addUpstreamProviderBtn.style.display = 'none';
     }
 }
 
-// 快捷模型切换（同步当前 Agent 的 model 字段）
-async function syncQuickModelSelect() {
-    const quickModelSelect = document.getElementById('quickModelSelect');
-    if (!quickModelSelect) return;
-    const currentItem = currentSelectedItemRef.get();
-    if (!currentItem || currentItem.type !== 'agent') {
-        quickModelSelect.style.display = 'none';
-        return;
-    }
-
-    quickModelSelect.style.display = 'inline-block';
-
-    // 获取已缓存的模型
-    let models = [];
-    try {
-        models = await chatAPI.getCachedModels();
-    } catch (e) {
-        console.warn('Failed to fetch cached models:', e);
-    }
-
-    // 渲染 Option
-    quickModelSelect.innerHTML = '';
-    const activeModel = (currentItem.config || currentItem).model || 'gemini-pro';
-
-    const currentOpt = document.createElement('option');
-    currentOpt.value = activeModel;
-    currentOpt.textContent = activeModel;
-    quickModelSelect.appendChild(currentOpt);
-
-    if (Array.isArray(models)) {
-        models.forEach(model => {
-            if (model.id && model.id !== activeModel) {
-                const opt = document.createElement('option');
-                opt.value = model.id;
-                opt.textContent = model.id;
-                quickModelSelect.appendChild(opt);
-            }
-        });
-    }
-
-    if (!quickModelSelect.dataset.boundChange) {
-        quickModelSelect.addEventListener('change', async (e) => {
-            const newModel = e.target.value;
-            const item = currentSelectedItemRef.get();
-            if (item && item.type === 'agent') {
-                const config = item.config || item;
-                try {
-                    await chatAPI.saveAgentConfig(item.id, { model: newModel });
-                    config.model = newModel;
-                    const agentModelInput = document.getElementById('agentModel');
-                    if (agentModelInput) agentModelInput.value = newModel;
-                    uiHelperFunctions.showToastNotification(`模型已切换为: ${newModel}`);
-                } catch (err) {
-                    console.error('Failed to save agent model config:', err);
-                }
-            }
-        });
-        quickModelSelect.dataset.boundChange = 'true';
-    }
-
-    // 监听模型更新 IPC 并自动刷新下拉列表
-    if (window.electronAPI && window.electronAPI.onModelsUpdated && !quickModelSelect.dataset.boundIpc) {
-        window.electronAPI.onModelsUpdated(() => {
-            console.log('[Quick Switch Model] Models updated, refreshing selector.');
-            syncQuickModelSelect();
-        });
-        quickModelSelect.dataset.boundIpc = 'true';
-    }
-}
-window.syncQuickModelSelect = syncQuickModelSelect;
-
-// 上游服务商设置加载后同步快捷选择器 + 设置面板
+// 上游服务商设置加载后同步设置面板（输入框快捷切换器自行监听 global-settings-updated）
 window.addEventListener('global-settings-updated', () => {
-    if (typeof syncQuickUpstreamProviderSelect === 'function') syncQuickUpstreamProviderSelect();
     if (typeof syncUpstreamProviderSettingsUI === 'function') syncUpstreamProviderSettingsUI();
 });
 

@@ -8,6 +8,7 @@
         chat: '/v1/chat/completions',
         chatWithTools: '/v1/chatvcp/completions',
         models: '/v1/models',
+        providers: '/v1/providers',
         interrupt: '/v1/interrupt',
         humanTool: '/v1/human/tool',
         weather: '/admin_api/weather',

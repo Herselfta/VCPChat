@@ -1556,6 +1556,32 @@ if (!gotTheLock) {
         // 注意：原 desktop-only 模式已移除。--desktop-only 参数现在仅作为
         // "启动后自动打开桌面窗口"的标志，所有 IPC 始终完整初始化。
 
+        // 从后端 /v1/providers 同步服务商列表（仅 name+displayName，无密钥），写回 settings.upstreamProviders。
+        async function syncUpstreamProvidersFromBackend(settings, vcpServerUrl, vcpApiKey) {
+            try {
+                if (!vcpServerUrl) return;
+                const { vcpServerEndpoint } = require('./modules/utils/vcpServerRoutes');
+                const providersUrl = vcpServerEndpoint(vcpServerUrl, 'providers');
+                const resp = await fetch(providersUrl, { headers: { Authorization: `Bearer ${vcpApiKey}` } });
+                if (!resp.ok) { console.warn('[Main] /v1/providers HTTP', resp.status); return; }
+                const data = await resp.json();
+                const list = Array.isArray(data.providers) ? data.providers : [];
+                const merged = [
+                    { name: 'default', displayName: '默认后端 (config.env)' },
+                    ...list.map(p => ({ name: p.name, displayName: p.displayName || p.name }))
+                ];
+                const cur = Array.isArray(settings.upstreamProviders) ? settings.upstreamProviders : [];
+                const same = cur.length === merged.length
+                    && cur.every((p, i) => p.name === merged[i].name && (p.displayName || p.name) === merged[i].displayName);
+                if (!same) {
+                    await appSettingsManager.updateSettings(s => ({ ...s, upstreamProviders: merged }));
+                    console.log('[Main] Synced upstream providers from backend:', merged.map(p => p.name).join(', '));
+                }
+            } catch (e) {
+                console.warn('[Main] sync upstream providers failed:', e.message);
+            }
+        }
+
         // Function to fetch and cache models from the VCP server
         async function fetchAndCacheModels() {
             const { vcpServerEndpoint } = require('./modules/utils/vcpServerRoutes');
@@ -1580,19 +1606,9 @@ if (!gotTheLock) {
                     'Authorization': `Bearer ${vcpApiKey}`
                 };
 
-                // 如果激活了自定义上游服务商，在获取模型列表时，将对应的 URL 和 Key 作为请求头传递
-                if (settings.activeUpstreamProvider && settings.activeUpstreamProvider !== 'default' && Array.isArray(settings.upstreamProviders)) {
-                    const activeProv = settings.upstreamProviders.find(p => p.name === settings.activeUpstreamProvider);
-                    if (activeProv) {
-                        if (activeProv.url) {
-                            headers['x-vcp-api-url'] = activeProv.url;
-                            headers['x-upstream-api-url'] = activeProv.url;
-                        }
-                        if (activeProv.key) {
-                            headers['x-vcp-api-key'] = activeProv.key;
-                            headers['x-upstream-api-key'] = activeProv.key;
-                        }
-                    }
+                // 按名字选择后端已注册的服务商（密钥在后端 providers.json，前端不持有）
+                if (settings.activeUpstreamProvider) {
+                    headers['x-vcp-provider'] = settings.activeUpstreamProvider;
                 }
 
                 const response = await fetch(modelsUrl, {
@@ -1604,6 +1620,7 @@ if (!gotTheLock) {
                 const data = await response.json();
                 cachedModels = data.data || []; // Assuming the response has a 'data' field containing the models array
                 console.log('[Main] Models fetched and cached successfully:', cachedModels.map(m => m.id));
+                await syncUpstreamProvidersFromBackend(settings, vcpServerUrl, vcpApiKey);
             } catch (error) {
                 console.error('[Main] Failed to fetch and cache models:', error);
                 cachedModels = []; // Clear cache on error

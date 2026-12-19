@@ -1165,11 +1165,6 @@ export const chatManager = (() => {
         itemListManager.highlightActiveItem(itemId, itemType);
         if(mainRendererFunctions.displaySettingsForItem) mainRendererFunctions.displaySettingsForItem();
 
-        // fork 特性：渲染顶部快速模型选择器
-        if (typeof window.syncQuickModelSelect === 'function') {
-            window.syncQuickModelSelect();
-        }
-
         try {
             let topics;
             if (itemType === 'agent') {
