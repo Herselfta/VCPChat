@@ -112,3 +112,7 @@ VCPDistributedServer/Plugin/VirusTotalAnalyzer/VTAnalyzer.log
 
 !rust_loom_shield/Cargo.lock
 rust_loom_shield/shield.node
+
+# LibreHardwareMonitorBridge .NET 构建产物
+modules/ipc/dotnet/LibreHardwareMonitorBridge/bin/
+modules/ipc/dotnet/LibreHardwareMonitorBridge/obj/
